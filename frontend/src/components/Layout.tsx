@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   BookOpen,
+  Cable,
   DatabaseBackup,
   LayoutDashboard,
   ListOrdered,
@@ -59,6 +60,7 @@ const navSections: NavSection[] = [
       { to: "/config-order", label: "ترتیب کانفیگ‌ها", icon: ListOrdered },
       { to: "/config-lookup", label: "شناسایی کانفیگ", icon: Search },
       { to: "/backup", label: "بک‌آپ", icon: DatabaseBackup },
+      { to: "/workers", label: "ورکرها", icon: Cable },
       { to: "/settings", label: "تنظیمات", icon: Settings },
     ],
   },

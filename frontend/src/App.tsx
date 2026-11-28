@@ -10,6 +10,7 @@ import UsersPage from "./pages/UsersPage";
 import AnalyticsPage from "./pages/AnalyticsPage";
 import PanelAnalyticsPage from "./pages/PanelAnalyticsPage";
 import BackupPage from "./pages/BackupPage";
+import WorkersPage from "./pages/WorkersPage";
 import SettingsPage from "./pages/SettingsPage";
 import ConfigOrderPage from "./pages/ConfigOrderPage";
 import ConfigLookupPage from "./pages/ConfigLookupPage";
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="config-order" element={<ConfigOrderPage />} />
         <Route path="config-lookup" element={<ConfigLookupPage />} />
         <Route path="backup" element={<BackupPage />} />
+        <Route path="workers" element={<WorkersPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
