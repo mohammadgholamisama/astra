@@ -963,6 +963,13 @@ async def _worker_probe_loop() -> None:
         await asyncio.sleep(30)
 
 
+async def _telegram_backup_loop() -> None:
+    """Scheduled full-DB backup delivery to Telegram (if configured)."""
+    from app.services.backup_telegram import telegram_backup_loop
+
+    await telegram_backup_loop()
+
+
 async def _analytics_sample_loop() -> None:
     """Cadenced analytics snapshot; live Astra sync stays light.
 
@@ -1140,6 +1147,10 @@ async def lifespan(_app: FastAPI):
             ),
             asyncio.create_task(
                 pool_guardian_loop(), name="astra-db-pool-guard"
+            ),
+            asyncio.create_task(
+                _delayed(_telegram_backup_loop, 120, "tg-backup"),
+                name="astra-telegram-backup",
             ),
         ]
         logger.info("astra lifespan: background loops ON (this worker)")

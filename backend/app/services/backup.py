@@ -336,6 +336,8 @@ def build_backup_zip(dest_zip: Path) -> dict[str, Any]:
             "user_templates",
             "astra_node_clients",
             "astra_node_outbounds",
+            "worker_nodes",
+            "workers",
         }
         highlight = {k: counts[k] for k in sorted(counts) if k in interesting}
 
@@ -358,9 +360,10 @@ def build_backup_zip(dest_zip: Path) -> dict[str, Any]:
                 "admins",
                 "settings",
                 "templates",
-                "api_keys",
-                "analytics",
-                "astra_node",
+            "api_keys",
+            "analytics",
+            "astra_node",
+            "workers",
             ],
             "table_counts_highlight": highlight,
         }
@@ -723,6 +726,7 @@ def backup_status() -> dict[str, Any]:
             "api_keys",
             "analytics",
             "astra_node",
+            "workers",
         ],
     }
 

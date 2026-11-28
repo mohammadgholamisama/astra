@@ -7,8 +7,9 @@ import logging
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,12 +20,21 @@ from app.core.security import decode_token
 from app.models.admin import Admin
 from app.seed import seed_admin
 from app.services import backup as bak
+from app.services import backup_telegram as tg_bak
 from app.services.site_settings import refresh_cache as refresh_site_settings
 
 logger = logging.getLogger("astra.backup.api")
 router = APIRouter(tags=["Backup"])
 
 _lock = asyncio.Lock()
+
+
+class TelegramBackupSettingsIn(BaseModel):
+    bot_token: str | None = Field(default=None, max_length=200)
+    chat_id: str | None = Field(default=None, max_length=32)
+    interval_min: int | None = Field(default=None, ge=0, le=10080)
+    enabled: bool | None = None
+    clear_token: bool = False
 
 
 async def get_session_admin_only(
@@ -76,10 +86,123 @@ def _http_backup_error(exc: bak.BackupError) -> HTTPException:
 
 
 @router.get("/api/admin/backup/status")
-async def backup_status(_admin: Admin = Depends(get_session_admin_only)):
+async def backup_status(
+    db: AsyncSession = Depends(get_db),
+    _admin: Admin = Depends(get_session_admin_only),
+):
     st = bak.backup_status()
     st["cache"] = bak.backup_cache_meta()
+    try:
+        st["telegram"] = await tg_bak.get_telegram_backup_settings(db)
+    except Exception:  # noqa: BLE001
+        logger.debug("telegram backup settings read failed", exc_info=True)
+        st["telegram"] = {"configured": False, "enabled": False}
     return st
+
+
+@router.get("/api/admin/backup/telegram")
+async def get_backup_telegram(
+    db: AsyncSession = Depends(get_db),
+    _admin: Admin = Depends(get_session_admin_only),
+):
+    return await tg_bak.get_telegram_backup_settings(db)
+
+
+@router.put("/api/admin/backup/telegram")
+async def put_backup_telegram(
+    body: TelegramBackupSettingsIn,
+    db: AsyncSession = Depends(get_db),
+    _admin: Admin = Depends(get_session_admin_only),
+):
+    """Save Telegram bot token, numeric chat id, and schedule interval."""
+    try:
+        return await tg_bak.save_telegram_backup_settings(
+            db,
+            bot_token=body.bot_token,
+            chat_id=body.chat_id,
+            interval_min=body.interval_min,
+            enabled=body.enabled,
+            clear_token=bool(body.clear_token),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "TELEGRAM_SETTINGS_INVALID", "message": str(exc)},
+        ) from exc
+
+
+@router.post("/api/admin/backup/telegram/test")
+async def test_backup_telegram(
+    db: AsyncSession = Depends(get_db),
+    _admin: Admin = Depends(get_session_admin_only),
+):
+    try:
+        return await tg_bak.test_telegram_connection(db)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "TELEGRAM_TEST_INVALID", "message": str(exc)},
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "TELEGRAM_TEST_FAILED", "message": str(exc)},
+        ) from exc
+
+
+@router.post("/api/admin/backup/telegram/send")
+async def send_backup_telegram(
+    force: bool = Query(True, description="Rebuild zip before send"),
+    _admin: Admin = Depends(get_session_admin_only),
+):
+    """Build full DB backup now and send it to the configured Telegram chat."""
+    if _lock.locked():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "BACKUP_BUSY",
+                "message": "بک‌آپ/بازیابی دیگری در حال اجراست",
+            },
+        )
+
+    async def _run() -> dict:
+        async with _lock:
+            return await tg_bak.send_backup_to_telegram(
+                force_rebuild=bool(force), reason="manual"
+            )
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=45 * 60)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "code": "TELEGRAM_SEND_TIMEOUT",
+                "message": "زمان ساخت/ارسال بک‌آپ تمام شد",
+            },
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "TELEGRAM_SEND_INVALID", "message": str(exc)},
+        ) from exc
+    except RuntimeError as exc:
+        msg = str(exc)
+        code = (
+            status.HTTP_409_CONFLICT
+            if "در حال اجراست" in msg
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(
+            status_code=code,
+            detail={"code": "TELEGRAM_SEND_FAILED", "message": msg},
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("telegram send endpoint failed")
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "TELEGRAM_SEND_FAILED", "message": str(exc)},
+        ) from exc
 
 
 @router.get("/api/admin/backup/prepare")

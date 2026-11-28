@@ -3838,6 +3838,106 @@ html[dir="rtl"] .settings-switch.on .settings-switch-knob,
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent);
 }
 
+.backup-panel-telegram {
+  gap: 16px;
+  background:
+    radial-gradient(520px 180px at 0% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%),
+    var(--board-card);
+}
+.backup-tg-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+.backup-tg-head h2 { margin: 0 0 6px; }
+.backup-tg-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.6;
+}
+.backup-tg-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.backup-tg-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.backup-tg-fields .field { margin: 0; }
+.backup-tg-fields input {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.backup-tg-enable {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 0.9rem;
+  line-height: 1.45;
+  cursor: pointer;
+  user-select: none;
+}
+.backup-tg-enable input {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.backup-tg-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.backup-tg-actions .backup-cta { margin-top: 0; }
+.backup-tg-send {
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--accent) 85%, #229ed9),
+    color-mix(in srgb, var(--accent-2) 55%, #229ed9)
+  );
+}
+.backup-tg-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.backup-tg-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.backup-tg-meta span {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+.backup-tg-meta strong {
+  font-size: 0.88rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.backup-tg-error {
+  grid-column: 1 / -1;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+.backup-tg-error strong {
+  white-space: normal;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+}
+
 @media (max-width: 860px) {
   .backup-hero {
     grid-template-columns: 1fr;
@@ -3847,6 +3947,11 @@ html[dir="rtl"] .settings-switch.on .settings-switch-knob,
     justify-content: flex-start;
   }
   .backup-grid {
+    grid-template-columns: 1fr;
+  }
+  .backup-tg-fields,
+  .backup-tg-actions,
+  .backup-tg-meta {
     grid-template-columns: 1fr;
   }
 }
