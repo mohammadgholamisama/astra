@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 from datetime import datetime, timezone
@@ -12,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import AsyncSessionLocal
@@ -26,9 +26,10 @@ KEY_CHAT_ID = "backup_tg_chat_id"
 KEY_INTERVAL = "backup_tg_interval_min"
 KEY_ENABLED = "backup_tg_enabled"
 
-# Telegram Bot API hard limit for sendDocument is 50 MiB.
-_TG_MAX_BYTES = 49 * 1024 * 1024
-_TG_CHUNK = 45 * 1024 * 1024
+# Official Bot API: 50 MiB. Local Bot API (ASTRA_TELEGRAM_API_BASE): ~2 GiB.
+_TG_CLOUD_MAX = 49 * 1024 * 1024
+_TG_CLOUD_CHUNK = 45 * 1024 * 1024
+_TG_LOCAL_MAX = 1900 * 1024 * 1024
 _MIN_INTERVAL = 30
 _MAX_INTERVAL = 60 * 24 * 7  # 7 days
 _STATE_FILE = bak.backup_cache_dir() / "telegram_state.json"
@@ -36,6 +37,49 @@ _STATE_FILE = bak.backup_cache_dir() / "telegram_state.json"
 _send_lock = asyncio.Lock()
 _TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{20,}$")
 _CHAT_RE = re.compile(r"^-?\d{5,20}$")
+
+
+def _tg_api_base() -> str:
+    raw = (os.environ.get("ASTRA_TELEGRAM_API_BASE") or "").strip().rstrip("/")
+    return raw or "https://api.telegram.org"
+
+
+def _tg_is_local_api() -> bool:
+    base = _tg_api_base().lower()
+    return "api.telegram.org" not in base
+
+
+def _tg_max_bytes() -> int:
+    return _TG_LOCAL_MAX if _tg_is_local_api() else _TG_CLOUD_MAX
+
+
+def _tg_chunk_bytes() -> int:
+    if _tg_is_local_api():
+        return _TG_LOCAL_MAX
+    return _TG_CLOUD_CHUNK
+
+
+def _progress(
+    *,
+    phase: str,
+    pct: int,
+    label: str,
+    part_i: int | None = None,
+    part_n: int | None = None,
+    **extra: Any,
+) -> None:
+    sending = extra.pop(
+        "sending", phase not in ("done", "idle", "error")
+    )
+    _write_state(
+        sending=bool(sending),
+        progress_phase=phase,
+        progress_pct=max(0, min(100, int(pct))),
+        progress_label=label,
+        progress_part_i=part_i,
+        progress_part_n=part_n,
+        **extra,
+    )
 
 
 def _utc_now() -> datetime:
@@ -146,6 +190,7 @@ async def get_telegram_backup_settings(db: AsyncSession) -> dict[str, Any]:
     if interval <= 0:
         enabled = False
     state = _read_state()
+    max_b = _tg_max_bytes()
     return {
         "configured": bool(token and chat_id),
         "bot_token_set": bool(token),
@@ -155,7 +200,8 @@ async def get_telegram_backup_settings(db: AsyncSession) -> dict[str, Any]:
         "enabled": enabled,
         "min_interval_min": _MIN_INTERVAL,
         "max_interval_min": _MAX_INTERVAL,
-        "max_file_mb": int(_TG_MAX_BYTES // (1024 * 1024)),
+        "max_file_mb": int(max_b // (1024 * 1024)),
+        "local_api": _tg_is_local_api(),
         "last_sent_at": state.get("last_sent_at"),
         "last_ok": state.get("last_ok"),
         "last_error": state.get("last_error"),
@@ -163,6 +209,11 @@ async def get_telegram_backup_settings(db: AsyncSession) -> dict[str, Any]:
         "last_bytes": state.get("last_bytes"),
         "last_parts": state.get("last_parts"),
         "sending": bool(state.get("sending")),
+        "progress_phase": state.get("progress_phase") or ("sending" if state.get("sending") else "idle"),
+        "progress_pct": int(state.get("progress_pct") or 0),
+        "progress_label": state.get("progress_label") or "",
+        "progress_part_i": state.get("progress_part_i"),
+        "progress_part_n": state.get("progress_part_n"),
     }
 
 
@@ -212,7 +263,7 @@ async def _tg_api(
     files: dict[str, Any] | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    url = f"https://api.telegram.org/bot{token}/{method}"
+    url = f"{_tg_api_base()}/bot{token}/{method}"
     async with httpx.AsyncClient(timeout=timeout) as client:
         if files:
             res = await client.post(url, data=data or {}, files=files)
@@ -258,9 +309,9 @@ async def test_telegram_connection(db: AsyncSession) -> dict[str, Any]:
     }
 
 
-def _split_file(src: Path, chunk_size: int = _TG_CHUNK) -> list[Path]:
+def _split_file(src: Path, *, max_bytes: int, chunk_size: int) -> list[Path]:
     size = src.stat().st_size
-    if size <= _TG_MAX_BYTES:
+    if size <= max_bytes:
         return [src]
     parts: list[Path] = []
     with src.open("rb") as f:
@@ -297,9 +348,8 @@ def _caption(
         lines.append(f"📎 بخش {part_i}/{part_n}")
         if part_i == 1:
             lines.append(
-                "برای چسباندن بخش‌ها:\n"
-                "Linux: cat name.part* > name.zip\n"
-                "Windows: copy /b name.part01.zip+name.part02.zip name.zip"
+                "بازیابی: در صفحه بک‌آپ Astra همهٔ بخش‌های .part را با هم انتخاب کنید "
+                "(خودش یکی می‌شود)."
             )
     return "\n".join(lines)[:1000]
 
@@ -329,7 +379,7 @@ async def send_backup_to_telegram(
         raise RuntimeError("ارسال بک‌آپ تلگرام در حال اجراست — کمی صبر کنید")
 
     async with _send_lock:
-        _write_state(sending=True, last_error=None)
+        _progress(phase="prepare", pct=2, label="آماده‌سازی…", last_error=None)
         try:
             async with AsyncSessionLocal() as db:
                 token = await _get_setting(db, KEY_TOKEN)
@@ -338,25 +388,84 @@ async def send_backup_to_telegram(
             if not token or not chat_id:
                 raise ValueError("توکن ربات یا آیدی عددی تنظیم نشده")
 
+            max_b = _tg_max_bytes()
+            chunk_b = _tg_chunk_bytes()
+
             if force_rebuild:
-                # Invalidate freshness by touching building path rebuild
+                _progress(phase="building", pct=8, label="در حال ساخت بک‌آپ کامل دیتابیس…")
                 await asyncio.to_thread(bak.build_backup_zip_cached)
+            else:
+                _progress(phase="building", pct=12, label="بررسی اسنپ‌شات آماده…")
 
             path, filename, size, meta = await _ensure_fresh_zip()
+            _progress(
+                phase="building",
+                pct=35,
+                label=f"بک‌آپ آماده شد ({size / (1024 * 1024):.1f} MB)",
+            )
             manifest = (meta.get("manifest") if isinstance(meta, dict) else None) or {}
             dialect = str(manifest.get("dialect") or bak.dialect_of())
             app_version = str(manifest.get("app_version") or bak._read_app_version())
 
             work_dir = bak.backup_cache_dir() / "telegram_parts"
             work_dir.mkdir(parents=True, exist_ok=True)
-            # Copy to stable name for splitting (streamed; avoid loading whole zip in RAM)
             stable = work_dir / filename
             if stable.resolve() != path.resolve():
+                _progress(phase="packing", pct=42, label="آماده‌سازی فایل برای تلگرام…")
                 await asyncio.to_thread(shutil.copyfile, path, stable)
 
-            parts = await asyncio.to_thread(_split_file, stable)
+            # Prefer one file when Local Bot API (or under cloud 50MB limit).
+            parts = await asyncio.to_thread(
+                _split_file, stable, max_bytes=max_b, chunk_size=chunk_b
+            )
+            if len(parts) > 1:
+                _progress(
+                    phase="packing",
+                    pct=48,
+                    label=(
+                        f"حجم بیشتر از سقف تلگرام است — "
+                        f"{len(parts)} بخش (در بازیابی همه را با هم انتخاب کنید)"
+                    ),
+                    part_i=0,
+                    part_n=len(parts),
+                )
+                await _tg_api(
+                    token,
+                    "sendMessage",
+                    data={
+                        "chat_id": chat_id,
+                        "text": (
+                            f"🗄️ بک‌آپ Astra آماده است ({size / (1024 * 1024):.1f} MB)\n"
+                            f"به‌خاطر سقف تلگرام در {len(parts)} بخش می‌آید.\n"
+                            "برای بازیابی: در صفحه بک‌آپ همهٔ فایل‌های "
+                            f".part01 تا .part{len(parts):02d} را با هم انتخاب کنید."
+                        ),
+                    },
+                    timeout=30.0,
+                )
+            else:
+                _progress(
+                    phase="uploading",
+                    pct=50,
+                    label="ارسال یک‌فایلی به تلگرام…",
+                    part_i=1,
+                    part_n=1,
+                )
+
             sent_ids: list[int] = []
             for i, part in enumerate(parts, start=1):
+                pct = 50 + int(45 * (i - 1) / max(len(parts), 1))
+                _progress(
+                    phase="uploading",
+                    pct=pct,
+                    label=(
+                        f"ارسال بخش {i}/{len(parts)} به تلگرام…"
+                        if len(parts) > 1
+                        else "در حال آپلود فایل به تلگرام…"
+                    ),
+                    part_i=i,
+                    part_n=len(parts),
+                )
                 caption = _caption(
                     filename=filename,
                     size=size,
@@ -377,14 +486,13 @@ async def send_backup_to_telegram(
                                 "application/zip",
                             )
                         },
-                        timeout=300.0,
+                        timeout=600.0 if _tg_is_local_api() else 300.0,
                     )
                 msg = payload.get("result") if isinstance(payload.get("result"), dict) else {}
                 mid = msg.get("message_id")
                 if mid is not None:
                     sent_ids.append(int(mid))
 
-            # Cleanup parts (keep original cache zip)
             for part in parts:
                 if part.resolve() != path.resolve() and part.is_file():
                     try:
@@ -403,11 +511,22 @@ async def send_backup_to_telegram(
                 "filename": filename,
                 "bytes": size,
                 "parts": len(parts),
+                "single_file": len(parts) == 1,
+                "local_api": _tg_is_local_api(),
                 "message_ids": sent_ids,
                 "chat_id": chat_id,
                 "sent_at": _utc_now().isoformat(),
             }
-            _write_state(
+            _progress(
+                phase="done",
+                pct=100,
+                label=(
+                    "ارسال شد (یک فایل)"
+                    if len(parts) == 1
+                    else f"ارسال شد ({len(parts)} بخش — در بازیابی همه را با هم انتخاب کنید)"
+                ),
+                part_i=len(parts),
+                part_n=len(parts),
                 sending=False,
                 last_ok=True,
                 last_error=None,
@@ -418,15 +537,19 @@ async def send_backup_to_telegram(
                 last_reason=reason,
             )
             logger.info(
-                "telegram backup sent reason=%s file=%s bytes=%s parts=%s",
+                "telegram backup sent reason=%s file=%s bytes=%s parts=%s local=%s",
                 reason,
                 filename,
                 size,
                 len(parts),
+                _tg_is_local_api(),
             )
             return result
         except Exception as exc:
-            _write_state(
+            _progress(
+                phase="error",
+                pct=0,
+                label=str(exc)[:200],
                 sending=False,
                 last_ok=False,
                 last_error=str(exc)[:500],

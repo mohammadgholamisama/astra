@@ -439,6 +439,86 @@ def _safe_extract_member(zf: zipfile.ZipFile, name: str, dest_dir: Path) -> Path
     return target
 
 
+_PART_RE = re.compile(r"\.part(\d+)\.zip$", re.IGNORECASE)
+
+
+def sort_backup_part_paths(paths: list[Path]) -> list[Path]:
+    """Order Telegram split parts: name.part01.zip, part02, … then plain zips."""
+
+    def key(p: Path) -> tuple[int, int, str]:
+        m = _PART_RE.search(p.name)
+        if m:
+            return (0, int(m.group(1)), p.name.lower())
+        return (1, 0, p.name.lower())
+
+    return sorted(paths, key=key)
+
+
+def join_backup_parts(part_paths: list[Path], dest: Path) -> Path:
+    """Concatenate Telegram backup parts into one ZIP at dest."""
+    if not part_paths:
+        raise BackupError("هیچ فایلی برای چسباندن انتخاب نشده")
+    ordered = sort_backup_part_paths(part_paths)
+    if len(ordered) == 1:
+        src = ordered[0]
+        if src.resolve() != dest.resolve():
+            shutil.copyfile(src, dest)
+        return dest
+
+    # Same stem family check (ignore .partNN)
+    stems = []
+    for p in ordered:
+        m = _PART_RE.search(p.name)
+        stems.append(_PART_RE.sub(".zip", p.name) if m else p.name)
+    base = stems[0].lower()
+    if any(s.lower() != base for s in stems):
+        raise BackupError(
+            "فایل‌های انتخاب‌شده از یک بک‌آپ نیستند — "
+            "همهٔ بخش‌های همان نام (part01/part02/…) را با هم بفرستید"
+        )
+
+    # Detect missing part indexes when all look like parts
+    idxs = []
+    for p in ordered:
+        m = _PART_RE.search(p.name)
+        if m:
+            idxs.append(int(m.group(1)))
+    if idxs:
+        expect = list(range(min(idxs), max(idxs) + 1))
+        if sorted(idxs) != expect:
+            raise BackupError(
+                f"بخش‌ها ناقص‌اند — انتظار {expect[0]:02d} تا {expect[-1]:02d}، "
+                f"دریافت‌شده: {', '.join(f'{i:02d}' for i in sorted(idxs))}"
+            )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    written = 0
+    with dest.open("wb") as out:
+        for p in ordered:
+            with p.open("rb") as inp:
+                while True:
+                    chunk = inp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise BackupError(
+                            "حجم فایل بک‌آپ بیش از حد مجاز است (حداکثر ۲ گیگابایت)"
+                        )
+                    out.write(chunk)
+
+    if written < 64:
+        raise BackupError("فایل چسبانده‌شده خالی است")
+    if not zipfile.is_zipfile(dest):
+        raise BackupError(
+            "بعد از چسباندن بخش‌ها ZIP معتبر نشد — "
+            "مطمئن شوید همهٔ partها را کامل و به ترتیب انتخاب کرده‌اید"
+        )
+    return dest
+
+
 def validate_and_extract_backup(
     upload_path: Path, work_dir: Path
 ) -> tuple[Path, dict[str, Any]]:
@@ -449,7 +529,10 @@ def validate_and_extract_backup(
         raise BackupError("حجم فایل بک‌آپ بیش از حد مجاز است (حداکثر ۲ گیگابایت)")
 
     if not zipfile.is_zipfile(upload_path):
-        raise BackupError("فایل باید یک آرشیو ZIP معتبر باشد (خروجی دکمه دانلود بک‌آپ)")
+        raise BackupError(
+            "فایل باید یک آرشیو ZIP معتبر باشد "
+            "(یک فایل کامل، یا همهٔ بخش‌های .part تلگرام با هم)"
+        )
 
     with zipfile.ZipFile(upload_path, "r") as zf:
         names = [n.replace("\\", "/") for n in zf.namelist()]

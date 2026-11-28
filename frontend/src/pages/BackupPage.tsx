@@ -39,6 +39,7 @@ type TelegramBackupSettings = {
   min_interval_min?: number;
   max_interval_min?: number;
   max_file_mb?: number;
+  local_api?: boolean;
   last_sent_at?: string | null;
   last_ok?: boolean | null;
   last_error?: string | null;
@@ -46,6 +47,11 @@ type TelegramBackupSettings = {
   last_bytes?: number | null;
   last_parts?: number | null;
   sending?: boolean;
+  progress_phase?: string;
+  progress_pct?: number;
+  progress_label?: string;
+  progress_part_i?: number | null;
+  progress_part_n?: number | null;
 };
 
 type BackupStatus = {
@@ -127,7 +133,7 @@ export default function BackupPage() {
   const logout = useAuth((s) => s.logout);
   const nav = useNavigate();
   const fileRef = useRef<HTMLInputElement>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [confirmText, setConfirmText] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
@@ -137,13 +143,14 @@ export default function BackupPage() {
   const [tgInterval, setTgInterval] = useState("180");
   const [tgEnabled, setTgEnabled] = useState(false);
   const [tgHydrated, setTgHydrated] = useState(false);
+  const [tgSendingLocal, setTgSendingLocal] = useState(false);
 
   const { data: status, isLoading, error, refetch } = useQuery({
     queryKey: ["backup-status"],
     queryFn: () => api<BackupStatus>("/api/admin/backup/status"),
     refetchInterval: (q) => {
       const tg = q.state.data?.telegram;
-      return tg?.sending ? 4000 : false;
+      return tg?.sending || tgSendingLocal ? 1000 : false;
     },
   });
 
@@ -157,25 +164,29 @@ export default function BackupPage() {
     setTgHydrated(true);
   }, [tg, tgHydrated]);
 
-  const pickFile = useCallback((next: File | null) => {
-    if (!next) {
-      setFile(null);
+  const pickFiles = useCallback((next: FileList | File[] | null) => {
+    if (!next || (Array.isArray(next) ? next.length === 0 : next.length === 0)) {
+      setFiles([]);
       return;
     }
-    const name = next.name.toLowerCase();
-    if (!name.endsWith(".zip")) {
-      setMsg({ type: "err", text: "فقط فایل ZIP بک‌آپ Astra را انتخاب کنید" });
+    const list = Array.from(next as FileList | File[]);
+    const bad = list.find((f) => !f.name.toLowerCase().endsWith(".zip"));
+    if (bad) {
+      setMsg({
+        type: "err",
+        text: "فقط ZIP کامل یا بخش‌های .part تلگرام را انتخاب کنید",
+      });
       return;
     }
-    setFile(next);
+    setFiles(list);
     setMsg(null);
   }, []);
 
   const restore = useMutation({
     mutationFn: async () => {
-      if (!file) throw new Error("فایل بک‌آپ را انتخاب کنید");
+      if (!files.length) throw new Error("فایل بک‌آپ را انتخاب کنید");
       const fd = new FormData();
-      fd.append("file", file);
+      for (const f of files) fd.append("files", f);
       return api<RestoreResult>("/api/admin/backup/restore", {
         method: "POST",
         body: fd,
@@ -190,7 +201,7 @@ export default function BackupPage() {
           res.message +
           (res.safety_copy ? ` · کپی ایمنی: ${res.safety_copy}` : ""),
       });
-      setFile(null);
+      setFiles([]);
       setConfirmText("");
       if (fileRef.current) fileRef.current.value = "";
       qc.clear();
@@ -403,31 +414,56 @@ export default function BackupPage() {
   });
 
   const sendTelegram = useMutation({
-    mutationFn: () =>
-      api<{
-        ok?: boolean;
-        filename?: string;
-        bytes?: number;
-        parts?: number;
-        chat_id?: string;
-      }>("/api/admin/backup/telegram/send?force=true", {
-        method: "POST",
-        timeoutMs: 45 * 60 * 1000,
-      }),
+    mutationFn: async () => {
+      setTgSendingLocal(true);
+      setMsg(null);
+      const started = await api<{ ok?: boolean; started?: boolean; message?: string }>(
+        "/api/admin/backup/telegram/send?force=true",
+        { method: "POST", timeoutMs: 30_000 }
+      );
+      // Poll until background send finishes.
+      let lastLabel = started.message || "ارسال شروع شد…";
+      for (let i = 0; i < 900; i++) {
+        await new Promise((r) => window.setTimeout(r, 1000));
+        const st = await api<BackupStatus>("/api/admin/backup/status", {
+          timeoutMs: 15_000,
+        });
+        qc.setQueryData(["backup-status"], st);
+        const t = st.telegram;
+        if (t?.progress_label) lastLabel = t.progress_label;
+        if (!t?.sending) {
+          if (t?.last_ok === false) {
+            throw new Error(t.last_error || lastLabel || "ارسال ناموفق");
+          }
+          return {
+            ok: true,
+            filename: t?.last_filename || undefined,
+            bytes: t?.last_bytes || undefined,
+            parts: t?.last_parts || undefined,
+            label: lastLabel,
+          };
+        }
+      }
+      throw new Error("زمان ارسال تمام شد — وضعیت را از تلگرام چک کنید");
+    },
     onSuccess: (res) => {
+      setTgSendingLocal(false);
       const parts =
         res.parts && res.parts > 1
-          ? ` · ${toFaDigits(String(res.parts))} بخش`
+          ? ` · ${toFaDigits(String(res.parts))} بخش (برای بازیابی همه را با هم انتخاب کنید)`
           : "";
       setMsg({
         type: "ok",
-        text: `بک‌آپ کامل به تلگرام ارسال شد: ${res.filename || "فایل"}${
-          res.bytes ? ` (${formatBytes(res.bytes)})` : ""
-        }${parts}`,
+        text:
+          res.label ||
+          `بک‌آپ کامل به تلگرام ارسال شد: ${res.filename || "فایل"}${
+            res.bytes ? ` (${formatBytes(res.bytes)})` : ""
+          }${parts}`,
       });
       void qc.invalidateQueries({ queryKey: ["backup-status"] });
     },
     onError: (e: Error) => {
+      setTgSendingLocal(false);
       setMsg({
         type: "err",
         text: e instanceof ApiError ? e.message : e.message,
@@ -446,13 +482,24 @@ export default function BackupPage() {
     saveTelegram.isPending ||
     testTelegram.isPending ||
     sendTelegram.isPending ||
+    tgSendingLocal ||
     Boolean(tg?.sending);
   const canTestOrSend =
     Boolean(tg?.configured || (tgToken.trim() && tgChatId.trim()) || tg?.bot_token_set) &&
     Boolean(tgChatId.trim() || tg?.chat_id);
+  const tgProgressPct = Math.max(
+    0,
+    Math.min(100, Number(tg?.progress_pct || (tgBusy && sendTelegram.isPending ? 5 : 0)))
+  );
+  const tgProgressLabel =
+    tg?.progress_label ||
+    (tgBusy && (sendTelegram.isPending || tg?.sending)
+      ? "در حال ارسال بک‌آپ به تلگرام…"
+      : "");
+  const filesTotalBytes = files.reduce((s, f) => s + (f.size || 0), 0);
 
   const canRestore =
-    !!file &&
+    files.length > 0 &&
     confirmText.trim() === "بازیابی" &&
     !restore.isPending &&
     status?.supported !== false;
@@ -695,10 +742,10 @@ export default function BackupPage() {
                     sendTelegram.mutate();
                   }}
                 >
-                  {sendTelegram.isPending || tg?.sending ? (
+                  {sendTelegram.isPending || tg?.sending || tgSendingLocal ? (
                     <>
                       <Loader2 size={18} className="spin" />
-                      ساخت و ارسال…
+                      در حال ارسال…
                     </>
                   ) : (
                     <>
@@ -708,6 +755,30 @@ export default function BackupPage() {
                   )}
                 </button>
               </div>
+
+              {sendTelegram.isPending || tgSendingLocal || tg?.sending ? (
+                <div className="backup-tg-progress" aria-live="polite">
+                  <div className="backup-tg-progress-top">
+                    <span>{tgProgressLabel || "در حال ارسال…"}</span>
+                    <strong>{toFaDigits(String(Math.max(tgProgressPct, 3)))}٪</strong>
+                  </div>
+                  <div className="backup-tg-progress-track">
+                    <div
+                      className="backup-tg-progress-fill"
+                      style={{ width: `${Math.max(tgProgressPct, 3)}%` }}
+                    />
+                  </div>
+                  {tg?.progress_part_n && Number(tg.progress_part_n) > 1 ? (
+                    <p className="field-hint" style={{ margin: "6px 0 0" }}>
+                      بخش {toFaDigits(String(tg.progress_part_i || 0))} از{" "}
+                      {toFaDigits(String(tg.progress_part_n))}
+                      {" · "}
+                      سقف ربات تلگرام حدود {toFaDigits(String(tg.max_file_mb || 49))} مگ
+                      است؛ برای بازیابی همهٔ بخش‌ها را با هم انتخاب کنید
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </form>
 
             <div className="backup-tg-meta" aria-live="polite">
@@ -785,16 +856,24 @@ export default function BackupPage() {
                 <Upload size={22} />
               </div>
               <h2>بازیابی بک‌آپ</h2>
-              <p>دیتابیس فعلی با فایل ZIP عوض می‌شود. قبلش کپی ایمنی خودکار ساخته می‌شود.</p>
+              <p>
+                یک ZIP کامل، یا همهٔ بخش‌های تلگرام (.part01 / .part02 / …) را با هم
+                انتخاب کنید — خودش یکی می‌شود و بازیابی می‌کند.
+              </p>
 
               <div className="backup-warn-inline">
                 <AlertTriangle size={16} />
-                <span>فقط ZIP خروجی همین پنل — بعد از بازیابی دوباره وارد شوید</span>
+                <span>
+                  اگر از تلگرام چند تکه آمد، همه را یکجا انتخاب کنید — بعد از بازیابی دوباره
+                  وارد شوید
+                </span>
               </div>
 
               <form onSubmit={onRestoreSubmit} className="backup-restore-form">
                 <div
-                  className={`backup-dropzone${dragOver ? " over" : ""}${file ? " has-file" : ""}`}
+                  className={`backup-dropzone${dragOver ? " over" : ""}${
+                    files.length ? " has-file" : ""
+                  }`}
                   onDragEnter={(e) => {
                     e.preventDefault();
                     setDragOver(true);
@@ -810,8 +889,7 @@ export default function BackupPage() {
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragOver(false);
-                    const dropped = e.dataTransfer.files?.[0] || null;
-                    pickFile(dropped);
+                    pickFiles(e.dataTransfer.files);
                     if (fileRef.current) fileRef.current.value = "";
                   }}
                   onClick={() => fileRef.current?.click()}
@@ -828,24 +906,34 @@ export default function BackupPage() {
                     ref={fileRef}
                     type="file"
                     accept=".zip,application/zip"
+                    multiple
                     className="backup-file-input"
-                    onChange={(e) => pickFile(e.target.files?.[0] || null)}
+                    onChange={(e) => pickFiles(e.target.files)}
                   />
-                  {file ? (
-                    <div className="backup-file-chip">
+                  {files.length > 0 ? (
+                    <div className="backup-file-chip backup-file-chip-multi">
                       <FileArchive size={28} />
                       <div className="backup-file-meta">
-                        <strong dir="ltr" title={file.name}>
-                          {file.name}
+                        <strong dir="ltr" title={files.map((f) => f.name).join(", ")}>
+                          {files.length === 1
+                            ? files[0].name
+                            : `${files.length} فایل · ${files
+                                .map((f) => f.name)
+                                .join(" + ")}`}
                         </strong>
-                        <span>{formatBytes(file.size)}</span>
+                        <span>
+                          {formatBytes(filesTotalBytes)}
+                          {files.length > 1
+                            ? ` · ${toFaDigits(String(files.length))} بخش`
+                            : ""}
+                        </span>
                       </div>
                       <button
                         type="button"
                         className="btn ghost sm"
                         onClick={(e) => {
                           e.stopPropagation();
-                          pickFile(null);
+                          pickFiles(null);
                           if (fileRef.current) fileRef.current.value = "";
                         }}
                       >
@@ -855,8 +943,8 @@ export default function BackupPage() {
                   ) : (
                     <div className="backup-drop-hint">
                       <Upload size={28} strokeWidth={1.6} />
-                      <strong>فایل را بکشید و رها کنید</strong>
-                      <span>یا برای انتخاب کلیک کنید · فقط .zip</span>
+                      <strong>فایل(ها) را بکشید و رها کنید</strong>
+                      <span>یک ZIP کامل یا همهٔ .partهای تلگرام با هم</span>
                       {status.max_upload_bytes ? (
                         <span className="backup-drop-limit">
                           حداکثر {formatBytes(status.max_upload_bytes)}

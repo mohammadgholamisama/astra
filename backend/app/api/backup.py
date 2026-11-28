@@ -153,15 +153,23 @@ async def test_backup_telegram(
 @router.post("/api/admin/backup/telegram/send")
 async def send_backup_telegram(
     force: bool = Query(True, description="Rebuild zip before send"),
+    wait: bool = Query(
+        False,
+        description="If true, block until send finishes; default starts in background",
+    ),
     _admin: Admin = Depends(get_session_admin_only),
 ):
-    """Build full DB backup now and send it to the configured Telegram chat."""
-    if _lock.locked():
+    """Build full DB backup and send to Telegram.
+
+    Default: start in background and return immediately — poll
+    ``GET /api/admin/backup/telegram`` for ``progress_*`` / ``sending``.
+    """
+    if _lock.locked() or tg_bak._send_lock.locked():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "code": "BACKUP_BUSY",
-                "message": "بک‌آپ/بازیابی دیگری در حال اجراست",
+                "message": "بک‌آپ/ارسال دیگری در حال اجراست",
             },
         )
 
@@ -171,38 +179,53 @@ async def send_backup_telegram(
                 force_rebuild=bool(force), reason="manual"
             )
 
-    try:
-        return await asyncio.wait_for(_run(), timeout=45 * 60)
-    except asyncio.TimeoutError as exc:
-        raise HTTPException(
-            status_code=504,
-            detail={
-                "code": "TELEGRAM_SEND_TIMEOUT",
-                "message": "زمان ساخت/ارسال بک‌آپ تمام شد",
-            },
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "TELEGRAM_SEND_INVALID", "message": str(exc)},
-        ) from exc
-    except RuntimeError as exc:
-        msg = str(exc)
-        code = (
-            status.HTTP_409_CONFLICT
-            if "در حال اجراست" in msg
-            else status.HTTP_400_BAD_REQUEST
-        )
-        raise HTTPException(
-            status_code=code,
-            detail={"code": "TELEGRAM_SEND_FAILED", "message": msg},
-        ) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("telegram send endpoint failed")
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "TELEGRAM_SEND_FAILED", "message": str(exc)},
-        ) from exc
+    if wait:
+        try:
+            return await asyncio.wait_for(_run(), timeout=45 * 60)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "code": "TELEGRAM_SEND_TIMEOUT",
+                    "message": "زمان ساخت/ارسال بک‌آپ تمام شد",
+                },
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "TELEGRAM_SEND_INVALID", "message": str(exc)},
+            ) from exc
+        except RuntimeError as exc:
+            msg = str(exc)
+            code = (
+                status.HTTP_409_CONFLICT
+                if "در حال اجراست" in msg
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(
+                status_code=code,
+                detail={"code": "TELEGRAM_SEND_FAILED", "message": msg},
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("telegram send endpoint failed")
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "TELEGRAM_SEND_FAILED", "message": str(exc)},
+            ) from exc
+
+    async def _bg() -> None:
+        try:
+            await _run()
+        except Exception:  # noqa: BLE001
+            logger.exception("background telegram backup failed")
+
+    tg_bak._progress(phase="prepare", pct=1, label="صف ارسال — شروع می‌شود…")
+    asyncio.create_task(_bg(), name="astra-tg-backup-manual")
+    return {
+        "ok": True,
+        "started": True,
+        "message": "ارسال شروع شد — پیشرفت را از نوار ببینید",
+    }
 
 
 @router.get("/api/admin/backup/prepare")
@@ -301,48 +324,81 @@ async def download_backup(_admin: Admin = Depends(get_session_admin_only)):
 
 @router.post("/api/admin/backup/restore")
 async def restore_backup(
-    file: UploadFile = File(..., description="Astra backup zip"),
+    files: list[UploadFile] | None = File(
+        None, description="Astra backup zip, or all .partNN.zip pieces together"
+    ),
+    file: UploadFile | None = File(
+        None, description="Legacy single-file field (same as files[0])"
+    ),
     _admin: Admin = Depends(get_session_admin_only),
 ):
-    """Replace live database with an uploaded Astra backup zip."""
+    """Replace live database with an uploaded Astra backup zip.
+
+    Accepts one complete zip, or all Telegram ``.part01.zip`` / ``.part02.zip``
+    pieces together — they are joined automatically before restore.
+    """
     if _lock.locked():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "BACKUP_BUSY", "message": "عملیات بک‌آپ/بازیابی دیگری در حال اجراست"},
         )
 
-    name = (file.filename or "").lower()
-    if name and not (name.endswith(".zip") or name.endswith(".astra.zip")):
+    uploads: list[UploadFile] = []
+    if files:
+        uploads.extend([f for f in files if f is not None and (f.filename or "").strip()])
+    if file is not None and (file.filename or "").strip():
+        uploads.append(file)
+    if not uploads:
         raise HTTPException(
             status_code=400,
             detail={
                 "code": "INVALID_FILE",
-                "message": "فقط فایل ZIP خروجی همین صفحه را آپلود کنید",
+                "message": "فایل بک‌آپ را انتخاب کنید (یک ZIP کامل یا همهٔ بخش‌های .part)",
             },
         )
+
+    for up in uploads:
+        name = (up.filename or "").lower()
+        if name and not (name.endswith(".zip") or name.endswith(".astra.zip")):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "INVALID_FILE",
+                    "message": "فقط فایل ZIP / بخش‌های .part خروجی بک‌آپ را آپلود کنید",
+                },
+            )
 
     async with _lock:
         with tempfile.TemporaryDirectory(prefix="astra-restore-") as tmp:
             work = Path(tmp)
-            upload_path = work / "upload.zip"
-            # Stream upload to disk with size cap
-            written = 0
+            part_paths: list[Path] = []
+            total_written = 0
             try:
-                with upload_path.open("wb") as out:
-                    while True:
-                        chunk = await file.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if written > bak.MAX_UPLOAD_BYTES:
-                            raise bak.BackupError(
-                                "حجم فایل بک‌آپ بیش از حد مجاز است (حداکثر ۲ گیگابایت)"
-                            )
-                        out.write(chunk)
+                for idx, up in enumerate(uploads):
+                    safe_name = Path(up.filename or f"part-{idx}.zip").name
+                    dest = work / f"in-{idx:02d}-{safe_name}"
+                    with dest.open("wb") as out:
+                        while True:
+                            chunk = await up.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > bak.MAX_UPLOAD_BYTES:
+                                raise bak.BackupError(
+                                    "حجم فایل بک‌آپ بیش از حد مجاز است (حداکثر ۲ گیگابایت)"
+                                )
+                            out.write(chunk)
+                    part_paths.append(dest)
             finally:
-                await file.close()
+                for up in uploads:
+                    try:
+                        await up.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
+            upload_path = work / "upload.zip"
             try:
+                await asyncio.to_thread(bak.join_backup_parts, part_paths, upload_path)
                 db_file, manifest = await asyncio.to_thread(
                     bak.validate_and_extract_backup, upload_path, work
                 )
