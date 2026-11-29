@@ -91,9 +91,11 @@ _bg_usage_sem = asyncio.Semaphore(2)
 _feed_cache: dict[tuple[int, bool, str], tuple[float, bytes, bool]] = {}
 # Longer TTL = more instant Update hits (apps still send no-cache; server is warm).
 # V2Box / Happ / v2rayNG hammer Update; keep warm bodies for minutes.
-_FEED_CACHE_TTL = 300.0
+# Curated feed includes a random leftover-20 tail — keep TTL short so each
+# VPN «Update» can rotate those configs without hammering DB every tap.
+_FEED_CACHE_TTL = 35.0
 # Emergency/raw bodies must expire fast so group config_tag names replace them
-_FEED_CACHE_TTL_PARTIAL = 25.0
+_FEED_CACHE_TTL_PARTIAL = 20.0
 _FEED_CACHE_MAX = 4000
 
 # Token→body cache: serve Update with ZERO DB checkout (survives pool starve).
@@ -102,7 +104,7 @@ _token_feed_cache: dict[tuple[str, str], tuple[float, bytes, dict]] = {}
 _TOKEN_FEED_MAX = 6000
 # Shared across uvicorn workers — memory miss still hits disk warm body.
 _TOKEN_DISK_DIR = Path("/tmp/astra_sub_tok")
-_TOKEN_DISK_TTL = 360.0
+_TOKEN_DISK_TTL = 40.0
 
 # Background ranked rebuild after emergency-first miss (debounced).
 _bg_rank_last: dict[int, float] = {}

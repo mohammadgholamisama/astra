@@ -4,8 +4,8 @@ Layout (every config participates — ping only ranks inside a slot):
   1) up to 20 مستقیم — sorted by usage_cost↑ then quality
   2) up to 50 تانل — sorted by usage_cost↑ then quality
   3) up to 9 گیمینگ — sorted by usage_cost↑ then quality
-  4) up to 20 leftover — best remaining (extra of above + other),
-     quality-first (test scores when present)
+  4) up to 20 leftover — from remaining configs NOT already in the sub
+     (best pool, randomly sampled each build so Update rotates)
 
 Missing buckets shrink cleanly: 5 direct + only tunnels → 5 + 50 + 0 + 20.
 Category comes ONLY from group.order_kind — never from remark text.
@@ -13,6 +13,7 @@ Category comes ONLY from group.order_kind — never from remark text.
 
 from __future__ import annotations
 
+import random
 from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
@@ -93,6 +94,8 @@ def arrange_by_category_slots(
     tunnel_slot: int = TUNNEL_SLOT,
     gaming_slot: int = GAMING_SLOT,
     leftover_slot: int = LEFTOVER_SLOT,
+    leftover_random: bool = False,
+    leftover_pool_factor: int = 4,
     # Deprecated kwargs kept so old call sites don't break
     tunnel_per_cost: int | None = None,
     tunnel_budget: int | None = None,
@@ -101,6 +104,10 @@ def arrange_by_category_slots(
 
     ``category_of`` must return group.order_kind (or alias). Labels are ignored.
     Empty buckets simply contribute zero rows — never steal from another kind.
+
+    When ``leftover_random`` is True, the last N slots are a random sample from
+    the best leftover pool (configs not already picked in direct/tunnel/gaming),
+    so each subscription Update can rotate the tail without touching the head.
     """
     # Honor legacy tunnel_budget/tunnel_per_cost if a caller still passes them
     # without tunnel_slot — treat as a flat tunnel window size.
@@ -226,11 +233,47 @@ def arrange_by_category_slots(
         head.append(it)
         picked.add(id(it))
 
-    # 4) leftover — best remaining, capped so feed stays 20+50+9+20
+    # 4) leftover — from configs NOT already in the sub head (20+50+9).
     leftover = [it for it in items if id(it) not in picked]
     leftover.sort(key=segment_key)
     lim = max(0, int(leftover_slot))
-    return head + leftover[:lim]
+    if lim <= 0 or not leftover:
+        return head
+    if not leftover_random or len(leftover) <= lim:
+        return head + leftover[:lim]
+    # Best pool (quality-sorted) then random sample so Update rotates.
+    factor = max(1, int(leftover_pool_factor or 4))
+    pool_n = min(len(leftover), max(lim, lim * factor))
+    pool = leftover[:pool_n]
+    picked_tail = random.sample(pool, lim)
+    picked_tail.sort(key=segment_key)
+    return head + picked_tail
+
+
+def pick_random_leftover(
+    items: list[T],
+    *,
+    head_n: int,
+    leftover_n: int = LEFTOVER_SLOT,
+    pool_factor: int = 4,
+) -> list[T]:
+    """Keep ``head_n`` prefix; fill leftover with a rotating random sample of the rest.
+
+    Used for ISP-ordered feeds where category slots were skipped but the last
+    20 still must rotate from configs not already in the head.
+    """
+    if leftover_n <= 0 or len(items) <= head_n:
+        return list(items[: max(0, head_n + leftover_n)])
+    head = list(items[:head_n])
+    rest = list(items[head_n:])
+    if len(rest) <= leftover_n:
+        return head + rest
+    pool_n = min(len(rest), max(leftover_n, leftover_n * max(1, int(pool_factor))))
+    pool = rest[:pool_n]
+    picked = random.sample(pool, leftover_n)
+    pos = {id(x): i for i, x in enumerate(rest)}
+    picked.sort(key=lambda x: pos.get(id(x), 10**9))
+    return head + picked
 
 
 def arrange_rank_dicts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -297,11 +340,13 @@ def arrange_subscription_rows(
     rows: list[dict[str, Any]],
     *,
     ping_rank_of: Callable[[dict[str, Any]], Any] | None = None,
+    leftover_random: bool = True,
 ) -> list[dict[str, Any]]:
     """Order one user's sub feed by group.order_kind slots.
 
     Layout is fixed whether or not AstraPing has scores:
-      20 direct → 50 tunnel → 9 gaming → 20 leftover (best remaining)
+      20 direct → 50 tunnel → 9 gaming → 20 leftover
+      (leftover = random sample from best configs not already in the head)
 
     ``ping_rank_of`` only ranks *inside* a slot (lower positive = better).
     Missing / non-positive rank → still stays in its order_kind slot.
@@ -332,4 +377,5 @@ def arrange_subscription_rows(
         label_of=lambda row: str(row.get("config_tag") or ""),
         category_of=_kind,
         cost_of=lambda row: row.get("usage_cost"),
+        leftover_random=bool(leftover_random),
     )

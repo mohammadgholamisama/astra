@@ -315,17 +315,32 @@ function yieldUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+const ASTRAPING_UA = 'AstraPing/1.5.3';
+
 /** Ask Astra for the full probe feed (includes globally-hidden endpoints). */
 function withProbeQuery(url: string): string {
   const raw = url.trim();
   try {
     const u = new URL(raw);
-    if (!u.searchParams.has('probe')) u.searchParams.set('probe', '1');
+    u.searchParams.set('probe', '1');
+    u.searchParams.set('full', '1');
+    // Bust CDN / phone caches that previously stored HTML or empty feeds.
+    u.searchParams.set('_', String(Date.now()));
     return u.toString();
   } catch {
-    if (/[?&]probe=/i.test(raw)) return raw;
-    return raw.includes('?') ? `${raw}&probe=1` : `${raw}?probe=1`;
+    const join = raw.includes('?') ? '&' : '?';
+    return `${raw}${join}probe=1&full=1&_=${Date.now()}`;
   }
+}
+
+function looksLikeHtml(body: string): boolean {
+  const head = body.slice(0, 280).toLowerCase();
+  return (
+    head.includes('<!doctype html') ||
+    head.includes('<html') ||
+    head.includes('<head') ||
+    head.includes('<body')
+  );
 }
 
 async function fetchOnce(url: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
@@ -336,18 +351,26 @@ async function fetchOnce(url: string, timeoutMs: number, signal?: AbortSignal): 
   try {
     const res = await fetch(withProbeQuery(url), {
       signal: controller.signal,
+      redirect: 'follow',
       headers: {
-        // Probe UA — server includes hidden configs for AstraPing only
-        'User-Agent': 'AstraPing/1.2.7',
+        // Probe UA — server includes full inventory for AstraPing only
+        'User-Agent': ASTRAPING_UA,
         Accept: 'text/plain,application/octet-stream,*/*',
         'X-Astra-Probe': '1',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-store',
+        Pragma: 'no-cache',
       },
     });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    return await res.text();
+    const body = await res.text();
+    if (looksLikeHtml(body)) {
+      throw new Error(
+        'به‌جای لیست کانفیگ، صفحه HTML برگشت — لینک ساب را بدون /info بزن',
+      );
+    }
+    return body;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
@@ -357,7 +380,7 @@ async function fetchOnce(url: string, timeoutMs: number, signal?: AbortSignal): 
 /** Large subs can be slow — long timeout + retries. */
 export async function fetchSubscription(
   url: string,
-  timeoutMs = 90000,
+  timeoutMs = 120000,
   signal?: AbortSignal,
 ): Promise<string> {
   let lastErr: unknown;
@@ -372,7 +395,7 @@ export async function fetchSubscription(
     } catch (e) {
       lastErr = e;
       if (signal?.aborted) throw e;
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 600 * attempt));
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 700 * attempt));
     }
   }
   const msg =
@@ -384,22 +407,46 @@ export async function fetchSubscription(
   throw new Error(`دریافت ساب ناموفق: ${msg}`);
 }
 
+function decodeSubscriptionText(raw: string): string {
+  const trimmed = raw.trim().replace(/^\uFEFF/, '');
+  if (!trimmed) return '';
+  if (extractShareLinks(trimmed).length > 0) return trimmed;
+
+  // Whole-body base64 (Astra /sub feed)
+  try {
+    const compact = trimmed.replace(/\s+/g, '');
+    const decoded = decodeBase64Loose(compact);
+    if (extractShareLinks(decoded).length > 0) return decoded;
+  } catch {
+    /* continue */
+  }
+
+  // Line-wise base64 (some panels wrap each chunk)
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    const parts: string[] = [];
+    for (const line of lines) {
+      if (extractShareLinks(line).length > 0) {
+        parts.push(line);
+        continue;
+      }
+      try {
+        const d = decodeBase64Loose(line.replace(/\s+/g, ''));
+        if (extractShareLinks(d).length > 0) parts.push(d);
+      } catch {
+        /* skip */
+      }
+    }
+    if (parts.length) return parts.join('\n');
+  }
+  return trimmed;
+}
+
 export async function parseSubscriptionBody(
   body: string,
   onProgress?: (done: number, total: number) => void,
 ): Promise<ParsedConfig[]> {
-  const trimmed = body.trim().replace(/^\uFEFF/, '');
-  let text = trimmed;
-  const direct = extractShareLinks(trimmed);
-  if (direct.length === 0) {
-    try {
-      // URL-safe / whitespace-stripped base64 payloads are common
-      const compact = trimmed.replace(/\s+/g, '');
-      text = decodeBase64Loose(compact);
-    } catch {
-      text = trimmed;
-    }
-  }
+  const text = decodeSubscriptionText(body);
   const links = extractShareLinks(text);
   const out: ParsedConfig[] = [];
   const seen = new Set<string>();
@@ -454,11 +501,18 @@ export async function loadConfigsFromSubUrl(
   },
 ): Promise<ParsedConfig[]> {
   opts?.onStatus?.('دانلود ساب…');
-  const body = await fetchSubscription(url, 90000, opts?.signal);
+  const body = await fetchSubscription(url, 120000, opts?.signal);
   opts?.onStatus?.('پارس کانفیگ‌ها…');
-  return parseSubscriptionBody(body, (done, total) => {
+  const configs = await parseSubscriptionBody(body, (done, total) => {
     opts?.onStatus?.(`پارس ${done}/${total}`);
   });
+  if (configs.length === 0) {
+    throw new Error(
+      'هیچ کانفیگ معتبری در ساب پیدا نشد — لینک /sub/… را بزن (نه /info) و دوباره بارگذاری کن',
+    );
+  }
+  opts?.onStatus?.(`${configs.length} کانفیگ آماده`);
+  return configs;
 }
 
 export { sha256Hex };

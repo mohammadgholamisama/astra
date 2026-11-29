@@ -8437,9 +8437,14 @@ async def collect_links_detailed(
         to_ping_operator,
     )
     from app.services.ping_category_order import (
+        DIRECT_SLOT,
+        GAMING_SLOT,
+        LEFTOVER_SLOT,
         SUB_MAX_CONFIGS,
+        TUNNEL_SLOT,
         arrange_subscription_rows,
         normalize_order_kind,
+        pick_random_leftover,
     )
 
     # Probe / AstraPing (include_hidden): keep every distinct share URI so the
@@ -8506,12 +8511,22 @@ async def collect_links_detailed(
                 str(row.get("link") or ""), operator=_rank_op
             ),
         )
+        # ISP map already encodes ping preference — keep head stable, rotate
+        # the last 20 from configs not already in that head.
+        if not include_hidden:
+            head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
+            rows = pick_random_leftover(
+                rows,
+                head_n=head_n,
+                leftover_n=int(LEFTOVER_SLOT),
+            )
     else:
         rows = arrange_subscription_rows(
             rows,
             ping_rank_of=lambda row: link_order_index(
                 str(row.get("link") or ""), operator=_rank_op
             ),
+            leftover_random=not include_hidden,
         )
 
     # Normal clients: always fill up to SUB_MAX_CONFIGS with best-ranked first

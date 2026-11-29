@@ -137,3 +137,34 @@ def test_unscored_still_fills_order_kind_slots():
     assert all(x["order_kind"] == "tunnel" for x in out[20:70])
     assert all(x["order_kind"] == "gaming" for x in out[70:79])
     assert out[79]["order_kind"] == "other"
+
+
+def test_leftover_random_rotates_from_non_head():
+    """Last 20 come from configs not already in the 20+50+9 head."""
+    from app.services.ping_category_order import arrange_by_category_slots
+
+    items = []
+    for i in range(20):
+        items.append(_row(f"d-{i}", 10 + i, kind="direct", cost=5))
+    for i in range(50):
+        items.append(_row(f"t-{i}", 20 + i, kind="tunnel", cost=5))
+    for i in range(9):
+        items.append(_row(f"g-{i}", 8 + i, kind="gaming", cost=5))
+    for i in range(40):
+        items.append(_row(f"o-{i}", 30 + i, kind="other", cost=9))
+
+    out = arrange_by_category_slots(
+        items,
+        avg_of=lambda d: d["avg_ping"],
+        label_of=lambda d: d["label"],
+        category_of=lambda d: d.get("order_kind") or "",
+        cost_of=lambda d: d.get("usage_cost"),
+        leftover_random=True,
+        leftover_pool_factor=4,
+    )
+    assert len(out) == 99
+    head_labels = {x["label"] for x in out[:79]}
+    tail = out[79:]
+    assert len(tail) == 20
+    assert all(x["label"] not in head_labels for x in tail)
+    assert all(x["order_kind"] == "other" for x in tail)
