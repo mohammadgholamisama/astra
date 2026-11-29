@@ -517,8 +517,9 @@ class SanaeiAdapter(BasePanelAdapter):
                     raw=data,
                 )
 
-            # Already present (same email/uuid) — treat as success, don't burn
-            # legacy addClient 404 storms on panels that only expose /clients/*.
+            # Already present (same email/uuid) — treat as success ONLY when the
+            # conflict name is ours. Never adopt foreign shorts like ``sus`` from
+            # ``already in use: sus`` (UUID collision) onto unrelated Astra users.
             explain = self._explain_fail(resp, data)
             low = (explain or "").lower()
             if "already in use" in low or "already exist" in low or "duplicate" in low:
@@ -529,7 +530,27 @@ class SanaeiAdapter(BasePanelAdapter):
                     flags=re.I,
                 )
                 if m:
-                    email = m.group(1).strip() or email
+                    claimed = m.group(1).strip() or email
+                    try:
+                        from app.services.orchestrator import remote_belongs_to_astra_user
+
+                        if claimed.lower() != str(email).lower() and not remote_belongs_to_astra_user(
+                            str(email), claimed
+                        ):
+                            return AdapterResult(
+                                success=False,
+                                error=explain
+                                or f"email already in use: {claimed} (foreign — refuse adopt)",
+                            )
+                        email = claimed
+                    except Exception:  # noqa: BLE001
+                        # If ownership helper unavailable, never adopt a different name.
+                        if claimed.lower() != str(email).lower():
+                            return AdapterResult(
+                                success=False,
+                                error=explain
+                                or f"email already in use: {claimed} (foreign — refuse adopt)",
+                            )
                 try:
                     got = await self.get_usage(email, email, expand_links=True)
                     if got.success:

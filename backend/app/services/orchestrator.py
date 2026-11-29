@@ -345,6 +345,70 @@ def sanitize_remote_username(name: str) -> str:
     return s[:32]
 
 
+_OWNED_ALIAS_RE = re.compile(
+    r"^(?P<base>.+?)_(?P<kind>[gp])(?P<num>\d+)(?P<extra>[0-9a-fA-F]*)?$",
+    re.IGNORECASE,
+)
+
+
+def remote_belongs_to_astra_user(astra_username: str, remote: str | None) -> bool:
+    """True only when ``remote`` is this Astra user's own panel identity.
+
+    Accepts exact sanitize(username) and owned aliases ``{base}_gN`` / ``{base}_pN[hex]``
+    (including 32-char truncation of the base). Rejects foreign shorts like ``sus``
+    that collision-adopt used to bind onto unrelated users.
+    """
+    base = sanitize_remote_username(astra_username or "")
+    rem = sanitize_remote_username(remote or "")
+    if not base or not rem:
+        return False
+    if rem == base:
+        return True
+    m = _OWNED_ALIAS_RE.match(rem)
+    if not m:
+        return False
+    rem_base = sanitize_remote_username(m.group("base") or "")
+    if not rem_base or len(rem_base) < 3:
+        return False
+    # Truncation-safe: rem_base must be the leading slice of astra base
+    if rem_base == base[: len(rem_base)]:
+        return True
+    return False
+
+
+def owned_remote_or_none(astra_username: str, remote: str | None) -> str | None:
+    """Return sanitized remote only when it belongs to this Astra user."""
+    rem = (remote or "").strip()
+    if not rem:
+        return None
+    if remote_belongs_to_astra_user(astra_username, rem):
+        return sanitize_remote_username(rem)
+    return None
+
+
+def preferred_remote_username(
+    user: "User",
+    account: "PanelAccount",
+    *,
+    shared_panel: bool,
+    group_id: int | None,
+) -> str:
+    """Pick create/modify remote name; never keep a foreign sticky remote."""
+    existing = (getattr(account, "remote_username", None) or "").strip()
+    owned = owned_remote_or_none(getattr(user, "username", "") or "", existing)
+    if owned:
+        return owned
+    if existing and not owned:
+        # Drop contaminated mapping (shared ``sus``, etc.) before recreate.
+        account.remote_username = None
+        if hasattr(account, "remote_id"):
+            account.remote_id = None
+    gid = int(group_id) if group_id else 0
+    if shared_panel and gid > 0:
+        return make_group_remote_username(user.username, gid)
+    return (user.username or "").strip()
+
+
 def make_remote_username_alias(
     astra_username: str,
     *,
@@ -725,29 +789,72 @@ async def create_user_with_collision_alias(
             continue
 
         if last.success:
-            # Ensure remote_username is the name we actually used
-            if not last.remote_username:
-                last.remote_username = payload.username
+            # Ensure remote_username is the name we actually used — and ours.
+            claimed = owned_remote_or_none(
+                astra_username, last.remote_username or payload.username
+            )
+            if not claimed:
+                logger.warning(
+                    "create success with foreign remote panel=%s astra=%s remote=%s — alias",
+                    panel_id,
+                    astra_username,
+                    last.remote_username,
+                )
+                # Do not persist foreign binding; try alias instead.
+                if attempt < 0 and alias_limit > 0:
+                    continue
+                last = _fail_result(
+                    f"foreign remote refused: {last.remote_username or '?'}"
+                )
+                break
+            last.remote_username = claimed
             return last
 
         # Username taken / exists → MODIFY in place (apply new data_limit).
         # Never invent `{base}_p{panel}` twins when the real remote is already there.
+        # CRITICAL: only adopt names that belong to THIS Astra user — never bind
+        # foreign shorts like ``sus`` from ``already in use: sus`` onto unrelated
+        # users (that contaminated quota for dozens of accounts).
         if _is_username_taken_err(last.error) or (
             attempt < 0 and _is_not_found_err(last.error)
         ):
             # Sanaei often says ``email already in use: mamadammmm_p35`` while we
-            # tried ``_g*`` — adopt that live name instead of minting another twin.
+            # tried ``_g*`` — adopt that live name only when it is ours.
             existing = _existing_remote_from_taken_err(last.error)
-            if existing and existing != payload.username:
-                payload.username = existing
+            owned = owned_remote_or_none(astra_username, existing)
+            if owned and owned != payload.username:
+                payload.username = owned
+            elif existing and not owned:
+                logger.warning(
+                    "refuse foreign remote adopt panel=%s astra=%s claimed=%s",
+                    panel_id,
+                    astra_username,
+                    existing,
+                )
+                # Fall through to alias mint — do not modify/get_usage foreign name.
+                if _is_username_taken_err(last.error) or (
+                    attempt < 0 and _is_not_found_err(last.error)
+                ):
+                    continue
             try:
                 mod = await asyncio.wait_for(
                     adapter.modify_user(payload), timeout=timeout
                 )
                 if mod and mod.success:
-                    if not mod.remote_username:
-                        mod.remote_username = payload.username
-                    return mod
+                    claimed = owned_remote_or_none(
+                        astra_username, mod.remote_username or payload.username
+                    )
+                    if not claimed:
+                        # Adapter returned a foreign identity — treat as failure.
+                        logger.warning(
+                            "modify returned foreign remote panel=%s astra=%s remote=%s",
+                            panel_id,
+                            astra_username,
+                            mod.remote_username,
+                        )
+                    else:
+                        mod.remote_username = claimed
+                        return mod
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -761,18 +868,24 @@ async def create_user_with_collision_alias(
                     timeout=probe_timeout,
                 )
                 if usage and usage.success:
-                    if not usage.remote_username:
-                        usage.remote_username = payload.username
-                    return usage
+                    claimed = owned_remote_or_none(
+                        astra_username, usage.remote_username or payload.username
+                    )
+                    if claimed:
+                        usage.remote_username = claimed
+                        return usage
             except TypeError:
                 try:
                     usage = await asyncio.wait_for(
                         adapter.get_usage(payload.username), timeout=probe_timeout
                     )
                     if usage and usage.success:
-                        if not usage.remote_username:
-                            usage.remote_username = payload.username
-                        return usage
+                        claimed = owned_remote_or_none(
+                            astra_username, usage.remote_username or payload.username
+                        )
+                        if claimed:
+                            usage.remote_username = claimed
+                            return usage
                 except Exception:  # noqa: BLE001
                     pass
             except Exception:  # noqa: BLE001
@@ -1074,13 +1187,9 @@ async def provision_user_on_panels(
             account.group_id = gid or account.group_id
 
         shared = panel_counts.get(panel.id, 0) > 1 and gid > 0
-        existing_name = (account.remote_username or "").strip()
-        if existing_name:
-            preferred = existing_name
-        elif shared:
-            preferred = make_group_remote_username(user.username, gid)
-        else:
-            preferred = (user.username or "").strip()
+        preferred = preferred_remote_username(
+            user, account, shared_panel=shared, group_id=gid or None
+        )
 
         payload = build_user_payload(
             user,
@@ -1484,13 +1593,9 @@ async def provision_users_batch(
             elif account.status == PanelAccountStatus.active:
                 continue
             shared = panel_counts.get(panel.id, 0) > 1 and gid > 0
-            existing_name = (account.remote_username or "").strip()
-            if existing_name:
-                preferred = existing_name
-            elif shared:
-                preferred = make_group_remote_username(user.username, gid)
-            else:
-                preferred = (user.username or "").strip()
+            preferred = preferred_remote_username(
+                user, account, shared_panel=shared, group_id=gid or None
+            )
             payload = build_user_payload(
                 user,
                 uuid=account.uuid,
@@ -2040,13 +2145,12 @@ async def _provision_account_now(account_id: int) -> bool:
                     )
                 )
                 active_panel_n = max(1, int(live_panels.scalar() or 1))
-                existing_name = (acc.remote_username or "").strip()
-                if existing_name:
-                    preferred = existing_name
-                elif same_panel > 1 and gid:
-                    preferred = make_group_remote_username(user.username, gid)
-                else:
-                    preferred = (user.username or "").strip()
+                preferred = preferred_remote_username(
+                    user,
+                    acc,
+                    shared_panel=same_panel > 1 and bool(gid),
+                    group_id=gid or None,
+                )
                 payload = build_user_payload(
                     user,
                     uuid=acc.uuid,
@@ -7001,13 +7105,9 @@ async def _retry_all_failed_accounts_inner(
             {},
         )
         shared = user_panel_n.get((int(user.id), int(panel.id)), 0) > 1 and gid > 0
-        existing_name = (a.remote_username or "").strip()
-        if existing_name:
-            preferred = existing_name
-        elif shared:
-            preferred = make_group_remote_username(user.username, gid)
-        else:
-            preferred = (user.username or "").strip()
+        preferred = preferred_remote_username(
+            user, a, shared_panel=shared, group_id=gid or None
+        )
         payload = build_user_payload(
             user,
             uuid=a.uuid,
@@ -9767,6 +9867,12 @@ async def recount_user_used_traffic(
                 account.used_traffic = 0
                 if hasattr(account, "last_remote_raw"):
                     account.last_remote_raw = 0
+            # Foreign sticky remotes (shared ``sus`` etc.) must not keep charging.
+            rem = (account.remote_username or "").strip()
+            if rem and not remote_belongs_to_astra_user(user.username, rem):
+                account.used_traffic = 0
+                if hasattr(account, "last_remote_raw"):
+                    account.last_remote_raw = 0
     else:
         for account in accounts:
             if account.status != PanelAccountStatus.deleted:
@@ -9778,8 +9884,19 @@ async def recount_user_used_traffic(
                 continue
             if _live_raw_for_deleted(account, accounts) >= raw:
                 account.used_traffic = 0
+    # Never let foreign remotes enter the weighted sum (even without shrink).
+    sum_accounts = [
+        a
+        for a in accounts
+        if not (
+            (a.remote_username or "").strip()
+            and not remote_belongs_to_astra_user(
+                user.username, (a.remote_username or "").strip()
+            )
+        )
+    ]
     account_coeffs = await account_coefficients_for_user(db, user, accounts)
-    total = await _weighted_total(accounts, account_coeffs)
+    total = await _weighted_total(sum_accounts, account_coeffs)
     return _assign_user_used_traffic(user, total, allow_shrink=allow_shrink)
 
 

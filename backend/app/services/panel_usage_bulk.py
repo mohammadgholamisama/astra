@@ -653,10 +653,19 @@ async def apply_usage_map_to_panel(
     # Index siblings sharing the same remote on this panel so one meter
     # updates every group row (weighted path dedupes; freshness needs all).
     siblings_by_remote: dict[str, list[PanelAccount]] = {}
-    for acc, _uname in rows:
+    astra_by_acc: dict[int, str] = {}
+    users_by_remote: dict[str, set[int]] = {}
+    for acc, uname in rows:
+        astra_by_acc[int(acc.id)] = str(uname or "")
         rem = (acc.remote_username or "").strip().lower()
         if rem:
             siblings_by_remote.setdefault(rem, []).append(acc)
+            users_by_remote.setdefault(rem, set()).add(int(acc.user_id))
+
+    from app.services.orchestrator import remote_belongs_to_astra_user
+
+    # Distinct Astra users sharing one remote — classic ``sus`` contamination.
+    SHARED_OWNER_MIN = 3
 
     for i, (name, got_raw) in enumerate(usage_exact.items()):
         acc = lookup.get(name.lower()) or lookup.get(name)
@@ -675,6 +684,8 @@ async def apply_usage_map_to_panel(
             if int(sib.id) != aid:
                 targets.append(sib)
         got = int(got_raw)
+        distinct_owners = len(users_by_remote.get(rem_key, set()) or {int(acc.user_id)})
+        shared_hot = distinct_owners >= SHARED_OWNER_MIN
         for ti, tgt in enumerate(targets):
             tid = int(tgt.id)
             if tid in seen_acc and tid != aid:
@@ -682,6 +693,16 @@ async def apply_usage_map_to_panel(
                 continue
             seen_acc.add(tid)
             matched += 1
+            astra_name = astra_by_acc.get(tid, "")
+            rem_name = (tgt.remote_username or "").strip() or rem_key
+            belongs = bool(
+                rem_name and remote_belongs_to_astra_user(astra_name, rem_name)
+            )
+            # Foreign remotes never charge this user. Multi-owner remotes also
+            # refused — one shared meter must not bill every co-mapped Astra user.
+            if not belongs or shared_hot:
+                sync_touch_ids.append(tid)
+                continue
             c = _norm_coeff(getattr(tgt, "applied_coefficient", None) or 1.0)
             before_used = int(tgt.used_traffic or 0)
             before_last = getattr(tgt, "last_remote_raw", None)
