@@ -144,7 +144,18 @@ async def system_stats(
             {
                 "username": r.username,
                 "display_name": r.display_name,
-                "used_traffic": int(r.used_traffic or 0),
+                # Dashboard card is "current usage" for quick admin scan.
+                # When a user is over-limit, cap shown usage at quota so stale/
+                # legacy inflated counters do not dominate this leaderboard.
+                "used_traffic": int(
+                    min(
+                        int(r.used_traffic or 0),
+                        int(r.data_limit or 0),
+                    )
+                    if int(r.data_limit or 0) > 0
+                    else int(r.used_traffic or 0)
+                ),
+                "raw_used_traffic": int(r.used_traffic or 0),
                 "data_limit": int(r.data_limit or 0),
                 "status": getattr(r.status, "value", r.status),
                 "expire": int(r.expire or 0) if r.expire else 0,
