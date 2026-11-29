@@ -555,7 +555,9 @@ async def _usage_sync_loop() -> None:
         except Exception:  # noqa: BLE001
             logger.exception("quota watch loop failed")
             elapsed = _time.monotonic() - t0
-        interval = max(90, int(settings.USAGE_REFRESH_SECONDS or 120))
+        # Faster enforcement window: large over-limit bursts should freeze in
+        # under a minute, not after multi-minute cool-downs.
+        interval = max(45, int(settings.USAGE_REFRESH_SECONDS or 90))
         # Heavy cycle → cool down so we don't re-enter while remotes still drain CPU
         if elapsed > interval:
             cooldown = min(120.0, max(float(interval), elapsed * 0.4))
@@ -566,9 +568,9 @@ async def _usage_sync_loop() -> None:
             from app.services.worker_ops import usage_report_queue_stats
 
             if any_worker_healthy():
-                cooldown = max(cooldown, 100.0)
+                cooldown = max(cooldown, 45.0)
             if int(usage_report_queue_stats().get("qsize") or 0) >= 6:
-                cooldown = max(cooldown, 140.0)
+                cooldown = max(cooldown, 70.0)
         except Exception:  # noqa: BLE001
             pass
         await asyncio.sleep(cooldown)
