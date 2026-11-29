@@ -213,7 +213,8 @@ async def heal(
         await db.commit()
 
     if reprovision:
-        from app.services.orchestrator import resolve_panels_for_user
+        from app.models.group import UserGroup
+        from app.services.orchestrator import resolve_panels_for_groups
 
         for uid in touched_users:
             try:
@@ -238,7 +239,19 @@ async def heal(
                                 shared_panel=False,
                                 group_id=getattr(acc, "group_id", None),
                             )
-                    targets = await resolve_panels_for_user(db2, user)
+                    gids = [
+                        int(r[0])
+                        for r in (
+                            await db2.execute(
+                                select(UserGroup.group_id).where(
+                                    UserGroup.user_id == uid
+                                )
+                            )
+                        ).all()
+                    ]
+                    targets = (
+                        await resolve_panels_for_groups(db2, gids) if gids else []
+                    )
                     if targets:
                         await provision_user_on_panels(db2, user, targets)
                         await db2.commit()
