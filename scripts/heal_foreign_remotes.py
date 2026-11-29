@@ -78,83 +78,107 @@ async def heal(
     }
 
     async with AsyncSessionLocal() as db:
-        # Distinct owners per (panel, remote)
-        owner_rows = (
+        params: dict = {"lim": int(limit), "sm": int(shared_min)}
+        filters = [
+            "pa.status IN ('active', 'error', 'pending')",
+            "pa.remote_username IS NOT NULL AND trim(pa.remote_username) <> ''",
+        ]
+        if user_ids:
+            filters.append("pa.user_id = ANY(:uids)")
+            params["uids"] = [int(x) for x in user_ids]
+        if usernames:
+            filters.append("lower(u.username) = ANY(:unames)")
+            params["unames"] = [str(x).strip().lower() for x in usernames]
+
+        # Lightweight candidate rows — no selectinload of the whole fleet.
+        rows = (
             await db.execute(
                 text(
-                    """
-                    SELECT panel_id, lower(trim(remote_username)) AS r, count(DISTINCT user_id)::int
-                    FROM panel_accounts
-                    WHERE status IN ('active', 'error', 'pending')
-                      AND remote_username IS NOT NULL AND trim(remote_username) <> ''
-                    GROUP BY 1, 2
-                    HAVING count(DISTINCT user_id) >= :sm
+                    f"""
+                    WITH shared AS (
+                      SELECT panel_id, lower(trim(remote_username)) AS r,
+                             count(DISTINCT user_id)::int AS owners
+                      FROM panel_accounts
+                      WHERE status IN ('active', 'error', 'pending')
+                        AND remote_username IS NOT NULL AND trim(remote_username) <> ''
+                      GROUP BY 1, 2
+                      HAVING count(DISTINCT user_id) >= :sm
+                    )
+                    SELECT pa.id AS account_id, pa.user_id, u.username,
+                           pa.panel_id, p.name AS panel_name,
+                           pa.remote_username, pa.used_traffic,
+                           COALESCE(s.owners, 1) AS owners
+                    FROM panel_accounts pa
+                    JOIN users u ON u.id = pa.user_id
+                    JOIN panels p ON p.id = pa.panel_id
+                    LEFT JOIN shared s
+                      ON s.panel_id = pa.panel_id
+                     AND s.r = lower(trim(pa.remote_username))
+                    WHERE {' AND '.join(filters)}
+                    ORDER BY pa.used_traffic DESC NULLS LAST, pa.id
+                    LIMIT :lim
                     """
                 ),
-                {"sm": int(shared_min)},
+                params,
             )
-        ).all()
-        shared_keys = {(int(p), str(r)) for p, r, _c in owner_rows}
+        ).mappings().all()
+        await db.rollback()
 
-        q = (
-            select(PanelAccount)
-            .where(
-                PanelAccount.status.in_(
-                    [
-                        PanelAccountStatus.active,
-                        PanelAccountStatus.error,
-                        PanelAccountStatus.pending,
-                    ]
+    flagged: list[dict] = []
+    for r in rows:
+        rem = (r["remote_username"] or "").strip()
+        uname = (r["username"] or "").strip()
+        foreign = not remote_belongs_to_astra_user(uname, rem)
+        shared = int(r["owners"] or 1) >= int(shared_min)
+        if not (foreign or shared):
+            continue
+        flagged.append(
+            {
+                "account_id": int(r["account_id"]),
+                "user_id": int(r["user_id"]),
+                "username": uname,
+                "panel_id": int(r["panel_id"]),
+                "panel": r["panel_name"],
+                "remote": rem,
+                "used": int(r["used_traffic"] or 0),
+                "owners": int(r["owners"] or 1),
+                "reason": "foreign" if foreign else "shared",
+            }
+        )
+
+    report["flagged_accounts"] = len(flagged)
+    report["samples"] = [
+        {
+            "user": x["username"],
+            "user_id": x["user_id"],
+            "panel_id": x["panel_id"],
+            "panel": x["panel"],
+            "remote": x["remote"],
+            "used": _h(x["used"]),
+            "owners": x["owners"],
+            "reason": x["reason"],
+        }
+        for x in flagged[:40]
+    ]
+
+    if not apply or not flagged:
+        report["dt"] = round(time.monotonic() - t0, 2)
+        return report
+
+    account_ids = [x["account_id"] for x in flagged]
+    touched_users = sorted({x["user_id"] for x in flagged})
+
+    async with AsyncSessionLocal() as db:
+        accs = list(
+            (
+                await db.execute(
+                    select(PanelAccount).where(PanelAccount.id.in_(account_ids))
                 )
             )
-            .options(selectinload(PanelAccount.user), selectinload(PanelAccount.panel))
+            .scalars()
+            .all()
         )
-        if user_ids:
-            q = q.where(PanelAccount.user_id.in_([int(x) for x in user_ids]))
-        accounts = list((await db.execute(q)).scalars().all())
-        if usernames:
-            want = {u.strip().lower() for u in usernames if u.strip()}
-            accounts = [
-                a
-                for a in accounts
-                if a.user and (a.user.username or "").strip().lower() in want
-            ]
-
-        flagged: list[PanelAccount] = []
-        for a in accounts:
-            user = a.user
-            if user is None:
-                continue
-            rem = (a.remote_username or "").strip()
-            if not rem:
-                continue
-            key = (int(a.panel_id), rem.lower())
-            foreign = not remote_belongs_to_astra_user(user.username, rem)
-            shared = key in shared_keys
-            if foreign or shared:
-                flagged.append(a)
-                if len(report["samples"]) < 40:
-                    report["samples"].append(
-                        {
-                            "user": user.username,
-                            "user_id": int(user.id),
-                            "panel_id": int(a.panel_id),
-                            "panel": getattr(a.panel, "name", None),
-                            "remote": rem,
-                            "used": _h(int(a.used_traffic or 0)),
-                            "reason": "foreign" if foreign else "shared",
-                        }
-                    )
-            if len(flagged) >= int(limit):
-                break
-
-        report["flagged_accounts"] = len(flagged)
-        if not apply or not flagged:
-            report["dt"] = round(time.monotonic() - t0, 2)
-            return report
-
-        touched_users: set[int] = set()
-        for a in flagged:
+        for a in accs:
             a.remote_username = None
             a.remote_id = None
             a.used_traffic = 0
@@ -162,17 +186,18 @@ async def heal(
                 a.last_remote_raw = 0
             a.status = PanelAccountStatus.pending
             a.error_message = "ASTRA_FOREIGN_REMOTE_CLEARED"
-            touched_users.add(int(a.user_id))
             report["cleared"] += 1
-
         await db.flush()
 
-        for uid in sorted(touched_users):
+        for uid in touched_users:
             user = (
                 await db.execute(
                     select(User)
                     .where(User.id == uid)
-                    .options(selectinload(User.panel_accounts), selectinload(User.groups))
+                    .options(
+                        selectinload(User.panel_accounts),
+                        selectinload(User.groups),
+                    )
                 )
             ).scalar_one_or_none()
             if user is None:
@@ -185,41 +210,43 @@ async def heal(
                 report["users_recounted"] += 1
             except Exception as exc:  # noqa: BLE001
                 report["errors"].append({"user_id": uid, "error": str(exc)[:160]})
-
         await db.commit()
 
-        if reprovision:
-            for uid in sorted(touched_users):
-                try:
-                    async with AsyncSessionLocal() as db2:
-                        user = (
-                            await db2.execute(
-                                select(User)
-                                .where(User.id == uid)
-                                .options(
-                                    selectinload(User.panel_accounts),
-                                    selectinload(User.groups),
-                                )
+    if reprovision:
+        from app.services.orchestrator import resolve_panels_for_user
+
+        for uid in touched_users:
+            try:
+                async with AsyncSessionLocal() as db2:
+                    user = (
+                        await db2.execute(
+                            select(User)
+                            .where(User.id == uid)
+                            .options(
+                                selectinload(User.panel_accounts),
+                                selectinload(User.groups),
                             )
-                        ).scalar_one_or_none()
-                        if user is None:
-                            continue
-                        # preferred_remote_username drops foreign leftovers
-                        for acc in user.panel_accounts or []:
-                            if (acc.error_message or "") == "ASTRA_FOREIGN_REMOTE_CLEARED":
-                                _ = preferred_remote_username(
-                                    user,
-                                    acc,
-                                    shared_panel=False,
-                                    group_id=getattr(acc, "group_id", None),
-                                )
-                        await provision_user_on_panels(db2, user)
+                        )
+                    ).scalar_one_or_none()
+                    if user is None:
+                        continue
+                    for acc in user.panel_accounts or []:
+                        if (acc.error_message or "") == "ASTRA_FOREIGN_REMOTE_CLEARED":
+                            _ = preferred_remote_username(
+                                user,
+                                acc,
+                                shared_panel=False,
+                                group_id=getattr(acc, "group_id", None),
+                            )
+                    targets = await resolve_panels_for_user(db2, user)
+                    if targets:
+                        await provision_user_on_panels(db2, user, targets)
                         await db2.commit()
                         report["reprovisioned"] += 1
-                except Exception as exc:  # noqa: BLE001
-                    report["errors"].append(
-                        {"user_id": uid, "reprovision": str(exc)[:160]}
-                    )
+            except Exception as exc:  # noqa: BLE001
+                report["errors"].append(
+                    {"user_id": uid, "reprovision": str(exc)[:160]}
+                )
 
     report["dt"] = round(time.monotonic() - t0, 2)
     return report
