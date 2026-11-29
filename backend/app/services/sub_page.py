@@ -283,12 +283,46 @@ def render_subscription_page(
             special_cls += " status"
         elif kind == "promo":
             special_cls += " promo"
+        created_html = ""
+        if not is_special:
+            created_raw = c.get("created_at")
+            created_label = ""
+            if created_raw:
+                try:
+                    from datetime import datetime, timezone
+
+                    if isinstance(created_raw, (int, float)):
+                        dt = datetime.fromtimestamp(float(created_raw), tz=timezone.utc)
+                    else:
+                        s = str(created_raw).strip()
+                        if s.endswith("Z"):
+                            s = s[:-1] + "+00:00"
+                        dt = datetime.fromisoformat(s)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                    # Display in Iran time for the public sub page
+                    try:
+                        from zoneinfo import ZoneInfo
+
+                        dt_local = dt.astimezone(ZoneInfo("Asia/Tehran"))
+                    except Exception:  # noqa: BLE001
+                        dt_local = dt
+                    created_label = dt_local.strftime("%Y/%m/%d %H:%M")
+                    created_label = to_fa_digits(created_label)
+                except Exception:  # noqa: BLE001
+                    created_label = ""
+            if created_label:
+                created_html = (
+                    f'<span class="cfg-created" dir="rtl">'
+                    f"ساخته‌شده: {html.escape(created_label)}</span>"
+                )
         cfg_rows.append(
             f"""<article class="cfg{special_cls}" data-i="{i}" dir="ltr">
   <div class="cfg-meta">
     <span class="proto{" notice" if is_special else ""}">{proto}</span>
     {idx_html}
     {title_html}
+    {created_html}
   </div>
   <code class="cfg-link{" notice-text" if is_special else ""}" dir="ltr" title="{html.escape(remark or link)}">{preview}</code>
   <button type="button" class="btn ghost sm" data-copy-one="{i}">کپی</button>
@@ -463,6 +497,9 @@ input#sub{{
 .cfg-name{{
   font-size:.8rem;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   max-width:min(100%,280px);direction:ltr;text-align:left;unicode-bidi:isolate;
+}}
+.cfg-created{{
+  margin-inline-start:auto;font-size:.72rem;color:var(--muted);white-space:nowrap
 }}
 .idx{{font-size:.7rem;color:var(--muted);font-variant-numeric:tabular-nums}}
 .cfg-link{{

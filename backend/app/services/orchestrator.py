@@ -8211,6 +8211,11 @@ async def collect_links_detailed(
                 prev["usage_cost"] = fields.get("usage_cost")
                 if fields.get("group_id") is not None:
                     prev["group_id"] = fields.get("group_id")
+            # Keep earliest account created_at across duplicate emits
+            new_ca = fields.get("created_at")
+            old_ca = prev.get("created_at")
+            if new_ca and (not old_ca or str(new_ca) < str(old_ca)):
+                prev["created_at"] = new_ca
             return
         seen.add(text)
         row = {"link": text, **fields}
@@ -8343,6 +8348,13 @@ async def collect_links_detailed(
         label = panel_name or f"پنل #{account.panel_id}"
         pid = int(account.panel_id)
         acct_gid = getattr(account, "group_id", None)
+        created_raw = getattr(account, "created_at", None)
+        created_at = None
+        if created_raw is not None:
+            try:
+                created_at = created_raw.isoformat()
+            except Exception:  # noqa: BLE001
+                created_at = str(created_raw)
 
         if acct_gid is not None:
             # Dedicated per-group remote account — all its links belong to that group
@@ -8359,6 +8371,7 @@ async def collect_links_detailed(
                     panel_id=pid,
                     config_tag=tag,
                     group_id=int(acct_gid),
+                    created_at=created_at,
                 )
             continue
 
@@ -8378,6 +8391,7 @@ async def collect_links_detailed(
                     panel_id=pid,
                     config_tag=_tag_for(acct_gid, pid),
                     group_id=int(acct_gid) if acct_gid is not None else None,
+                    created_at=created_at,
                 )
             continue
 
@@ -8412,6 +8426,7 @@ async def collect_links_detailed(
                     panel_id=pid,
                     config_tag=tag,
                     group_id=gid_i,
+                    created_at=created_at,
                 )
 
     if astra_mutated and live_rebuild and db is not None:

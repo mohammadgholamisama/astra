@@ -293,6 +293,8 @@ export interface PanelAccount {
   coeff_anchor_weighted?: number;
   applied_coefficient?: number | null;
   last_sync_at: string | null;
+  /** When this panel account / config was first created in Astra */
+  created_at?: string | null;
   configs_count?: number;
   /** List API omits link URLs — true when remote has real vless/ss/… shares. */
   has_share_link?: boolean;

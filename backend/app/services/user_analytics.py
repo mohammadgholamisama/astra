@@ -2709,59 +2709,96 @@ async def build_overview(
     }
     health_users.sort(key=lambda x: (order.get(x["health"]["code"], 9), -x["raw_1h"]))
 
-    # Canonical 24h series — SAME source as panel analytics (PanelUsageHourBucket).
+    # 24h series: prefer per-user hour deltas. Panel buckets are a fallback only
+    # — they historically absorbed lifetime rebases and drew flat multi-TB bars.
     global_hourly: list[dict[str, Any]] = []
     global_24h_raw = 0
     global_24h_weighted = 0
-    global_24h_source = "panel_usage_hour_buckets"
-    try:
-        g24 = panel_g24
-        if not g24:
-            from app.services import panel_analytics as panel_analytics_svc
-
-            g24 = await panel_analytics_svc.build_global_hourly_24h(
-                db, tz_offset_min=tz_offset_min
+    global_24h_source = "usage_hour_buckets"
+    g_start = grid_hour - 23 * 3600
+    g_rows = (
+        await db.execute(
+            select(
+                UsageHourBucket.hour_ts,
+                func.coalesce(func.sum(UsageHourBucket.raw_bytes), 0),
             )
-        global_hourly = list((g24 or {}).get("global_hourly") or [])
-        global_24h_raw = int((g24 or {}).get("raw_24h") or 0)
-        global_24h_weighted = int((g24 or {}).get("weighted_24h") or 0)
-        global_24h_source = str(
-            (g24 or {}).get("source") or "panel_usage_hour_buckets"
+            .where(UsageHourBucket.hour_ts >= g_start)
+            .group_by(UsageHourBucket.hour_ts)
+            .order_by(UsageHourBucket.hour_ts.asc())
         )
-        if not any(int(h.get("raw_bytes") or 0) for h in global_hourly):
-            raise RuntimeError("panel hourly empty")
-    except Exception:  # noqa: BLE001
-        logger.debug("canonical global hourly failed; falling back", exc_info=True)
-        global_24h_source = "usage_hour_buckets"
-        g_start = grid_hour - 23 * 3600
-        g_rows = (
-            await db.execute(
-                select(
-                    UsageHourBucket.hour_ts,
-                    func.coalesce(func.sum(UsageHourBucket.raw_bytes), 0),
+    ).all()
+    g_map = {int(t): int(v or 0) for t, v in g_rows}
+    for i in range(24):
+        ts = g_start + i * 3600
+        raw = int(g_map.get(ts, 0))
+        if i == 23:
+            raw += int(pending_all or 0)
+        global_hourly.append(
+            {
+                "hour_ts": ts,
+                "raw_bytes": raw,
+                "weighted_bytes": raw,
+                "is_current": i == 23,
+            }
+        )
+    global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
+    global_24h_weighted = global_24h_raw
+
+    def _series_flat(hours: list[dict[str, Any]]) -> bool:
+        vals = [int(h.get("raw_bytes") or 0) for h in hours if int(h.get("raw_bytes") or 0) > 0]
+        if len(vals) < 4:
+            return False
+        same = 0
+        for a, b in zip(vals, vals[1:]):
+            if a == b:
+                same += 1
+        return same >= max(3, len(vals) // 3)
+
+    user_empty = not any(int(h.get("raw_bytes") or 0) for h in global_hourly)
+    if user_empty:
+        try:
+            g24 = panel_g24
+            if not g24:
+                from app.services import panel_analytics as panel_analytics_svc
+
+                g24 = await panel_analytics_svc.build_global_hourly_24h(
+                    db, tz_offset_min=tz_offset_min
                 )
-                .where(UsageHourBucket.hour_ts >= g_start)
-                .group_by(UsageHourBucket.hour_ts)
-                .order_by(UsageHourBucket.hour_ts.asc())
-            )
-        ).all()
-        g_map = {int(t): int(v or 0) for t, v in g_rows}
-        global_hourly = []
-        for i in range(24):
-            ts = g_start + i * 3600
-            raw = g_map.get(ts, 0)
-            if i == 23:
-                raw += pending_all
-            global_hourly.append(
-                {
-                    "hour_ts": ts,
-                    "raw_bytes": raw,
-                    "weighted_bytes": raw,
-                    "is_current": i == 23,
-                }
-            )
-        global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
-        global_24h_weighted = global_24h_raw
+            panel_hours = list((g24 or {}).get("global_hourly") or [])
+            panel_raw = int((g24 or {}).get("raw_24h") or 0)
+            if any(int(h.get("raw_bytes") or 0) for h in panel_hours) and not _series_flat(
+                panel_hours
+            ):
+                global_hourly = panel_hours
+                global_24h_raw = panel_raw
+                global_24h_weighted = int((g24 or {}).get("weighted_24h") or panel_raw)
+                global_24h_source = str(
+                    (g24 or {}).get("source") or "panel_usage_hour_buckets"
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("panel hourly fallback failed", exc_info=True)
+    elif _series_flat(global_hourly):
+        # Rare: user buckets themselves stuck — try panel if it looks healthier.
+        try:
+            g24 = panel_g24
+            if not g24:
+                from app.services import panel_analytics as panel_analytics_svc
+
+                g24 = await panel_analytics_svc.build_global_hourly_24h(
+                    db, tz_offset_min=tz_offset_min
+                )
+            panel_hours = list((g24 or {}).get("global_hourly") or [])
+            if panel_hours and not _series_flat(panel_hours):
+                global_hourly = panel_hours
+                global_24h_raw = int((g24 or {}).get("raw_24h") or 0)
+                global_24h_weighted = int(
+                    (g24 or {}).get("weighted_24h") or global_24h_raw
+                )
+                global_24h_source = str(
+                    (g24 or {}).get("source") or "panel_usage_hour_buckets"
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
     raw_hour = _hour_over_hour(
         cur,
@@ -2886,8 +2923,12 @@ async def build_overview(
             "weighted_bytes": int(global_24h_weighted),
             "source": global_24h_source,
             "note": (
-                "همان منبع آمار پنل‌ها · ۲۴ ساعت غلتان (نه روز تقویمی). "
-                "ساعت جاری زنده است؛ ساعت‌های قبل بعد از اتمام ساعت ثابت می‌مانند."
+                (
+                    "جمع دلتای ساعتی همه کاربران · ۲۴ ساعت غلتان (نه روز تقویمی). "
+                    if global_24h_source == "usage_hour_buckets"
+                    else "منبع پنل‌ها · ۲۴ ساعت غلتان (نه روز تقویمی). "
+                )
+                + "ساعت جاری زنده است؛ ساعت‌های قبل بعد از اتمام ساعت ثابت می‌مانند."
             ),
         },
         "top_hour": [

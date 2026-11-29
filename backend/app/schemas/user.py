@@ -108,6 +108,7 @@ class PanelAccountOut(ORMModel):
     coeff_anchor_weighted: int = 0
     applied_coefficient: float | None = None
     last_sync_at: datetime | None
+    created_at: datetime | None = None
     configs_count: int = 0
     # List payloads omit share URLs — UI uses this for «N/M پنل» accuracy.
     has_share_link: bool = False

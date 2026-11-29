@@ -371,6 +371,17 @@ async def apply_panel_raw_sample(
     dt = max(1.0, (now - last_at).total_seconds())
     dt_rate = max(1.0, min(600.0, dt))
     delta = 0 if raw < prev else (raw - prev)
+    # Absurd jump vs elapsed time → adopt new baseline; never paint lifetime
+    # into hour buckets (that made «مصرف کل ۲۴س» flat multi-TB bars).
+    max_natural = max(30 * 1024 * 1024, int(dt * (500_000_000 / 8)))
+    if delta > max_natural:
+        state.last_raw_total = raw
+        state.last_sample_at = now
+        chart_h = _hour_ts(now)
+        if int(getattr(state, "period_hour_ts", 0) or 0) != chart_h:
+            state.period_hour_ts = chart_h
+            state.period_hour_raw = raw
+        return
     rate_bps = (delta * 8.0) / dt_rate if delta > 0 else 0.0
     active = delta >= _ONLINE_MIN_BYTES
     await _distribute_panel_delta(
@@ -1209,11 +1220,21 @@ async def build_global_hourly_24h(
     hour_end = int(periods["hour_end"])
     g_start = grid_hour - 23 * 3600
 
+    # Cap absurd single-panel hour cells (lifetime dumps) before summing.
+    # ~225GB/h ≈ sustained 500Mbps — anything larger is almost never real traffic.
+    _MAX_PANEL_HOUR = 225 * 1024 * 1024 * 1024
     rows = (
         await db.execute(
             select(
                 PanelUsageHourBucket.hour_ts,
-                func.coalesce(func.sum(PanelUsageHourBucket.raw_bytes), 0),
+                func.coalesce(
+                    func.sum(
+                        func.least(
+                            PanelUsageHourBucket.raw_bytes, _MAX_PANEL_HOUR
+                        )
+                    ),
+                    0,
+                ),
             )
             .where(
                 PanelUsageHourBucket.hour_ts >= min(g_start, day) - 3600,

@@ -243,6 +243,8 @@ type PanelUsageRow = {
   weighted: number;
   remoteLimit: number;
   configs: number;
+  /** Earliest panel-account created_at for this row */
+  createdAt?: string | null;
   /** Removed from sub/group but usage still counts toward Astra quota */
   banked: boolean;
   /** Synthetic row: users.used_traffic − Σ visible meters */
@@ -259,6 +261,7 @@ type MeterPick = {
   coefficient: number;
   weighted: number;
   configs: number;
+  createdAt?: string | null;
   banked: boolean;
   statusRank: number;
 };
@@ -458,6 +461,7 @@ function pickUniqueMeters(u: User, groups: Group[]): MeterPick[] {
       coefficient,
       weighted: accountWeighted(raw, coefficient, a),
       configs: banked ? 0 : (a.links || []).filter(Boolean).length,
+      createdAt: a.created_at || null,
       banked,
       statusRank: statusRank(String(a.status || ""), banked),
     };
@@ -508,6 +512,10 @@ function panelUsageRows(u: User, groups: Group[]): PanelUsageRow[] {
     ].sort((a, b) => a - b);
     const coefficient = coeffs.length === 1 ? coeffs[0] : list[0]?.coefficient || 1;
     const name = list[0]?.panelName || `پنل #${panelId}`;
+    const createdAt = list
+      .map((m) => m.createdAt)
+      .filter((v): v is string => !!v)
+      .sort()[0] || null;
     let remoteLimit = 0;
     if (astraLimit > 0) {
       if (usedWeighted >= astraLimit) {
@@ -529,6 +537,7 @@ function panelUsageRows(u: User, groups: Group[]): PanelUsageRow[] {
       weighted,
       remoteLimit,
       configs,
+      createdAt,
       banked,
     });
   }
@@ -4121,6 +4130,66 @@ export default function UsersPage() {
                 باز کردن
               </a>
             </div>
+
+            {(() => {
+              const rows = (subUser.panel_accounts || [])
+                .filter(
+                  (a) =>
+                    a.status === "active" ||
+                    a.status === "error" ||
+                    a.status === "pending",
+                )
+                .slice()
+                .sort(
+                  (a, b) =>
+                    (a.panel_name || "").localeCompare(b.panel_name || "", "fa") ||
+                    a.panel_id - b.panel_id,
+                );
+              if (!rows.length) return null;
+              return (
+                <div className="sub-config-meta">
+                  <h4 className="sub-config-meta-title">کانفیگ‌های پنل</h4>
+                  <ul className="sub-config-meta-list">
+                    {rows.map((a) => {
+                      const created = a.created_at
+                        ? new Date(a.created_at).toLocaleString("fa-IR", {
+                            year: "numeric",
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            hour12: false,
+                          })
+                        : "—";
+                      const n =
+                        a.configs_count ??
+                        (a.links || []).filter(Boolean).length;
+                      return (
+                        <li key={a.id}>
+                          <div className="sub-config-meta-row">
+                            <strong>
+                              {(a.panel_name || "").trim() ||
+                                `پنل #${a.panel_id}`}
+                            </strong>
+                            <span className="muted">
+                              {n > 0
+                                ? `${toFaDigits(n)} کانفیگ`
+                                : "بدون کانفیگ"}
+                            </span>
+                          </div>
+                          <div className="sub-config-meta-sub muted">
+                            <span dir="ltr">
+                              {a.remote_username || "—"}
+                            </span>
+                            <span>ساخته‌شده: {created}</span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -4248,6 +4317,19 @@ export default function UsersPage() {
                                 {row.banked
                                   ? "بدون کانفیگ"
                                   : `${toFaDigits(row.configs)} کانفیگ`}
+                              </span>
+                            ) : null}
+                            {row.createdAt ? (
+                              <span>
+                                ساخته‌شده:{" "}
+                                {new Date(row.createdAt).toLocaleString("fa-IR", {
+                                  year: "numeric",
+                                  month: "short",
+                                  day: "numeric",
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                  hour12: false,
+                                })}
                               </span>
                             ) : null}
                             <span>{toFaDigits(share)}٪ از کل</span>

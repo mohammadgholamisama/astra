@@ -218,6 +218,7 @@ def to_user_response(
                 coeff_anchor_weighted=int(adict.get("coeff_anchor_weighted") or 0),
                 applied_coefficient=adict.get("applied_coefficient"),
                 last_sync_at=adict.get("last_sync_at"),
+                created_at=adict.get("created_at"),
                 configs_count=cfg_n,
                 has_share_link=has_share,
             )

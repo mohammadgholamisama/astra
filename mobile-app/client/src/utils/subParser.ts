@@ -315,7 +315,7 @@ function yieldUi(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-const ASTRAPING_UA = 'AstraPing/1.5.3';
+const ASTRAPING_UA = 'AstraPing/1.6.3';
 
 /** Ask Astra for the full probe feed (includes globally-hidden endpoints). */
 function withProbeQuery(url: string): string {
