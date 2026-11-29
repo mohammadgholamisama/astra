@@ -11,7 +11,11 @@ from typing import Any
 
 import qrcode
 
-from app.services.jalali import format_jalali_from_unix, to_fa_digits
+from app.services.jalali import (
+    format_jalali_from_dt,
+    format_jalali_from_unix,
+    to_fa_digits,
+)
 
 
 def _expire_remaining_label(expire: int | None, *, status: str = "") -> str:
@@ -168,6 +172,7 @@ def render_subscription_page(
     device_limit: int = 0,
     public_links: dict[str, str] | None = None,
     rank_operator: str | None = None,
+    created_at=None,
 ) -> str:
     del panels_usage  # end-users must not see panel/coeff breakdown
     _ = rank_operator
@@ -183,6 +188,9 @@ def render_subscription_page(
         bar_tone = "ok" if pct < 70 else "warn" if pct < 90 else "danger"
 
     status_label, status_tone = _status_meta(status)
+    created_label = format_jalali_from_dt(
+        created_at, with_time=True, with_weekday=True
+    )
     if (status or "").lower() == "on_hold":
         expire_date_label = "از اولین استفاده"
     else:
@@ -435,6 +443,7 @@ body{{
 .remain-value{{margin:0 0 12px;font-size:clamp(1.35rem,4.8vw,1.85rem);font-weight:700;letter-spacing:-.02em;line-height:1.2}}
 .stats-mini{{display:grid;grid-template-columns:1fr 1fr;gap:8px}}
 .stat-mini{{padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--input);min-width:0}}
+.stat-mini.wide{{grid-column:1 / -1}}
 .stat-mini span{{display:block;color:var(--muted);font-size:.7rem}}
 .stat-mini b{{display:block;margin-top:3px;font-size:.86rem;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:normal;line-height:1.35}}
 .card h2{{margin:0 0 4px;font-size:1rem;font-weight:700}}
@@ -548,6 +557,7 @@ input#sub{{
     </div>
     <div class="chips">
       <span class="badge {status_tone}">{html.escape(status_label)}</span>
+      <span class="badge soft" title="تاریخ ساخت اشتراک">{html.escape(created_label)}</span>
       <span class="badge soft" title="تاریخ انقضای اشتراک">{html.escape(expire_label)}</span>
       <span class="badge soft">{count_label} کانفیگ</span>
       {device_chip}
@@ -564,6 +574,7 @@ input#sub{{
       <div class="stats-mini">
         <div class="stat-mini"><span>مصرف‌شده</span><b id="usedVal">{used_label}</b></div>
         <div class="stat-mini"><span>سقف حجم</span><b id="limitVal">{limit_label}</b></div>
+        <div class="stat-mini wide"><span>تاریخ ساخت</span><b>{html.escape(created_label)}</b></div>
         <div class="stat-mini"><span>انقضای اشتراک</span><b>{html.escape(expire_date_label)}</b></div>
         <div class="stat-mini"><span>زمان باقی‌مانده</span><b>{html.escape(expire_remain_label)}</b></div>
       </div>

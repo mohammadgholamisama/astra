@@ -1968,6 +1968,7 @@ async def _render_info_page_body(
         device_limit=device_limit,
         public_links=get_public_links(),
         rank_operator=rank_operator,
+        created_at=getattr(user, "created_at", None),
     )
     html_headers = {
         "cache-control": "no-store, no-cache, must-revalidate, max-age=0, private",
@@ -1978,7 +1979,7 @@ async def _render_info_page_body(
         "surrogate-control": "no-store",
         "content-disposition": "inline",
         "x-astra-rank-op": (rank_operator or "global")[:32],
-        "x-astra-html-rev": "342-no-inline-links",
+        "x-astra-html-rev": "343-created-at",
     }
     try:
         from app.services.client_ua import ACCEPT_CH_HEADERS

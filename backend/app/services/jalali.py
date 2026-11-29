@@ -15,6 +15,17 @@ _MONTHS = (
     "اسفند",
 )
 
+# datetime.weekday(): Monday=0 … Sunday=6 → Persian labels
+_WEEKDAYS = (
+    "دوشنبه",
+    "سه‌شنبه",
+    "چهارشنبه",
+    "پنجشنبه",
+    "جمعه",
+    "شنبه",
+    "یکشنبه",
+)
+
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 
 
@@ -56,15 +67,44 @@ def gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
     return jy, jm, jd
 
 
-def format_jalali_from_unix(ts: int | None, *, with_time: bool = True) -> str:
+def format_jalali_from_dt(
+    dt,
+    *,
+    with_time: bool = True,
+    with_weekday: bool = False,
+) -> str:
+    """Format a datetime as Jalali; empty/invalid → «نامشخص»."""
+    from datetime import datetime, timezone
+
+    if dt is None:
+        return "نامشخص"
+    if not isinstance(dt, datetime):
+        return "نامشخص"
+    if dt.tzinfo is None:
+        local = dt.replace(tzinfo=timezone.utc).astimezone()
+    else:
+        local = dt.astimezone()
+    jy, jm, jd = gregorian_to_jalali(local.year, local.month, local.day)
+    month = _MONTHS[jm - 1]
+    date_part = f"{to_fa_digits(jd)} {month} {to_fa_digits(jy)}"
+    if with_weekday:
+        wd = _WEEKDAYS[local.weekday()]
+        date_part = f"{wd} {date_part}"
+    if with_time:
+        hm = to_fa_digits(f"{local.hour:02d}:{local.minute:02d}")
+        return f"{date_part} · {hm}"
+    return date_part
+
+
+def format_jalali_from_unix(
+    ts: int | None,
+    *,
+    with_time: bool = True,
+    with_weekday: bool = False,
+) -> str:
     if not ts or int(ts) <= 0:
         return "بدون انقضا"
     from datetime import datetime, timezone
 
-    dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone()
-    jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
-    month = _MONTHS[jm - 1]
-    if with_time:
-        hm = to_fa_digits(f"{dt.hour:02d}:{dt.minute:02d}")
-        return f"{to_fa_digits(jd)} {month} {to_fa_digits(jy)} · {hm}"
-    return f"{to_fa_digits(jd)} {month} {to_fa_digits(jy)}"
+    dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+    return format_jalali_from_dt(dt, with_time=with_time, with_weekday=with_weekday)
