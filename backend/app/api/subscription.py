@@ -1137,6 +1137,48 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
                 return None
         except Exception:  # noqa: BLE001
             return None
+    # Drop clearly broken placeholder hosts that produce dead configs in clients.
+    try:
+        import ipaddress
+        from urllib.parse import urlsplit
+
+        main = raw.split("#", 1)[0]
+        parts = urlsplit(main)
+        host = (parts.hostname or "").strip().strip(".").lower()
+        if not host:
+            return None
+        if host in {
+            "info",
+            "localhost",
+            "example",
+            "example.com",
+            "none",
+            "null",
+            "undefined",
+            # Common DNS anycast placeholders that are not real proxy endpoints.
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.9.9.9",
+        }:
+            return None
+        # Hostname must look public-ish: dot name or IP literal.
+        try:
+            ip = ipaddress.ip_address(host)
+            if (
+                ip.is_loopback
+                or ip.is_private
+                or ip.is_multicast
+                or ip.is_unspecified
+                or ip.is_link_local
+                or ip.is_reserved
+            ):
+                return None
+        except ValueError:
+            # Non-IP hostname
+            if "." not in host:
+                return None
+    except Exception:
+        return None
     return raw
 
 
