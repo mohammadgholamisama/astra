@@ -39,6 +39,72 @@ _TOKEN_TTL = 240.0  # seconds
 _INBOUNDS_TTL = 120.0
 
 
+_NO_RESET_STRATEGIES = frozenset({"", "no_reset", "none", "never"})
+
+
+def _as_used_int(raw: object) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_panel_used_bytes(data: dict) -> int:
+    """Bytes this remote has actually consumed.
+
+    PasarGuard ``no_reset`` plans keep the real total in
+    ``lifetime_used_traffic``. A modify/reset often zeros ``used_traffic``
+    while the usage chart and lifetime still hold the bytes the user spent.
+    Reading only the zeroed counter published 0. Periodic plans
+    (day/week/month) keep the current period in ``used_traffic``.
+    """
+    if not isinstance(data, dict):
+        return 0
+    used = _as_used_int(data.get("used_traffic")) if "used_traffic" in data else None
+    life = (
+        _as_used_int(data.get("lifetime_used_traffic"))
+        if "lifetime_used_traffic" in data
+        else None
+    )
+    strategy = str(data.get("data_limit_reset_strategy") or "no_reset").strip().lower()
+    if strategy in _NO_RESET_STRATEGIES:
+        vals = [v for v in (used, life) if v is not None]
+        if vals:
+            return max(vals)
+    elif used is not None:
+        return used
+    elif life is not None and life > 0:
+        return life
+
+    for key in ("current_usage", "total_usage"):
+        got = _as_used_int(data.get(key))
+        if got is not None and got > 0:
+            return got
+
+    traffic = data.get("traffic")
+    if isinstance(traffic, dict):
+        if "used_traffic" in traffic or "used" in traffic:
+            for key in ("used_traffic", "used"):
+                if key in traffic:
+                    got = _as_used_int(traffic.get(key))
+                    if got is not None:
+                        return got
+        for key in ("total",):
+            got = _as_used_int(traffic.get(key))
+            if got is not None and got > 0:
+                return got
+        try:
+            up = int(traffic.get("upload") or traffic.get("up") or 0)
+            down = int(traffic.get("download") or traffic.get("down") or 0)
+            if up or down:
+                return max(0, up + down)
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
 class MarzbanAdapter(BasePanelAdapter):
     """Official Marzban REST API (also base for Rebecca)."""
 
@@ -368,56 +434,7 @@ class MarzbanAdapter(BasePanelAdapter):
 
     @staticmethod
     def _parse_used_traffic(data: dict) -> int:
-        """Current-period used bytes from Marzban / PasarGuard / Rebecca forks.
-
-        Prefer ``used_traffic`` (resets with plan). Fall back to
-        ``lifetime_used_traffic`` ONLY when the current key is missing —
-        never when it is present and zero. After admin/panel reset,
-        PasarGuard keeps lifetime high while used_traffic=0; treating
-        lifetime as current usage re-inflates the user immediately.
-        """
-        def _as_int(raw: object) -> int | None:
-            if raw is None or raw == "":
-                return None
-            try:
-                return max(0, int(raw))
-            except (TypeError, ValueError):
-                return None
-
-        # Explicit current-period counter wins even when 0 (post-reset).
-        if "used_traffic" in data:
-            used = _as_int(data.get("used_traffic"))
-            if used is not None:
-                return used
-
-        for key in ("current_usage", "total_usage"):
-            got = _as_int(data.get(key))
-            if got is not None:
-                return got
-
-        traffic = data.get("traffic")
-        if isinstance(traffic, dict):
-            if "used_traffic" in traffic or "used" in traffic:
-                for key in ("used_traffic", "used"):
-                    if key in traffic:
-                        got = _as_int(traffic.get(key))
-                        if got is not None:
-                            return got
-            for key in ("total",):
-                got = _as_int(traffic.get(key))
-                if got is not None and got > 0:
-                    return got
-            try:
-                up = int(traffic.get("upload") or traffic.get("up") or 0)
-                down = int(traffic.get("download") or traffic.get("down") or 0)
-                if up or down:
-                    return max(0, up + down)
-            except (TypeError, ValueError):
-                pass
-
-        # Never fall back to lifetime — reset leaves lifetime high and used=0;
-        # treating lifetime as current re-inflates Astra and flickers the UI.
-        return 0
+        return parse_panel_used_bytes(data)
 
     def _from_user_response(self, data: dict, fallback_username: str) -> AdapterResult:
         proxies = data.get("proxies") or {}

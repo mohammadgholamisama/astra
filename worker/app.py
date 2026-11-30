@@ -756,21 +756,16 @@ async def _heartbeat_loop() -> None:
 
 
 def _used_bytes(data: dict[str, Any]) -> int:
-    """Period used bytes. Never prefer lifetime when used_traffic is present (incl. 0)."""
+    """Match master: no_reset keeps lifetime when used_traffic was wiped to 0."""
     try:
-        if "used_traffic" in data:
-            v = data.get("used_traffic")
-            if v is not None and v != "":
-                return max(0, int(v))
-        for key in ("current_usage", "total_usage"):
-            v = data.get(key)
-            if v is not None and int(v) > 0:
-                return int(v)
-        # Never fall back to lifetime — reset leaves it high and re-inflates
-        # master meters / sub-page flicker when list rows omit used_traffic.
-    except (TypeError, ValueError):
-        pass
-    return 0
+        from app.adapters.marzban import parse_panel_used_bytes
+
+        return parse_panel_used_bytes(data)
+    except Exception:  # noqa: BLE001
+        try:
+            return max(0, int((data or {}).get("used_traffic") or 0))
+        except (TypeError, ValueError):
+            return 0
 
 
 async def _sanaei_usage_map(adapter: Any) -> dict[str, int]:

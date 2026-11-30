@@ -82,39 +82,10 @@ def _as_int(raw: object) -> int | None:
 
 
 def parse_user_used_traffic(data: dict[str, Any]) -> int:
-    """Current-period used bytes (Marzban / PasarGuard / Rebecca).
+    """Same rule as live get_usage: no_reset plans use the real consumed total."""
+    from app.adapters.marzban import parse_panel_used_bytes
 
-    Prefer ``used_traffic``. Some PasarGuard list payloads omit the field
-    while ``lifetime_used_traffic`` still reflects consumption — use lifetime
-    **only when the period key is absent**. If ``used_traffic`` is present and
-    ``0`` (legit reset), never fall through to lifetime (that inflated quotas
-    and falsely exhausted users).
-    """
-    if "used_traffic" in data:
-        used = _as_int(data.get("used_traffic"))
-        if used is not None:
-            return used
-    for key in ("current_usage", "total_usage"):
-        got = _as_int(data.get(key))
-        if got is not None and got > 0:
-            return got
-    traffic = data.get("traffic")
-    if isinstance(traffic, dict):
-        for key in ("used", "used_traffic", "total"):
-            got = _as_int(traffic.get(key))
-            if got is not None and got > 0:
-                return got
-        try:
-            up = int(traffic.get("upload") or traffic.get("up") or 0)
-            down = int(traffic.get("download") or traffic.get("down") or 0)
-            if up or down:
-                return max(0, up + down)
-        except (TypeError, ValueError):
-            pass
-    # Never fall back to lifetime_used_traffic — after reset PasarGuard keeps
-    # lifetime high while used_traffic is 0/absent on some list rows, and that
-    # re-inflated Astra meters (and the sub page flicker).
-    return 0
+    return parse_panel_used_bytes(data)
 
 
 async def fetch_sanaei_usage_map(panel: Panel) -> dict[str, int]:
