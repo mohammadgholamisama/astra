@@ -356,7 +356,10 @@ def remote_belongs_to_astra_user(astra_username: str, remote: str | None) -> boo
 
     Accepts exact sanitize(username) and owned aliases ``{base}_gN`` / ``{base}_pN[hex]``
     (including 32-char truncation of the base). Rejects foreign shorts like ``sus``
-    that collision-adopt used to bind onto unrelated users.
+    and near-name collisions like ``fastt_user766_70`` claiming ``fastt_user766_7_p3``.
+
+    IMPORTANT: never use naive prefix checks (``rem_base == base[:len(rem_base)]`` or
+    ``startswith(base)``) — ``user766_7`` is a prefix of ``user766_70``.
     """
     base = sanitize_remote_username(astra_username or "")
     rem = sanitize_remote_username(remote or "")
@@ -367,12 +370,22 @@ def remote_belongs_to_astra_user(astra_username: str, remote: str | None) -> boo
     m = _OWNED_ALIAS_RE.match(rem)
     if not m:
         return False
-    rem_base = sanitize_remote_username(m.group("base") or "")
-    if not rem_base or len(rem_base) < 3:
+    kind = (m.group("kind") or "").lower()
+    num = m.group("num") or ""
+    extra = (m.group("extra") or "").lower()
+    if kind not in ("g", "p") or not num:
         return False
-    # Truncation-safe: rem_base must be the leading slice of astra base
-    if rem_base == base[: len(rem_base)]:
+    suffix = f"_{kind}{num}{extra}"
+    # Full base fits with suffix.
+    full = sanitize_remote_username(f"{base}{suffix}")
+    if rem == full:
         return True
+    # Only when base+suffix would exceed 32 chars may the base be truncated —
+    # and then rem must equal exactly that truncated form (not any shorter prefix).
+    keep = max(3, 32 - len(suffix))
+    if len(base) > keep:
+        truncated = sanitize_remote_username(f"{base[:keep]}{suffix}")
+        return rem == truncated
     return False
 
 
