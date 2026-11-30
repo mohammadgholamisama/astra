@@ -2817,11 +2817,11 @@ async def _serve_subscription_db(
 
 @router.get("/sub/{token}/usage")
 async def subscription_usage(token: str, db: AsyncSession = Depends(get_db)):
-    """Lightweight live counters for the HTML page (poll every few seconds).
+    """Published usage for the HTML page (poll every few seconds).
 
-    Instant DB recount from panel meters, then schedule a background remote
-    pull so the next poll tracks downloads in near real-time. Never blocks on
-    remote HTTP — keeps Iran tunnel under the 504 wall.
+    Returns ``users.used_traffic`` only — no per-request recount. Recounting
+    here raced a half-updated meter set and flipped the number on screen.
+    A background pull publishes a new total only after every remote answers.
     """
     from fastapi.responses import JSONResponse
 
@@ -2836,21 +2836,11 @@ async def subscription_usage(token: str, db: AsyncSession = Depends(get_db)):
         return JSONResponse({"error": "not_found"}, status_code=404)
 
     try:
-        from app.services.orchestrator import (
-            mark_live_usage_priority,
-            recount_user_used_traffic,
-        )
+        from app.services.orchestrator import mark_live_usage_priority
 
         mark_live_usage_priority(int(user.id))
-        # Match page number to Σ panel meters every poll — never leave a
-        # sticky higher used that flips when one remote updates a beat later.
-        await recount_user_used_traffic(db, user, allow_shrink=True)
-        await db.commit()
     except Exception:  # noqa: BLE001
-        try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
+        pass
 
     try:
         _schedule_bg_usage(int(user.id))

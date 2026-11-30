@@ -968,24 +968,9 @@ async def get_user(
     user = await load_user(db, username)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    # Fast path: recount from panel_accounts already in DB (no remote HTTP on
-    # the request session — that caused PendingRollback / used_traffic stuck at 0).
-    try:
-        await orchestrator.recount_user_used_traffic(
-            db, user, allow_shrink=True
-        )
-        await orchestrator.enforce_user_quota(db, user)
-        await db.commit()
-    except Exception:  # noqa: BLE001
-        import logging
-
-        logging.getLogger("astra.users").exception(
-            "get_user recount soft-fail user=%s", username
-        )
-        try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
+    # Do not recount here. The users list and this dialog must show the same
+    # published users.used_traffic. Recounting on open recomputed a partial
+    # meter set and flipped the number (836MB vs 841MB).
     # Live panel scrape in background so the dialog stays instant.
     try:
         asyncio.create_task(

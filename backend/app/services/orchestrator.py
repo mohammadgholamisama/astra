@@ -11213,6 +11213,16 @@ async def _refresh_usage_pool_safe_inner(
             )
             await asyncio.sleep(0)
         miss = max(0, len(pullable) - len(results))
+        if miss:
+            # One more pass for the panels that did not answer. Publishing a
+            # half snapshot is what made sub/users flip between two sums.
+            t_deadline = time.monotonic() + 12.0
+            missed_items = [p for p in pullable if int(p[0]) not in results]
+            await asyncio.gather(
+                *[_gated(item) for item in missed_items],
+                return_exceptions=True,
+            )
+            miss = max(0, len(pullable) - len(results))
         logger.info(
             "pool-safe usage user=%s pullable=%s ok=%s miss=%s quick=%s "
             "admin_check=%s conc=%s per_try=%.1f wall=%.0fs",
@@ -11226,6 +11236,25 @@ async def _refresh_usage_pool_safe_inner(
             per_try,
             wall,
         )
+        if miss:
+            async with AsyncSessionLocal() as db:
+                row = (
+                    await db.execute(
+                        select(User.used_traffic, User.status).where(
+                            User.id == int(user_id)
+                        )
+                    )
+                ).one_or_none()
+            if row is None:
+                return (-1, False, False, "")
+            logger.info(
+                "usage snapshot incomplete user=%s miss=%s — keep published %s",
+                username,
+                miss,
+                int(row[0] or 0),
+            )
+            st = getattr(row[1], "value", row[1])
+            return (int(row[0] or 0), False, False, str(st or ""))
 
     for attempt in range(2):
         try:
