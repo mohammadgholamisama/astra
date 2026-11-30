@@ -415,11 +415,8 @@ class MarzbanAdapter(BasePanelAdapter):
             except (TypeError, ValueError):
                 pass
 
-        # Last resort only for list payloads that omit used_traffic entirely.
-        for key in ("lifetime_used_traffic", "total_traffic"):
-            got = _as_int(data.get(key))
-            if got is not None and got > 0:
-                return got
+        # Never fall back to lifetime — reset leaves lifetime high and used=0;
+        # treating lifetime as current re-inflates Astra and flickers the UI.
         return 0
 
     def _from_user_response(self, data: dict, fallback_username: str) -> AdapterResult:

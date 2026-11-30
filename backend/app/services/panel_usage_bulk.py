@@ -111,11 +111,9 @@ def parse_user_used_traffic(data: dict[str, Any]) -> int:
                 return max(0, up + down)
         except (TypeError, ValueError):
             pass
-    # Period counter missing entirely — last-resort fallback only.
-    for key in ("lifetime_used_traffic", "total_traffic"):
-        got = _as_int(data.get(key))
-        if got is not None and got > 0:
-            return got
+    # Never fall back to lifetime_used_traffic — after reset PasarGuard keeps
+    # lifetime high while used_traffic is 0/absent on some list rows, and that
+    # re-inflated Astra meters (and the sub page flicker).
     return 0
 
 
@@ -738,33 +736,20 @@ async def apply_usage_map_to_panel(
                 {"now": now},
             )
 
-    # Atomically bump users.used_traffic by period-locked weighted deltas.
-    if user_weighted and not allow_shrink:
-        from sqlalchemy import text
-
-        items = [(uid, int(d)) for uid, d in user_weighted.items() if int(d) != 0]
-        for off in range(0, len(items), 500):
-            chunk = items[off : off + 500]
-            values_sql = ", ".join(
-                f"({uid}::int, {delta}::bigint)" for uid, delta in chunk
-            )
-            await db.execute(
-                text(
-                    f"""
-                    UPDATE users AS u
-                    SET used_traffic = GREATEST(0, u.used_traffic + v.delta)
-                    FROM (VALUES {values_sql}) AS v(id, delta)
-                    WHERE u.id = v.id
-                    """
-                )
-            )
-        # Feed analytics hour buckets from real growth only.
-        items = [(uid, d) for uid, d in items if d > 0]
-        if items:
+    # Absolute account meters already snapped. Do NOT delta-bump
+    # users.used_traffic here — a partial sibling update then a monotonic
+    # recount made the UI flicker (836MB ↔ 841MB). Dirty ids are recounted
+    # with allow_shrink so used always equals Σ(raw×coeff).
+    if user_weighted:
+        for uid, d in user_weighted.items():
+            if int(d) != 0:
+                dirty.add(int(uid))
+        growth = {int(uid): int(d) for uid, d in user_weighted.items() if int(d) > 0}
+        if growth:
             try:
                 from app.services import user_analytics as ua
 
-                await ua.record_usage_deltas(dict(items))
+                await ua.record_usage_deltas(growth)
             except Exception:  # noqa: BLE001
                 logger.debug("analytics delta record failed", exc_info=True)
 
@@ -1004,7 +989,9 @@ async def _recount_one_user(uid: int) -> int | None:
                 exp = int(getattr(user, "expire", 0) or 0)
                 if exp > 0 and exp <= int(time.time()):
                     return None
-                await recount_user_used_traffic(db, user, accounts)
+                await recount_user_used_traffic(
+                    db, user, accounts, allow_shrink=True
+                )
                 activated = await activate_on_hold_if_used(db, user)
                 changed = bool(activated) or await enforce_user_quota(db, user)
                 await db.commit()

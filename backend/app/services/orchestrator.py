@@ -577,22 +577,24 @@ def _assign_user_used_traffic(
 def _assign_usage_after_meter_update(
     user: User, total: int, *, live_pull: bool = False
 ) -> int:
-    """Assign weighted total; auto-shrink sticky inflate after live pulls.
+    """Assign weighted total after meters changed.
 
-    Normal path stays monotonic. When ``live_pull`` just refreshed panel meters
-    and ``users.used_traffic`` is still ≫ Σ(raw×coeff) by ≥50MB, shrink — that
-    is the false «اتمام حجم» / 2× meter class, not a deleted-panel bank.
+    ``live_pull=True`` means panel counters were just snapped absolute — set
+    ``users.used_traffic`` exactly to Σ(raw×coeff). Keeping a sticky higher
+    total (or a 50MB grace gap) made the sub/users page flicker between two
+    nearby readings (e.g. 836MB vs 841MB) whenever one sibling remote updated
+    a beat later than another.
     """
     truth = max(0, int(total or 0))
-    stored = int(user.used_traffic or 0)
-    if live_pull and stored > truth + _INFLATE_AUTO_SHRINK_GAP:
-        logger.info(
-            "auto-shrink inflated usage user=%s stored=%s truth=%s gap=%s",
-            getattr(user, "username", "?"),
-            stored,
-            truth,
-            stored - truth,
-        )
+    if live_pull:
+        stored = int(user.used_traffic or 0)
+        if stored != truth:
+            logger.info(
+                "live-pull usage snap user=%s stored=%s truth=%s",
+                getattr(user, "username", "?"),
+                stored,
+                truth,
+            )
         return _assign_user_used_traffic(user, truth, allow_shrink=True)
     return _assign_user_used_traffic(user, truth)
 
@@ -9962,7 +9964,11 @@ async def recount_user_usage_pool_safe(user_id: int) -> int:
                         if panel is not None:
                             set_committed_value(acc, "panel", panel)
                 set_committed_value(user, "panel_accounts", accounts)
-                total = await recount_user_used_traffic(db, user, accounts)
+                # Absolute meters on panel_accounts — always match users.used
+                # to Σ weighted (stops 836↔841 sticky/partial flicker).
+                total = await recount_user_used_traffic(
+                    db, user, accounts, allow_shrink=True
+                )
                 await activate_on_hold_if_used(db, user)
                 await enforce_user_quota(db, user)
                 await db.commit()

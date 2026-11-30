@@ -2842,7 +2842,9 @@ async def subscription_usage(token: str, db: AsyncSession = Depends(get_db)):
         )
 
         mark_live_usage_priority(int(user.id))
-        await recount_user_used_traffic(db, user)
+        # Match page number to Σ panel meters every poll — never leave a
+        # sticky higher used that flips when one remote updates a beat later.
+        await recount_user_used_traffic(db, user, allow_shrink=True)
         await db.commit()
     except Exception:  # noqa: BLE001
         try:

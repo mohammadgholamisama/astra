@@ -971,7 +971,9 @@ async def get_user(
     # Fast path: recount from panel_accounts already in DB (no remote HTTP on
     # the request session — that caused PendingRollback / used_traffic stuck at 0).
     try:
-        await orchestrator.recount_user_used_traffic(db, user)
+        await orchestrator.recount_user_used_traffic(
+            db, user, allow_shrink=True
+        )
         await orchestrator.enforce_user_quota(db, user)
         await db.commit()
     except Exception:  # noqa: BLE001

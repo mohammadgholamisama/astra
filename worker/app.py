@@ -766,11 +766,8 @@ def _used_bytes(data: dict[str, Any]) -> int:
             v = data.get(key)
             if v is not None and int(v) > 0:
                 return int(v)
-        # Period key missing — last-resort only (never after an explicit 0).
-        for key in ("lifetime_used_traffic", "total_traffic"):
-            v = data.get(key)
-            if v is not None and int(v) > 0:
-                return int(v)
+        # Never fall back to lifetime — reset leaves it high and re-inflates
+        # master meters / sub-page flicker when list rows omit used_traffic.
     except (TypeError, ValueError):
         pass
     return 0
