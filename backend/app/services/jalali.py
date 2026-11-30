@@ -67,23 +67,57 @@ def gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
     return jy, jm, jd
 
 
+def _as_datetime(value):
+    """Best-effort parse datetime / unix / ISO string → aware UTC datetime."""
+    from datetime import datetime, timezone
+
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, (int, float)):
+        ts = float(value)
+        if ts <= 0:
+            return None
+        # ms timestamps occasionally appear
+        if ts > 1e12:
+            ts /= 1000.0
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    else:
+        s = str(value).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _to_tehran(dt):
+    try:
+        from zoneinfo import ZoneInfo
+
+        return dt.astimezone(ZoneInfo("Asia/Tehran"))
+    except Exception:  # noqa: BLE001
+        return dt.astimezone()
+
+
 def format_jalali_from_dt(
     dt,
     *,
     with_time: bool = True,
     with_weekday: bool = False,
 ) -> str:
-    """Format a datetime as Jalali; empty/invalid → «نامشخص»."""
-    from datetime import datetime, timezone
-
-    if dt is None:
+    """Format a datetime as Jalali (Asia/Tehran); empty/invalid → «نامشخص»."""
+    parsed = _as_datetime(dt)
+    if parsed is None:
         return "نامشخص"
-    if not isinstance(dt, datetime):
-        return "نامشخص"
-    if dt.tzinfo is None:
-        local = dt.replace(tzinfo=timezone.utc).astimezone()
-    else:
-        local = dt.astimezone()
+    local = _to_tehran(parsed)
     jy, jm, jd = gregorian_to_jalali(local.year, local.month, local.day)
     month = _MONTHS[jm - 1]
     date_part = f"{to_fa_digits(jd)} {month} {to_fa_digits(jy)}"
@@ -104,7 +138,6 @@ def format_jalali_from_unix(
 ) -> str:
     if not ts or int(ts) <= 0:
         return "بدون انقضا"
-    from datetime import datetime, timezone
-
-    dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
-    return format_jalali_from_dt(dt, with_time=with_time, with_weekday=with_weekday)
+    return format_jalali_from_dt(
+        int(ts), with_time=with_time, with_weekday=with_weekday
+    )

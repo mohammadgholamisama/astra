@@ -1979,7 +1979,7 @@ async def _render_info_page_body(
         "surrogate-control": "no-store",
         "content-disposition": "inline",
         "x-astra-rank-op": (rank_operator or "global")[:32],
-        "x-astra-html-rev": "343-created-at",
+        "x-astra-html-rev": "344-jalali-dates",
     }
     try:
         from app.services.client_ua import ACCEPT_CH_HEADERS

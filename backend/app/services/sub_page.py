@@ -194,13 +194,10 @@ def render_subscription_page(
     if (status or "").lower() == "on_hold":
         expire_date_label = "از اولین استفاده"
     else:
-        expire_date_label = format_jalali_from_unix(expire)
+        expire_date_label = format_jalali_from_unix(
+            expire, with_time=True, with_weekday=True
+        )
     expire_remain_label = _expire_remaining_label(expire, status=status)
-    expire_label = (
-        expire_date_label
-        if (status or "").lower() == "on_hold" or not expire or int(expire) <= 0
-        else f"{expire_date_label} · {expire_remain_label}"
-    )
     used_label = _format_bytes(used_i)
     limit_label = "نامحدود" if unlimited else _format_bytes(limit_i)
     remain_label = "نامحدود" if remain is None else _format_bytes(remain)
@@ -293,36 +290,13 @@ def render_subscription_page(
             special_cls += " promo"
         created_html = ""
         if not is_special:
-            created_raw = c.get("created_at")
-            created_label = ""
-            if created_raw:
-                try:
-                    from datetime import datetime, timezone
-
-                    if isinstance(created_raw, (int, float)):
-                        dt = datetime.fromtimestamp(float(created_raw), tz=timezone.utc)
-                    else:
-                        s = str(created_raw).strip()
-                        if s.endswith("Z"):
-                            s = s[:-1] + "+00:00"
-                        dt = datetime.fromisoformat(s)
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                    # Display in Iran time for the public sub page
-                    try:
-                        from zoneinfo import ZoneInfo
-
-                        dt_local = dt.astimezone(ZoneInfo("Asia/Tehran"))
-                    except Exception:  # noqa: BLE001
-                        dt_local = dt
-                    created_label = dt_local.strftime("%Y/%m/%d %H:%M")
-                    created_label = to_fa_digits(created_label)
-                except Exception:  # noqa: BLE001
-                    created_label = ""
-            if created_label:
+            cfg_created = format_jalali_from_dt(
+                c.get("created_at"), with_time=True, with_weekday=False
+            )
+            if cfg_created and cfg_created != "نامشخص":
                 created_html = (
                     f'<span class="cfg-created" dir="rtl">'
-                    f"ساخته‌شده: {html.escape(created_label)}</span>"
+                    f"ساخته‌شده: {html.escape(cfg_created)}</span>"
                 )
         cfg_rows.append(
             f"""<article class="cfg{special_cls}" data-i="{i}" dir="ltr">
@@ -557,9 +531,6 @@ input#sub{{
     </div>
     <div class="chips">
       <span class="badge {status_tone}">{html.escape(status_label)}</span>
-      <span class="badge soft" title="تاریخ ساخت اشتراک">{html.escape(created_label)}</span>
-      <span class="badge soft" title="تاریخ انقضای اشتراک">{html.escape(expire_label)}</span>
-      <span class="badge soft">{count_label} کانفیگ</span>
       {device_chip}
     </div>
   </header>
@@ -574,9 +545,9 @@ input#sub{{
       <div class="stats-mini">
         <div class="stat-mini"><span>مصرف‌شده</span><b id="usedVal">{used_label}</b></div>
         <div class="stat-mini"><span>سقف حجم</span><b id="limitVal">{limit_label}</b></div>
-        <div class="stat-mini wide"><span>تاریخ ساخت</span><b>{html.escape(created_label)}</b></div>
-        <div class="stat-mini"><span>انقضای اشتراک</span><b>{html.escape(expire_date_label)}</b></div>
-        <div class="stat-mini"><span>زمان باقی‌مانده</span><b>{html.escape(expire_remain_label)}</b></div>
+        <div class="stat-mini"><span>تاریخ ساخت</span><b>{html.escape(created_label)}</b></div>
+        <div class="stat-mini"><span>تاریخ انقضا</span><b>{html.escape(expire_date_label)}</b></div>
+        <div class="stat-mini wide"><span>زمان باقی‌مانده</span><b>{html.escape(expire_remain_label)}</b></div>
       </div>
     </div>
   </section>
