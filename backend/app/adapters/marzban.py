@@ -370,9 +370,11 @@ class MarzbanAdapter(BasePanelAdapter):
     def _parse_used_traffic(data: dict) -> int:
         """Current-period used bytes from Marzban / PasarGuard / Rebecca forks.
 
-        Prefer `used_traffic` (resets with plan). Fall back to
-        `lifetime_used_traffic` only when the current key is missing/empty —
-        some PasarGuard list payloads omit used_traffic while lifetime is set.
+        Prefer ``used_traffic`` (resets with plan). Fall back to
+        ``lifetime_used_traffic`` ONLY when the current key is missing —
+        never when it is present and zero. After admin/panel reset,
+        PasarGuard keeps lifetime high while used_traffic=0; treating
+        lifetime as current usage re-inflates the user immediately.
         """
         def _as_int(raw: object) -> int | None:
             if raw is None or raw == "":
@@ -382,19 +384,26 @@ class MarzbanAdapter(BasePanelAdapter):
             except (TypeError, ValueError):
                 return None
 
-        has_used_key = "used_traffic" in data
-        used = _as_int(data.get("used_traffic"))
-        if has_used_key and used is not None and used > 0:
-            return used
+        # Explicit current-period counter wins even when 0 (post-reset).
+        if "used_traffic" in data:
+            used = _as_int(data.get("used_traffic"))
+            if used is not None:
+                return used
 
         for key in ("current_usage", "total_usage"):
             got = _as_int(data.get(key))
-            if got is not None and got > 0:
+            if got is not None:
                 return got
 
         traffic = data.get("traffic")
         if isinstance(traffic, dict):
-            for key in ("used", "used_traffic", "total"):
+            if "used_traffic" in traffic or "used" in traffic:
+                for key in ("used_traffic", "used"):
+                    if key in traffic:
+                        got = _as_int(traffic.get(key))
+                        if got is not None:
+                            return got
+            for key in ("total",):
                 got = _as_int(traffic.get(key))
                 if got is not None and got > 0:
                     return got
@@ -406,13 +415,11 @@ class MarzbanAdapter(BasePanelAdapter):
             except (TypeError, ValueError):
                 pass
 
+        # Last resort only for list payloads that omit used_traffic entirely.
         for key in ("lifetime_used_traffic", "total_traffic"):
             got = _as_int(data.get(key))
             if got is not None and got > 0:
                 return got
-
-        if has_used_key and used is not None:
-            return used
         return 0
 
     def _from_user_response(self, data: dict, fallback_username: str) -> AdapterResult:
