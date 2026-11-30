@@ -10705,38 +10705,25 @@ async def refresh_usage(
                 ok_n += 1
                 _note_hold_signal(user, res)
                 got = int(res.used_traffic or 0)
-                prev = int(account.used_traffic or 0)
-                # Astra local node is authoritative (resets must shrink to 0).
-                # Other remotes: never shrink on flaky/partial readings — except
-                # sticky N× inflate (used ≫ live got) which must collapse or the
-                # next last_remote stamp creates a permanent false TB meter.
+                # Live panel counter is absolute. Do not keep max(stored, got):
+                # that froze fake tens of GB after the real panel had reset
+                # or never held that much. Sibling rows of the same remote
+                # must follow the same counter or the max() total keeps the lie.
+                rem_key = (account.remote_username or "").strip().lower()
+                group = [account]
+                if rem_key:
+                    group = [
+                        row
+                        for row in (user.panel_accounts or [])
+                        if int(row.panel_id) == int(account.panel_id)
+                        and (row.remote_username or "").strip().lower() == rem_key
+                    ] or [account]
+                for tgt in group:
+                    tgt.used_traffic = got
+                    tgt.last_remote_raw = got
+                    tgt.coeff_anchor_raw = 0
+                    tgt.coeff_anchor_weighted = 0
                 panel = account.panel
-                if panel is not None and panel.type == PanelType.astra:
-                    account.used_traffic = got
-                    account.last_remote_raw = got
-                else:
-                    try:
-                        from app.services.panel_usage_bulk import is_nx_inflated_meter
-
-                        if got > 0 and is_nx_inflated_meter(prev, got):
-                            account.used_traffic = got
-                        else:
-                            account.used_traffic = max(prev, got)
-                    except Exception:  # noqa: BLE001
-                        account.used_traffic = max(prev, got)
-                    # Never collapse the high-water cursor on a 0/blip reading —
-                    # that made the next usage-report re-add the full counter,
-                    # or leave last>>used with used stuck at 0.
-                    try:
-                        if got > 0:
-                            account.last_remote_raw = max(
-                                int(getattr(account, "last_remote_raw", None) or 0),
-                                got,
-                            )
-                        elif getattr(account, "last_remote_raw", None) is None:
-                            account.last_remote_raw = 0
-                    except Exception:
-                        pass
                 # Never replace real share links with raw /sub refs from usage pulls.
                 # Never shrink a richer stored set with a partial panel response
                 # (that was the main cause of fluctuating sub config counts).
@@ -11064,7 +11051,9 @@ async def _refresh_usage_pool_safe_inner(
     # Accuracy: still visit all pullable; slow panels keep previous meters.
     # admin_check: workers already hold meter_cache — fan out fast & wide.
     if admin_check:
-        per_try = 3.0
+        # Live GET /api/user, not a 3s give-up. A short miss kept the old
+        # high-water meter and «چک مصرف» reprinted it as if it were confirmed.
+        per_try = 12.0
         panel_conc = 12
     elif quick:
         per_try = 4.5
@@ -11093,7 +11082,9 @@ async def _refresh_usage_pool_safe_inner(
         )
 
         pid = int(panel.id)
-        if panel_circuit_open(pid):
+        # Background pulls honor the circuit. Admin «چک مصرف» must still read
+        # the panel — skipping here left the previous inflated meter on screen.
+        if panel_circuit_open(pid) and not admin_check:
             return
         # Exact stored remote only — never spray _g/_p aliases (404 storms).
         name = (uname or "").strip()
@@ -11121,6 +11112,23 @@ async def _refresh_usage_pool_safe_inner(
                     note_panel_ok(pid)
                     results[aid] = res
                     return
+                if admin_check:
+                    local = getattr(adapter, "_local", None)
+                    if local is not None and local is not adapter:
+                        try:
+                            try:
+                                local_coro = local.get_usage(  # type: ignore[call-arg]
+                                    name, rid or name, expand_links=False
+                                )
+                            except TypeError:
+                                local_coro = local.get_usage(name, rid or name)
+                            local_res = await asyncio.wait_for(local_coro, timeout=12.0)
+                            if local_res is not None and local_res.success:
+                                note_panel_ok(pid)
+                                results[aid] = local_res
+                                return
+                        except Exception:  # noqa: BLE001
+                            pass
                 err = (getattr(res, "error", None) or "") if res else ""
                 # Terminal miss — do not retry aliases.
                 if "404" in err or "not found" in err.lower():
@@ -11170,7 +11178,7 @@ async def _refresh_usage_pool_safe_inner(
     if pullable:
         # Hard wall so one sub refresh cannot own the event loop for a minute.
         if admin_check:
-            wall = 16.0
+            wall = 28.0
         elif quick:
             wall = 28.0
         else:
@@ -11233,31 +11241,33 @@ async def _refresh_usage_pool_safe_inner(
                 from app.adapters.http_utils import is_share_link
 
                 by_id = {int(a.id): a for a in (user.panel_accounts or [])}
+                siblings: dict[tuple[int, str], list] = {}
+                for row in user.panel_accounts or []:
+                    rem_key = (row.remote_username or "").strip().lower()
+                    if rem_key:
+                        siblings.setdefault((int(row.panel_id), rem_key), []).append(row)
+                snapped: set[int] = set()
                 for aid, res in results.items():
                     account = by_id.get(int(aid))
-                    if account is None:
+                    if account is None or int(account.id) in snapped:
                         continue
                     got = int(res.used_traffic or 0)
-                    prev = int(account.used_traffic or 0)
+                    rem_key = (account.remote_username or "").strip().lower()
+                    group = (
+                        siblings.get((int(account.panel_id), rem_key), [account])
+                        if rem_key
+                        else [account]
+                    )
+                    for tgt in group:
+                        if int(tgt.id) in snapped:
+                            continue
+                        snapped.add(int(tgt.id))
+                        tgt.used_traffic = got
+                        tgt.last_remote_raw = got
+                        tgt.coeff_anchor_raw = 0
+                        tgt.coeff_anchor_weighted = 0
+                        tgt.last_sync_at = now
                     panel = account.panel
-                    if panel is not None and panel.type == PanelType.astra:
-                        account.used_traffic = got
-                        account.last_remote_raw = got
-                    else:
-                        account.used_traffic = max(prev, got)
-                        try:
-                            if got > 0:
-                                account.last_remote_raw = max(
-                                    int(
-                                        getattr(account, "last_remote_raw", None)
-                                        or 0
-                                    ),
-                                    got,
-                                )
-                            elif getattr(account, "last_remote_raw", None) is None:
-                                account.last_remote_raw = 0
-                        except Exception:
-                            pass
                     new_shares = [
                         str(x)
                         for x in (res.links or [])
@@ -11272,7 +11282,6 @@ async def _refresh_usage_pool_safe_inner(
                         if not old_shares or len(new_shares) >= len(old_shares):
                             account.links = new_shares
                             account.links_by_group = None
-                    account.last_sync_at = now
                     if account.status == PanelAccountStatus.error:
                         account.status = PanelAccountStatus.active
                         account.error_message = None

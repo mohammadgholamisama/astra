@@ -236,9 +236,11 @@ async def fetch_panel_usage_map(
                 uname = str(row.get("username") or "").strip()
                 used = parse_user_used_traffic(row)
                 if uname:
-                    # Keep the larger reading if the same name appears twice
+                    # Same username twice: keep the larger snapshot of THAT user.
+                    # Never also store the numeric id — it collides with another
+                    # username and keep-max then bills the wrong remote.
                     out[uname] = max(int(out.get(uname) or 0), used)
-                # PasarGuard also keys remotes by numeric id in remote_id
+                    continue
                 uid = row.get("id")
                 if uid is not None and str(uid).strip():
                     kid = str(uid).strip()
@@ -340,53 +342,18 @@ def _high_water_delta(
     *,
     allow_shrink: bool = False,
 ) -> tuple[int, int, bool]:
-    """Return ``(raw_delta, new_accumulated, touch_last)``.
+    """Return ``(raw_delta, new_raw, touch_last)``.
 
-    ``panel_accounts.used_traffic`` is accumulated Astra raw (survives remote
-    resets). ``last_remote_raw`` tracks the last observed remote counter.
-
-    ``touch_last=False`` means the reading is a blip — keep the watermark.
+    The remote panel's current ``used_traffic`` is the source of truth.
+    Astra stores that absolute counter — it does not bank old readings on top
+    when the panel counter drops or resets. A later good reading replaces the
+    meter instead of adding another full copy (the N× / «fresh buy already
+    used» bug).
     """
+    del allow_shrink
     got_i = max(0, int(got or 0))
     accumulated = int(acc.used_traffic or 0)
-    last = getattr(acc, "last_remote_raw", None)
-    if allow_shrink:
-        # Admin reset path: absolute set, no accumulation.
-        return 0, got_i, True
-    if last is None:
-        # First live observation.
-        # Fresh account (no accumulated raw yet) → take absolute remote counter
-        # so brand-new users show usage within the next Hot tick.
-        if got_i > 0 and accumulated <= 0:
-            return got_i, got_i, True
-        # Already has history — prime watermark only (no double-count).
-        return 0, accumulated, True
-    last_i = int(last or 0)
-    # Heal desync: watermark moved ahead while used_traffic stayed 0/behind
-    # (refresh_usage race / first-prime bug). Credit the missing gap once.
-    if accumulated < last_i and got_i >= last_i:
-        missing = last_i - accumulated
-        growth = got_i - last_i
-        raw_delta = missing + max(0, growth)
-        return raw_delta, accumulated + raw_delta, True
-    if got_i >= last_i:
-        raw_delta = got_i - last_i
-        return max(0, int(raw_delta)), accumulated + max(0, int(raw_delta)), True
-
-    # --- got < last: blip vs real remote reset ---
-    # Zero / near-zero while watermark is healthy: NEVER collapse last_remote_raw.
-    # Real resets are detected when usage climbs again from a non-trivial value
-    # below the old watermark (got > blip ceiling).
-    if last_i > 0 and (
-        got_i == 0
-        or (got_i <= _METER_BLIP_MAX and last_i > _METER_BLIP_MAX * 4)
-        or got_i >= int(last_i * _METER_JITTER_KEEP)
-    ):
-        return 0, accumulated, False
-
-    # Confirmed remote wipe / period reset — keep prior accumulated, count new.
-    raw_delta = got_i
-    return max(0, int(raw_delta)), accumulated + max(0, int(raw_delta)), True
+    return got_i - accumulated, got_i, True
 
 
 def _account_lookup_keys(
@@ -397,27 +364,33 @@ def _account_lookup_keys(
     panel_id: int,
     group_id: int | None,
 ) -> list[str]:
-    """All O(1) keys that should resolve to this account."""
-    from app.services.orchestrator import _remote_username_candidates
+    """Keys that identify THIS remote meter — never a shared Astra base name.
 
-    keys = _remote_username_candidates(
-        astra_username=astra_username or "",
-        remote_username=remote_username,
-        remote_id=remote_id,
-        uuid=None,
-        panel_id=int(panel_id),
-        group_id=int(group_id) if group_id is not None else None,
-    )
+    ``mamad_x`` plus ``mamad_x_g55`` and ``mamad_x_g58`` live on one panel.
+    Indexing every row under the base username made one sibling's counter
+    overwrite the other, and a larger foreign key then stuck via keep-max.
+    """
+    del panel_id, group_id
     out: list[str] = []
     seen: set[str] = set()
-    for k in keys:
-        low = (k or "").strip().lower()
+
+    def add(val: str | None) -> None:
+        low = (val or "").strip().lower()
         if low and low not in seen:
             seen.add(low)
             out.append(low)
+
+    rem = (remote_username or "").strip()
+    if rem:
+        add(rem)
+    else:
+        from app.services.orchestrator import sanitize_remote_username
+
+        add(sanitize_remote_username(astra_username or ""))
     rid = (remote_id or "").strip()
-    if rid and rid.isdigit() and rid not in seen:
-        out.append(rid)
+    # Numeric PasarGuard id is only a fallback when the list has no username.
+    if rid.isdigit():
+        add(rid)
     return out
 
 
@@ -431,13 +404,14 @@ def _apply_got_to_account(
     coeff: float = 1.0,
     user_weighted_deltas: dict[int, int] | None = None,
 ) -> int:
-    """Apply one remote reading via high-water mark. Returns weighted_delta."""
-    from app.services.orchestrator import _norm_coeff
+    """Snap one account to the live remote counter. Returns weighted_delta.
+
+    Weighted delta may be negative when a sticky inflated meter collapses to
+    the panel's real current usage.
+    """
+    from app.services.orchestrator import _norm_coeff, account_weighted_usage
 
     got_i = max(0, int(got or 0))
-    raw_delta, new_acc, touch_last = _high_water_delta(
-        acc, got_i, allow_shrink=allow_shrink
-    )
     c = _norm_coeff(
         getattr(acc, "applied_coefficient", None)
         if getattr(acc, "applied_coefficient", None) is not None
@@ -445,50 +419,31 @@ def _apply_got_to_account(
     )
     if getattr(acc, "applied_coefficient", None) is None:
         acc.applied_coefficient = c
-
-    if allow_shrink:
-        acc.used_traffic = got_i
-        acc.last_remote_raw = got_i
-        acc.coeff_anchor_raw = 0
-        acc.coeff_anchor_weighted = 0
-        acc.last_sync_at = now
-        dirty.add(int(acc.user_id))
-        return 0
-
-    # Blip / jitter: refresh sync stamp only — never lower the watermark.
-    if not touch_last:
-        acc.last_sync_at = now
-        return 0
-
-    if raw_delta == 0 and int(getattr(acc, "last_remote_raw", None) or -1) == got_i:
-        acc.last_sync_at = now
-        return 0
-
-    weighted_delta = int(round(raw_delta * c)) if raw_delta else 0
-    acc.used_traffic = int(new_acc)
+    before_w = int(account_weighted_usage(acc, c))
+    # Current counter × current coeff. Old anchors must not keep billing a
+    # previous (wrong) total after the panel counter is known.
+    acc.used_traffic = got_i
     acc.last_remote_raw = got_i
+    acc.coeff_anchor_raw = 0
+    acc.coeff_anchor_weighted = 0
     acc.last_sync_at = now
-    # Keep ASTRA_QUOTA_FROZEN sticky — clearing it on every meter tick made
-    # heal re-enqueue KILL_USER forever and trimmed newer kills out of Redis.
-    if acc.status == PanelAccountStatus.error:
-        if (acc.error_message or "") != QUOTA_FROZEN_MARK:
-            acc.status = PanelAccountStatus.active
-            acc.error_message = None
-    # Pending rows that already hold a real meter are live — finish activation.
-    if (
-        acc.status == PanelAccountStatus.pending
-        and int(acc.used_traffic or 0) > 0
-    ):
-        acc.status = PanelAccountStatus.active
-        if (acc.error_message or "") != QUOTA_FROZEN_MARK:
-            acc.error_message = None
-    if raw_delta > 0 or weighted_delta > 0:
+    after_w = int(account_weighted_usage(acc, c))
+    weighted_delta = after_w - before_w
+    if allow_shrink or weighted_delta != 0:
         dirty.add(int(acc.user_id))
         if user_weighted_deltas is not None and weighted_delta:
             uid = int(acc.user_id)
             user_weighted_deltas[uid] = (
                 int(user_weighted_deltas.get(uid, 0)) + weighted_delta
             )
+    if acc.status == PanelAccountStatus.error:
+        if (acc.error_message or "") != QUOTA_FROZEN_MARK:
+            acc.status = PanelAccountStatus.active
+            acc.error_message = None
+    if acc.status == PanelAccountStatus.pending and got_i > 0:
+        acc.status = PanelAccountStatus.active
+        if (acc.error_message or "") != QUOTA_FROZEN_MARK:
+            acc.error_message = None
     return weighted_delta
 
 
@@ -672,12 +627,12 @@ async def apply_usage_map_to_panel(
         if acc is None:
             continue
         aid = int(acc.id)
-        if aid in seen_acc:
-            # Same account matched under multiple meter keys — keep max got.
-            # Re-apply with the larger reading only.
-            prev_got = int(getattr(acc, "last_remote_raw", None) or 0)
-            if int(got_raw) <= prev_got and not allow_shrink:
-                continue
+        rem_exact = (acc.remote_username or "").strip().lower()
+        is_exact = bool(rem_exact) and name.strip().lower() == rem_exact
+        if aid in seen_acc and not is_exact:
+            # A numeric-id or alias key must not raise this meter above the
+            # remote's own username counter (that froze fake tens of GB).
+            continue
         targets = [acc]
         rem_key = (acc.remote_username or "").strip().lower() or name.lower()
         for sib in siblings_by_remote.get(rem_key, []):
@@ -688,8 +643,10 @@ async def apply_usage_map_to_panel(
         shared_hot = distinct_owners >= SHARED_OWNER_MIN
         for ti, tgt in enumerate(targets):
             tid = int(tgt.id)
-            if tid in seen_acc and tid != aid:
+            if tid in seen_acc and tid != aid and not is_exact:
                 # Already processed via another meter key this wave.
+                # An exact username reading still overwrites siblings — the
+                # weighted total keeps the max row, so a stale twin would win.
                 continue
             seen_acc.add(tid)
             matched += 1
@@ -785,7 +742,7 @@ async def apply_usage_map_to_panel(
     if user_weighted and not allow_shrink:
         from sqlalchemy import text
 
-        items = [(uid, int(d)) for uid, d in user_weighted.items() if int(d) > 0]
+        items = [(uid, int(d)) for uid, d in user_weighted.items() if int(d) != 0]
         for off in range(0, len(items), 500):
             chunk = items[off : off + 500]
             values_sql = ", ".join(
@@ -795,13 +752,14 @@ async def apply_usage_map_to_panel(
                 text(
                     f"""
                     UPDATE users AS u
-                    SET used_traffic = u.used_traffic + v.delta
+                    SET used_traffic = GREATEST(0, u.used_traffic + v.delta)
                     FROM (VALUES {values_sql}) AS v(id, delta)
                     WHERE u.id = v.id
                     """
                 )
             )
-        # Feed analytics hour buckets from the same known deltas (isolated txn).
+        # Feed analytics hour buckets from real growth only.
+        items = [(uid, d) for uid, d in items if d > 0]
         if items:
             try:
                 from app.services import user_analytics as ua

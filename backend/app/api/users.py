@@ -1318,7 +1318,7 @@ async def check_user_usage(
             orchestrator.refresh_usage_pool_safe(
                 uid, force=True, admin_check=True
             ),
-            timeout=22.0,
+            timeout=40.0,
         )
     except asyncio.TimeoutError:
         try:
