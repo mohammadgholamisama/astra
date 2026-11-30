@@ -2250,26 +2250,46 @@ async def build_overview(
     month_bytes = await _sum_all(month, next_month_ts)
     prev_month_bytes = await _sum_all(prev_month, month)
 
-    # When per-user hour buckets are stale (gap of days), fill live hour/day
-    # from panel_usage_hour_buckets so the Users analytics page is never blank.
+    # Prefer panel live-mark hour/day (same source as «آمار پنل‌ها»).
+    # Per-user hour buckets alone under-count vs watermarks.
     panel_hour_overlay = 0
     panel_day_overlay = 0
     panel_g24: dict[str, Any] | None = None
     try:
         from app.services import panel_analytics as panel_analytics_svc
 
+        live_periods = await panel_analytics_svc.live_usage_period_totals(
+            db, tz_offset_min=tz_offset_min, persist=False
+        )
+        panel_hour_overlay = int((live_periods or {}).get("raw_hour") or 0)
+        panel_day_overlay = int((live_periods or {}).get("raw_day") or 0)
+        if panel_hour_overlay > cur:
+            cur = panel_hour_overlay
+        if panel_day_overlay > today:
+            today = panel_day_overlay
+
         panel_g24 = await panel_analytics_svc.build_global_hourly_24h(
             db, tz_offset_min=tz_offset_min
         )
-        panel_hour_overlay = int((panel_g24 or {}).get("raw_hour") or 0)
-        panel_day_overlay = int((panel_g24 or {}).get("raw_day") or 0)
-        if cur <= 0 and panel_hour_overlay > 0:
-            cur = panel_hour_overlay
-        if today <= 0 and panel_day_overlay > 0:
-            today = panel_day_overlay
+        # Keep chart current column aligned with live-mark «این ساعت».
+        if panel_g24 and panel_hour_overlay > 0:
+            hours = list(panel_g24.get("global_hourly") or [])
+            for h in hours:
+                if h.get("is_current"):
+                    h["raw_bytes"] = int(panel_hour_overlay)
+                    h["weighted_bytes"] = int(
+                        (live_periods or {}).get("weighted_hour") or panel_hour_overlay
+                    )
+            panel_g24["global_hourly"] = hours
+            panel_g24["raw_hour"] = int(panel_hour_overlay)
+            if panel_day_overlay > 0:
+                panel_g24["raw_day"] = int(panel_day_overlay)
     except Exception:  # noqa: BLE001
         logger.debug("panel hour/day overlay failed", exc_info=True)
         panel_g24 = None
+
+    hour_from_panel = panel_hour_overlay > 0 and int(cur) == int(panel_hour_overlay)
+    day_from_panel = panel_day_overlay > 0 and int(today) == int(panel_day_overlay)
 
     # Global live = Σ User.used_traffic (weighted, same as users page)
     live_all = int(
@@ -2295,8 +2315,11 @@ async def build_overview(
     max_pending = max(500 * 1024 * 1024, int(50_000_000 / 8 * 120))  # ~50MB/s × 2min
     if pending_all > max_pending:
         pending_all = 0
-    cur += pending_all
-    today += pending_all
+    # Panel live-marks already include growth to now — don't stack user pending.
+    if not hour_from_panel:
+        cur += pending_all
+    if not day_from_panel:
+        today += pending_all
     week_bytes += pending_all
     month_bytes += pending_all
 

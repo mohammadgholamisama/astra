@@ -990,6 +990,16 @@ async def _analytics_sample_loop() -> None:
         try:
             stats = await analytics_svc.sample_all_users_once()
             panel_stats = await panel_analytics_svc.sample_all_panels_once()
+            # Keep /api/system online counts fresh for both analytics pages
+            if cycle % 2 == 0:
+                try:
+                    async with AsyncSessionLocal() as db:
+                        sys_stats = await panel_analytics_svc.refresh_panel_system_stats(
+                            db, force=False, max_age_sec=75.0, overall_timeout=14.0
+                        )
+                    logger.info("analytics system online refresh: %s", sys_stats)
+                except Exception:  # noqa: BLE001
+                    logger.debug("analytics system online refresh failed", exc_info=True)
             # Every ~2 minutes: live Xray sync so hour columns track consumption
             if cycle % 2 == 0:
                 sem = background_db_sem()

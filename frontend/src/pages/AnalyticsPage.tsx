@@ -764,7 +764,7 @@ export default function AnalyticsPage() {
                 <Radio size={13} /> آنلاین الان
               </span>
               <strong>{toFaDigits(Number(data.online_users || 0))}</strong>
-              <small>مصرف اخیر روی پنل‌ها</small>
+              <small>گزارش زنده پنل‌ها · ۲ دقیقه</small>
             </article>
             <article className="an-stat">
               <span>

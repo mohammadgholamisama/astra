@@ -1135,6 +1135,19 @@ async def refresh_panel_analytics_fast(
             err = err or f"sample:{type(exc).__name__}"
             logger.debug("fast refresh panel sample failed", exc_info=True)
 
+        # Fresh /api/system online counts for both analytics pages
+        try:
+            async with AsyncSessionLocal() as db:
+                await asyncio.wait_for(
+                    refresh_panel_system_stats(
+                        db, force=True, max_age_sec=0, overall_timeout=8.0
+                    ),
+                    timeout=9.0,
+                )
+        except Exception as exc:  # noqa: BLE001
+            err = err or f"sys:{type(exc).__name__}"
+            logger.debug("fast refresh system online failed", exc_info=True)
+
         try:
             async with AsyncSessionLocal() as db:
                 try:
@@ -1537,6 +1550,452 @@ async def _hour_rows_panel(
         .order_by(PanelUsageHourBucket.hour_ts.asc())
     )
     return list(res.scalars().all())
+
+
+_SYS_ONLINE_MAX_AGE_SEC = 90.0
+_SYS_FAMILY = frozenset({"marzban", "pasarguard", "rebecca", "guard"})
+_sys_refresh_lock = asyncio.Lock()
+
+
+def _panel_host_key(base_url: str) -> str:
+    from urllib.parse import urlparse
+
+    raw = (base_url or "").strip()
+    u = urlparse(raw)
+    host = (u.hostname or "").lower().strip()
+    if not host:
+        return raw.lower()
+    port = u.port
+    if port:
+        return f"{host}:{int(port)}"
+    scheme = (u.scheme or "https").lower()
+    if scheme == "http":
+        return f"{host}:80"
+    return f"{host}:443"
+
+
+def _parse_system_stats_payload(data: object) -> dict[str, int] | None:
+    if not isinstance(data, dict):
+        return None
+    online_raw = (
+        data.get("online_users")
+        if "online_users" in data
+        else data.get("users_online")
+        if "users_online" in data
+        else data.get("online")
+    )
+    try:
+        online = max(0, int(online_raw or 0))
+    except (TypeError, ValueError):
+        return None
+    try:
+        bw_in = max(0, int(data.get("incoming_bandwidth") or 0))
+    except (TypeError, ValueError):
+        bw_in = 0
+    try:
+        bw_out = max(0, int(data.get("outgoing_bandwidth") or 0))
+    except (TypeError, ValueError):
+        bw_out = 0
+    return {
+        "online": online,
+        "bw_in": bw_in,
+        "bw_out": bw_out,
+        "bw_total": bw_in + bw_out,
+    }
+
+
+async def _fetch_panel_system_stats(panel: Panel) -> dict[str, int] | None:
+    """Live GET /api/system (Marzban-family) — online_users ≈ last 2 minutes on PG."""
+    ptype = str(getattr(panel.type, "value", panel.type) or "").lower()
+    if ptype not in _SYS_FAMILY:
+        return None
+    from app.adapters.factory import _build_local
+
+    adapter = _build_local(panel)
+    try:
+        authed = getattr(adapter, "_authed", None)
+        if not callable(authed):
+            return None
+        client, headers = await asyncio.wait_for(authed(), timeout=8.0)
+        resp = await asyncio.wait_for(
+            client.get("/api/system", headers=headers),
+            timeout=10.0,
+        )
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001
+            return None
+        return _parse_system_stats_payload(data)
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "panel system stats failed id=%s", getattr(panel, "id", None), exc_info=True
+        )
+        return None
+    finally:
+        close = getattr(adapter, "close", None)
+        if callable(close):
+            try:
+                await close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _meta_sys_age_sec(meta: dict | None, *, now: datetime | None = None) -> float | None:
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("sys_online_at")
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        age = ((_as_utc(now) or _utc_now()) - ts).total_seconds()
+        return float(age)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def refresh_panel_system_stats(
+    db: AsyncSession,
+    *,
+    force: bool = False,
+    max_age_sec: float = _SYS_ONLINE_MAX_AGE_SEC,
+    overall_timeout: float = 18.0,
+) -> dict[str, int]:
+    """Pull /api/system online+bandwidth into ``panel.meta`` (host-aware cache)."""
+    if _sys_refresh_lock.locked() and not force:
+        return {"skipped": 1, "busy": 1}
+    async with _sys_refresh_lock:
+        now = _utc_now()
+        panels = list(
+            (
+                await db.execute(
+                    select(Panel).where(Panel.is_active.is_(True)).order_by(Panel.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        todo: list[Panel] = []
+        for pan in panels:
+            ptype = str(getattr(pan.type, "value", pan.type) or "").lower()
+            if ptype not in _SYS_FAMILY:
+                continue
+            meta = pan.meta if isinstance(pan.meta, dict) else {}
+            age = _meta_sys_age_sec(meta, now=now)
+            if (
+                force
+                or age is None
+                or age > float(max_age_sec)
+                or meta.get("sys_online_users") is None
+            ):
+                todo.append(pan)
+        if not todo:
+            return {"panels": 0, "fresh": len(panels)}
+
+        async def _one(pan: Panel) -> tuple[int, dict[str, int] | None]:
+            try:
+                got = await asyncio.wait_for(
+                    _fetch_panel_system_stats(pan), timeout=12.0
+                )
+            except Exception:  # noqa: BLE001
+                got = None
+            return int(pan.id), got
+
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(_one(p) for p in todo), return_exceptions=True),
+                timeout=max(4.0, float(overall_timeout)),
+            )
+        except asyncio.TimeoutError:
+            results = []
+            logger.warning("refresh_panel_system_stats overall timeout")
+
+        updated = 0
+        iso = now.isoformat()
+        by_id = {int(p.id): p for p in todo}
+        for item in results:
+            if isinstance(item, BaseException):
+                continue
+            pid, got = item
+            if not got:
+                continue
+            pan = by_id.get(int(pid))
+            if pan is None:
+                continue
+            meta = dict(pan.meta) if isinstance(pan.meta, dict) else {}
+            meta["sys_online_users"] = int(got["online"])
+            meta["sys_online_at"] = iso
+            meta["sys_bw_in"] = int(got["bw_in"])
+            meta["sys_bw_out"] = int(got["bw_out"])
+            meta["sys_bw_total"] = int(got["bw_total"])
+            meta["sys_bw_at"] = iso
+            meta["analytics_live_source"] = "system_api"
+            pan.meta = meta
+            updated += 1
+        if updated:
+            try:
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                logger.debug("sys stats meta commit failed", exc_info=True)
+                try:
+                    await db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+        return {"panels": updated, "tried": len(todo)}
+
+
+async def unified_online_snapshot(
+    db: AsyncSession,
+    *,
+    with_attrs: bool = False,
+    max_age_sec: float = _SYS_ONLINE_MAX_AGE_SEC,
+    refresh_if_stale: bool = True,
+) -> dict[str, Any]:
+    """Canonical «آنلاین الان» from panel ``/api/system`` (host-deduped).
+
+    PasarGuard counts users with ``online_at`` in the last ~2 minutes. Direct and
+    Tunnel rows that share one host/port contribute once to ``total_online``.
+    """
+    _ = with_attrs
+    now = _utc_now()
+    stale_limit = max(float(max_age_sec) * 4, 600.0)
+
+    def _collect(panels_in: list[Panel]) -> tuple[
+        list[dict[str, Any]], dict[str, tuple[int, int, str]], datetime | None
+    ]:
+        out: list[dict[str, Any]] = []
+        hosts: dict[str, tuple[int, int, str]] = {}
+        freshest_ts: datetime | None = None
+        for pan in panels_in:
+            meta = pan.meta if isinstance(pan.meta, dict) else {}
+            if meta.get("sys_online_users") is None:
+                continue
+            try:
+                online = max(0, int(meta.get("sys_online_users") or 0))
+            except (TypeError, ValueError):
+                continue
+            age = _meta_sys_age_sec(meta, now=now)
+            if age is not None and age > stale_limit:
+                # Ignore ancient meta (e.g. Nov-era leftovers).
+                continue
+            host = _panel_host_key(str(pan.base_url or ""))
+            out.append(
+                {
+                    "panel_id": int(pan.id),
+                    "name": str(pan.name or ""),
+                    "online": online,
+                    "host": host,
+                    "operators": {},
+                    "brands": {},
+                }
+            )
+            prev = hosts.get(host)
+            if prev is None or online >= prev[0]:
+                hosts[host] = (online, int(pan.id), str(pan.name or ""))
+            try:
+                ts = datetime.fromisoformat(
+                    str(meta.get("sys_online_at") or "").replace("Z", "+00:00")
+                )
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if freshest_ts is None or ts > freshest_ts:
+                    freshest_ts = ts
+            except Exception:  # noqa: BLE001
+                pass
+        return out, hosts, freshest_ts
+
+    panels = list(
+        (
+            await db.execute(
+                select(Panel).where(Panel.is_active.is_(True)).order_by(Panel.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_panel, host_best, freshest = _collect(panels)
+    need_refresh = refresh_if_stale or not by_panel
+    if need_refresh:
+        try:
+            await asyncio.wait_for(
+                refresh_panel_system_stats(
+                    db,
+                    force=not by_panel,
+                    max_age_sec=max_age_sec,
+                    overall_timeout=16.0,
+                ),
+                timeout=17.0,
+            )
+            # Re-read after commit so ORM sees new meta JSON.
+            await db.expire_all()
+            panels = list(
+                (
+                    await db.execute(
+                        select(Panel)
+                        .where(Panel.is_active.is_(True))
+                        .order_by(Panel.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            by_panel, host_best, freshest = _collect(panels)
+        except Exception:  # noqa: BLE001
+            logger.debug("unified online refresh failed", exc_info=True)
+
+    if not by_panel:
+        # Fallback: local traffic cursors (legacy) so UI never goes blank.
+        local = await _online_breakdown(db)
+        if local.get("available"):
+            local = dict(local)
+            local["source"] = "astra_traffic"
+            return local
+        return {
+            "available": False,
+            "source": "none",
+            "total_online": 0,
+            "panel_online_total": 0,
+            "by_panel": [],
+            "panels": [],
+            "operators": {},
+            "brands": {},
+            "updated_at": None,
+        }
+
+    total = sum(v[0] for v in host_best.values())
+    panel_slots = sum(int(x["online"]) for x in by_panel)
+    by_panel.sort(key=lambda x: (-int(x["online"]), int(x["panel_id"])))
+    return {
+        "available": True,
+        "source": "remote_system",
+        "total_online": int(total),
+        "panel_online_total": int(panel_slots),
+        "by_panel": by_panel,
+        "panels": by_panel,
+        "operators": {},
+        "brands": {},
+        "updated_at": freshest.isoformat() if freshest else now.isoformat(),
+        "hosts": [
+            {
+                "host": host,
+                "online": online,
+                "panel_id": pid,
+                "name": name,
+            }
+            for host, (online, pid, name) in sorted(
+                host_best.items(), key=lambda kv: -kv[1][0]
+            )
+        ],
+    }
+
+
+async def live_usage_period_totals(
+    db: AsyncSession,
+    *,
+    tz_offset_min: int = 0,
+    persist: bool = False,
+) -> dict[str, int]:
+    """Same «این ساعت» / «امروز» math as panel overview (live − watermark).
+
+    Users analytics must use this — hour buckets alone under-count vs marks.
+    """
+    now = _utc_now()
+    periods = _period_starts(now, tz_offset_min)
+    day = int(periods["day"])
+    chart_hour = int(periods["grid_hour"])
+
+    usage_map = await live_panel_raw_and_weighted(db)
+    live_totals = {int(pid): int(v["raw"]) for pid, v in usage_map.items()}
+    weighted_totals = {
+        int(pid): int(v["weighted"]) for pid, v in usage_map.items()
+    }
+
+    states = {
+        int(s.panel_id): s
+        for s in (await db.execute(select(PanelUsageState))).scalars().all()
+    }
+    total_live = 0
+    total_weighted = 0
+    total_hour = 0
+    total_day = 0
+    total_hour_w = 0
+    total_day_w = 0
+    marks_touched = False
+    panel_ids = set(live_totals) | set(states)
+    # Include panels with zero live but existing state
+    for (pid,) in (await db.execute(select(Panel.id))).all():
+        panel_ids.add(int(pid))
+
+    for pid in panel_ids:
+        live = int(live_totals.get(pid, 0))
+        live_w = int(weighted_totals.get(pid, 0))
+        st = states.get(pid)
+        if st is None and persist:
+            st = await _get_or_create_panel_state(db, pid)
+            states[pid] = st
+            marks_touched = True
+        mark_h_ts = int(getattr(st, "period_hour_ts", 0) or 0) if st else 0
+        mark_h_raw = (
+            max(0, int(getattr(st, "period_hour_raw", 0) or 0)) if st else 0
+        )
+        mark_d_ts = int(getattr(st, "period_day_ts", 0) or 0) if st else 0
+        mark_d_raw = (
+            max(0, int(getattr(st, "period_day_raw", 0) or 0)) if st else 0
+        )
+        if st is not None and mark_h_ts == chart_hour and mark_h_raw > live > 0:
+            mark_h_raw = live
+        h, new_h_ts, new_h_raw = _period_from_live_mark(
+            live,
+            mark_ts=mark_h_ts,
+            mark_raw=mark_h_raw,
+            period_ts=chart_hour,
+            bucket=0,
+        )
+        d, new_d_ts, new_d_raw = _period_from_live_mark(
+            live,
+            mark_ts=mark_d_ts,
+            mark_raw=mark_d_raw,
+            period_ts=day,
+            bucket=0,
+        )
+        d = max(d, h)
+        if persist and st is not None:
+            st.period_hour_ts = new_h_ts
+            st.period_hour_raw = new_h_raw
+            st.period_day_ts = new_d_ts
+            st.period_day_raw = new_d_raw
+            marks_touched = True
+        h_w = _scale_weighted(h, live, live_w)
+        d_w = _scale_weighted(d, live, live_w)
+        total_live += live
+        total_weighted += live_w
+        total_hour += h
+        total_day += d
+        total_hour_w += h_w
+        total_day_w += d_w
+
+    if marks_touched and persist:
+        try:
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            logger.debug("live period totals commit failed", exc_info=True)
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return {
+        "raw_current": int(total_live),
+        "weighted_current": int(total_weighted),
+        "raw_hour": int(total_hour),
+        "raw_day": int(total_day),
+        "weighted_hour": int(total_hour_w),
+        "weighted_day": int(total_day_w),
+    }
 
 
 async def _online_breakdown(db: AsyncSession) -> dict[str, Any]:
@@ -1956,13 +2415,39 @@ async def build_panel_overview(
         by_hod[_hod_index(int(ts), tz_off)] += int(raw or 0)
     peak_hod = max(range(24), key=lambda h: by_hod[h]) if any(by_hod) else None
 
+    # Live panel /api/system online (host-deduped total).
+    online_info: dict[str, Any]
+    try:
+        online_info = await unified_online_snapshot(
+            db, with_attrs=False, refresh_if_stale=bool(sync_astra or persist)
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("panel overview online snapshot failed", exc_info=True)
+        online_info = {
+            "available": False,
+            "source": "none",
+            "total_online": 0,
+            "panel_online_total": 0,
+            "by_panel": [],
+            "operators": {},
+            "brands": {},
+        }
+    online_by_pid = {
+        int(x["panel_id"]): int(x.get("online") or 0)
+        for x in list(online_info.get("by_panel") or [])
+        if x.get("panel_id") is not None
+    }
+    for r in rows:
+        r["online"] = int(online_by_pid.get(int(r["panel_id"]), 0))
+    show_online = bool(online_info.get("available"))
+
     top_day_list = [
         {
             "panel_id": r["panel_id"],
             "name": r["name"],
             "raw_bytes": int(r["raw"]["current_total"] or 0),
             "current_total": int(r["raw"]["current_total"] or 0),
-            "online": 0,
+            "online": int(r.get("online") or 0),
         }
         for r in rows
         if int(r["raw"]["current_total"] or 0) > 0
@@ -1971,15 +2456,16 @@ async def build_panel_overview(
     return {
         "generated_at": now.isoformat(),
         "tz_offset_min": tz_off,
-        "show_online": False,
+        "show_online": show_online,
         "online": {
-            "available": False,
-            "source": "none",
-            "total_online": 0,
-            "panel_online_total": 0,
-            "by_panel": [],
-            "operators": {},
-            "brands": {},
+            "available": show_online,
+            "source": str(online_info.get("source") or "none"),
+            "total_online": int(online_info.get("total_online") or 0),
+            "panel_online_total": int(online_info.get("panel_online_total") or 0),
+            "by_panel": list(online_info.get("by_panel") or []),
+            "operators": dict(online_info.get("operators") or {}),
+            "brands": dict(online_info.get("brands") or {}),
+            "updated_at": online_info.get("updated_at"),
         },
         "totals": {
             "raw_current": total_live,
@@ -2139,10 +2625,19 @@ async def build_panel_detail(
         by_hod[_hod_index(grid_hour, tz_off)] += pending
     peak_hod = max(range(24), key=lambda h: by_hod[h]) if any(by_hod) else None
 
-    online_info = await _online_breakdown(db)
+    try:
+        online_info = await unified_online_snapshot(
+            db, with_attrs=False, refresh_if_stale=False
+        )
+    except Exception:  # noqa: BLE001
+        online_info = await _online_breakdown(db)
     show_online = bool(online_info.get("available"))
     panel_online = next(
-        (x for x in online_info["by_panel"] if int(x["panel_id"]) == int(panel_id)),
+        (
+            x
+            for x in list(online_info.get("by_panel") or [])
+            if int(x.get("panel_id") or 0) == int(panel_id)
+        ),
         {"online": 0, "operators": {}, "brands": {}},
     )
     if not show_online:

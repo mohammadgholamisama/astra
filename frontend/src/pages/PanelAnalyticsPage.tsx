@@ -790,6 +790,21 @@ export default function PanelAnalyticsPage() {
           ) : null}
 
           <div className="an-stat-grid pan-stat-accurate">
+            {data.show_online &&
+            Number(data.online?.total_online || 0) > 0 ? (
+              <article
+                className="an-stat"
+                title="جمع آنلاین یکتای هاست پنل‌ها از /api/system"
+              >
+                <span>
+                  <Users size={13} /> آنلاین الان
+                </span>
+                <strong>
+                  {toFaDigits(Number(data.online?.total_online || 0))}
+                </strong>
+                <small>گزارش زنده پنل‌ها · ۲ دقیقه</small>
+              </article>
+            ) : null}
             <article
               className="an-stat"
               title="Σ PanelAccount.used_traffic از اکانت‌های Astra"
