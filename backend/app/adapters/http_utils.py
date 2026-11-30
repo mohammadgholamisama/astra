@@ -194,6 +194,72 @@ def is_share_link(link: str) -> bool:
     return bool(link) and str(link).strip().lower().startswith(SHARE_LINK_PREFIXES)
 
 
+def share_link_ids(links: list[str] | None) -> set[str]:
+    """Stable remote identities inside share URIs (UUID / ss userinfo).
+
+    Used to detect when PasarGuard recreated a user: hosts may look familiar
+    but the UUID/password in the URI changed, so cached Astra links go dead.
+    """
+    out: set[str] = set()
+    for raw in links or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith(("vless://", "trojan://", "hysteria2://", "hy2://")):
+            m = re.match(r"^[a-z0-9+.-]+://([^@/?#]+)@", s, re.I)
+            if m:
+                out.add(m.group(1).strip().lower())
+            continue
+        if low.startswith("ss://"):
+            m = re.match(r"^ss://([^@/?#]+)@", s, re.I)
+            if m:
+                out.add(m.group(1).strip().lower())
+            continue
+        if low.startswith("vmess://"):
+            import base64
+            import json
+
+            blob = s[8:]
+            pad = "=" * (-len(blob) % 4)
+            for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+                try:
+                    data = json.loads(decoder(blob + pad).decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(data, dict) and data.get("id"):
+                    out.add(str(data.get("id")).strip().lower())
+                    break
+    return out
+
+
+def should_replace_share_links(
+    old_links: list[str] | None, new_links: list[str] | None
+) -> bool:
+    """True when live share links must overwrite the cached Astra set.
+
+    Keep a richer same-identity set when the panel returns a partial list.
+    Always replace when the remote identity (UUID/ss userinfo) changed —
+    that is the dead-ping class after PasarGuard recreate/reset.
+    """
+    old = [str(x) for x in (old_links or []) if x and is_share_link(str(x))]
+    new = [str(x) for x in (new_links or []) if x and is_share_link(str(x))]
+    if not new:
+        return False
+    if not old:
+        return True
+    old_ids = share_link_ids(old)
+    new_ids = share_link_ids(new)
+    if old_ids and new_ids and old_ids.isdisjoint(new_ids):
+        return True
+    if len(new) >= len(old):
+        return True
+    # Same remote still alive, panel answered with a shorter slice — keep cache.
+    if old_ids & new_ids:
+        return False
+    return True
+
+
 def is_subscription_ref(link: str) -> bool:
     """http(s) sub URL or relative panel path like /sub/TOKEN (PasarGuard/Marzban)."""
     text = str(link or "").strip()

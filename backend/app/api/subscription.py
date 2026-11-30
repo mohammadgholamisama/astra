@@ -491,13 +491,30 @@ async def _bg_sub_maintain(user_id: int, *, force: bool = False) -> None:
                     if "connection is closed" not in str(exc).lower():
                         logger.warning("bg heal user_id=%s: %s", user_id, exc)
                 try:
+                    # force=True: replace stale UUID caches even when share links
+                    # already exist (PasarGuard recreate → dead ping from sub).
                     await asyncio.wait_for(
-                        hydrate_share_links_pool_safe(int(user_id)), timeout=14.0
+                        hydrate_share_links_pool_safe(int(user_id), force=True),
+                        timeout=28.0,
                     )
                     invalidate_user_feed_cache(int(user_id))
                 except Exception as exc:  # noqa: BLE001
                     if "connection is closed" not in str(exc).lower():
                         logger.warning("bg hydrate user_id=%s: %s", user_id, exc)
+            elif not blocked_early:
+                # Coverage already complete — still refresh live share URIs so
+                # a recreated remote UUID cannot leave dead configs in the feed.
+                try:
+                    await asyncio.wait_for(
+                        hydrate_share_links_pool_safe(int(user_id), force=True),
+                        timeout=28.0,
+                    )
+                    invalidate_user_feed_cache(int(user_id))
+                except Exception as exc:  # noqa: BLE001
+                    if "connection is closed" not in str(exc).lower():
+                        logger.warning(
+                            "bg force-hydrate user_id=%s: %s", user_id, exc
+                        )
 
             async with AsyncSessionLocal() as db:
                 result = await db.execute(

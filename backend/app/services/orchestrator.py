@@ -8869,6 +8869,7 @@ async def hydrate_share_links(
     user: User,
     *,
     only_account_ids: set[int] | None = None,
+    force: bool = False,
 ) -> int:
     """Fetch share links for incomplete accounts — HTTP in parallel, ORM apply serial.
 
@@ -8878,12 +8879,15 @@ async def hydrate_share_links(
 
     ``only_account_ids`` limits work to those rows (group apply after creating
     one new panel must not wait on every unrelated broken account).
+    ``force=True`` re-pulls even when share links already exist — required when
+    PasarGuard recreates the remote and UUID changes (dead ping from cache).
     """
     from app.adapters.http_utils import (
         expand_subscription_links,
         is_share_link,
         is_subscription_ref,
         make_client,
+        should_replace_share_links,
     )
 
     def _needs_hydrate(account: PanelAccount) -> bool:
@@ -8897,6 +8901,11 @@ async def hydrate_share_links(
             return False
         if not account.panel or not _panel_is_active(account.panel):
             return False
+        if force:
+            return bool(
+                (account.remote_username or account.remote_id or user.username or "")
+                .strip()
+            )
         links = [str(x).strip() for x in (account.links or []) if x and str(x).strip()]
         if any(is_subscription_ref(x) for x in links):
             return True
@@ -8951,14 +8960,14 @@ async def hydrate_share_links(
                 rid = account.remote_id or account.remote_username or uname or None
                 adapter = None
                 try:
-                    if any(is_subscription_ref(x) for x in stored):
+                    if any(is_subscription_ref(x) for x in stored) and not force:
                         try:
                             shares = await asyncio.wait_for(
                                 _expand_refs(panel, stored), timeout=15.0
                             )
                         except Exception:
                             shares = []
-                        if shares and len(shares) >= max(1, before_n):
+                        if shares and should_replace_share_links(before_shares, shares):
                             return {
                                 "account_id": aid,
                                 "links": shares,
@@ -8991,12 +9000,16 @@ async def hydrate_share_links(
                             shares = expanded
 
                     out_links: list[str] | None = None
-                    if shares and len(shares) >= max(1, before_n):
+                    if shares and should_replace_share_links(before_shares, shares):
+                        out_links = shares
+                    elif shares and not before_shares:
                         out_links = shares
                     elif raw_links and not before_shares:
                         out_links = raw_links
-                    elif before_shares:
+                    elif before_shares and not force:
                         return None
+                    elif shares:
+                        out_links = shares
                     else:
                         return None
 
@@ -9089,17 +9102,21 @@ async def hydrate_share_links(
         return updated
 
 
-async def hydrate_share_links_pool_safe(user_id: int) -> int:
+async def hydrate_share_links_pool_safe(
+    user_id: int, *, force: bool = False
+) -> int:
     """Hydrate share links without holding a pool connection during remote HTTP.
 
     Snapshot account/panel jobs in a short session, close it, fetch in parallel,
     then apply updates in a new short session. Never deletes rows.
+    ``force=True`` re-pulls every active remote so dead UUID caches are replaced.
     """
     from app.adapters.http_utils import (
         expand_subscription_links,
         is_share_link,
         is_subscription_ref,
         make_client,
+        should_replace_share_links,
     )
     from app.api.subscription import invalidate_user_feed_cache
     from app.core.database import AsyncSessionLocal
@@ -9128,6 +9145,15 @@ async def hydrate_share_links_pool_safe(user_id: int) -> int:
                 return False
             if not account.panel or not _panel_is_active(account.panel):
                 return False
+            if force:
+                return bool(
+                    (
+                        account.remote_username
+                        or account.remote_id
+                        or username
+                        or ""
+                    ).strip()
+                )
             links = [
                 str(x).strip() for x in (account.links or []) if x and str(x).strip()
             ]
@@ -9244,14 +9270,15 @@ async def hydrate_share_links_pool_safe(user_id: int) -> int:
 
                     # 1) HTTP expand of stored /sub refs via panel base URL
                     #    (relative /sub + //sub typos). Proven path for PasarGuard.
-                    if any(is_subscription_ref(x) for x in stored):
+                    #    Skip when force — stale /sub can expand into the old UUID set.
+                    if any(is_subscription_ref(x) for x in stored) and not force:
                         try:
                             shares = await asyncio.wait_for(
                                 _expand_refs(panel, stored), timeout=18.0
                             )
                         except Exception:
                             shares = []
-                        if shares and len(shares) >= max(1, before_n):
+                        if shares and should_replace_share_links(before_shares, shares):
                             return {
                                 "account_id": aid,
                                 "links": shares,
@@ -9264,7 +9291,7 @@ async def hydrate_share_links_pool_safe(user_id: int) -> int:
 
                     # 2) Adapter get_usage / links API (also expands on panel client)
                     shares = await _adapter_sub_links(panel, uname, rid)
-                    if shares and len(shares) >= max(1, before_n):
+                    if shares and should_replace_share_links(before_shares, shares):
                         return {
                             "account_id": aid,
                             "links": shares,
@@ -9300,18 +9327,25 @@ async def hydrate_share_links_pool_safe(user_id: int) -> int:
                             )
                         except Exception:
                             expanded = []
-                        if expanded and len(expanded) >= len(shares):
+                        if expanded and (
+                            not shares
+                            or should_replace_share_links(shares, expanded)
+                        ):
                             shares = expanded
                     if not shares:
                         shares = await _adapter_sub_links(panel, uname, rid)
 
                     out_links: list[str] | None = None
-                    if shares and len(shares) >= max(1, before_n):
+                    if shares and should_replace_share_links(before_shares, shares):
+                        out_links = shares
+                    elif shares and not before_shares:
                         out_links = shares
                     elif raw_links and not before_shares:
                         out_links = raw_links
-                    elif before_shares:
+                    elif before_shares and not force:
                         return None
+                    elif shares:
+                        out_links = shares
                     else:
                         return None
 
@@ -10731,8 +10765,9 @@ async def refresh_usage(
                     tgt.coeff_anchor_weighted = 0
                 panel = account.panel
                 # Never replace real share links with raw /sub refs from usage pulls.
-                # Never shrink a richer stored set with a partial panel response
-                # (that was the main cause of fluctuating sub config counts).
+                # Replace when live identity (UUID) changed — stale UUID = dead ping.
+                from app.adapters.http_utils import should_replace_share_links
+
                 new_shares = [
                     str(x) for x in (res.links or []) if x and is_share_link(str(x))
                 ]
@@ -10742,7 +10777,7 @@ async def refresh_usage(
                         for x in (account.links or [])
                         if x and is_share_link(str(x))
                     ]
-                    if not old_shares or len(new_shares) >= len(old_shares):
+                    if should_replace_share_links(old_shares, new_shares):
                         account.links = new_shares
                         account.links_by_group = None
                     else:
@@ -11303,6 +11338,8 @@ async def _refresh_usage_pool_safe_inner(
                         tgt.coeff_anchor_weighted = 0
                         tgt.last_sync_at = now
                     panel = account.panel
+                    from app.adapters.http_utils import should_replace_share_links
+
                     new_shares = [
                         str(x)
                         for x in (res.links or [])
@@ -11314,7 +11351,7 @@ async def _refresh_usage_pool_safe_inner(
                             for x in (account.links or [])
                             if x and is_share_link(str(x))
                         ]
-                        if not old_shares or len(new_shares) >= len(old_shares):
+                        if should_replace_share_links(old_shares, new_shares):
                             account.links = new_shares
                             account.links_by_group = None
                     if account.status == PanelAccountStatus.error:
