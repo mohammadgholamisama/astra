@@ -62,6 +62,7 @@ const navSections: NavSection[] = [
       { to: "/config-lookup", label: "شناسایی کانفیگ", icon: Search },
       { to: "/backup", label: "بک‌آپ", icon: DatabaseBackup },
       { to: "/workers", label: "ورکرها", icon: Cable },
+      { to: "/cluster", label: "کلاستر تانل", icon: Network },
       { to: "/settings", label: "تنظیمات", icon: Settings },
     ],
   },
