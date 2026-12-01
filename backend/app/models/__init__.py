@@ -23,6 +23,11 @@ from app.models.panel_analytics import (
     PanelUsageState,
     PanelUserTrafficState,
 )
+from app.models.tunnel_cluster import (
+    TunnelClusterEdge,
+    TunnelClusterLog,
+    TunnelClusterSettings,
+)
 from app.models.worker import WorkerNode
 
 __all__ = [

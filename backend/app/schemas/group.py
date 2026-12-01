@@ -17,8 +17,8 @@ class GroupCreate(BaseModel):
     description: str | None = None
     is_disabled: bool = False
     config_tag: str = Field(default="", max_length=200)
-    # Null/omit = unset; used later for consumption cost organization
-    usage_cost: int | None = Field(default=None, ge=0, le=1_000_000)
+    # Null/omit = unset; decimal allowed (e.g. 5.5)
+    usage_cost: float | None = Field(default=None, ge=0, le=1_000_000)
     # Sub layout bucket: direct | tunnel | gaming | other
     order_kind: str = Field(default="other", max_length=16)
     notices: list[str] = Field(default_factory=list, max_length=10)

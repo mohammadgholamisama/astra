@@ -170,7 +170,10 @@ def _overlap_bytes(hour_ts: int, raw: int, start_ts: int, end_ts: int) -> int:
 # Iran-edge / tunnel peers — never treat as the end-user client IP
 _INFRA_IPS = {
     "5.202.8.221",  # primary Iran sub edge
-    "85.9.105.116",  # secondary Iran edge
+    "85.9.105.116",  # secondary Iran edge (legacy)
+    "194.48.198.250",  # Sepehr cluster edge
+    "45.144.17.110",  # Respina cluster edge
+    "91.217.166.47",  # Fanava cluster edge
 }
 
 
@@ -704,20 +707,31 @@ async def record_usage_deltas(
                     )
                 )
                 n += len(chunk)
-            # Keep sample cursors in sync so the next full sample doesn't
-            # double-count these deltas as a giant jump.
+            # Advance cursors by the credited delta (not a snap to used_traffic).
+            # Pre-recount snaps left pending==growth and double-counted later.
             if not _IS_SQLITE:
-                uid_list = ", ".join(str(uid) for uid, _ in chunk)
+                values_cur = ", ".join(
+                    f"({uid}::int, {delta}::bigint)" for uid, delta in chunk
+                )
                 await db.execute(
                     text(
                         f"""
                         INSERT INTO user_usage_states (user_id, last_raw_total, last_sample_at)
                         SELECT u.id, coalesce(u.used_traffic, 0), now()
-                        FROM users u
-                        WHERE u.id IN ({uid_list})
-                        ON CONFLICT (user_id) DO UPDATE SET
-                          last_raw_total = EXCLUDED.last_raw_total,
-                          last_sample_at = EXCLUDED.last_sample_at
+                        FROM (VALUES {values_cur}) AS v(user_id, delta)
+                        JOIN users u ON u.id = v.user_id
+                        ON CONFLICT (user_id) DO NOTHING
+                        """
+                    )
+                )
+                await db.execute(
+                    text(
+                        f"""
+                        UPDATE user_usage_states AS s
+                        SET last_raw_total = s.last_raw_total + v.delta,
+                            last_sample_at = now()
+                        FROM (VALUES {values_cur}) AS v(user_id, delta)
+                        WHERE s.user_id = v.user_id
                         """
                     )
                 )
@@ -1039,6 +1053,37 @@ async def sample_all_users_once() -> dict[str, int]:
                 logger.info("analytics weighted rebase: %s", rebase)
         except Exception:  # noqa: BLE001
             logger.warning("analytics weighted rebase failed", exc_info=True)
+
+        # After heal/shrink, cursors above live yield delta=0 forever until
+        # each user is visited. Bulk soft-align so new growth credits again.
+        try:
+            from sqlalchemy import text as sa_text
+
+            from app.core.database import _IS_SQLITE
+
+            if not _IS_SQLITE:
+                async with AsyncSessionLocal() as align_db:
+                    aligned = await align_db.execute(
+                        sa_text(
+                            """
+                            UPDATE user_usage_states AS s
+                            SET last_raw_total = coalesce(u.used_traffic, 0),
+                                last_sample_at = now()
+                            FROM users u
+                            WHERE u.id = s.user_id
+                              AND s.last_raw_total
+                                  > coalesce(u.used_traffic, 0) + (1024 * 1024)
+                            """
+                        )
+                    )
+                    await align_db.commit()
+                    n_aligned = int(aligned.rowcount or 0)
+                    if n_aligned:
+                        logger.info(
+                            "analytics soft-aligned shrink cursors n=%s", n_aligned
+                        )
+        except Exception:  # noqa: BLE001
+            logger.debug("analytics shrink align failed", exc_info=True)
 
         batch_size = 1000
         last_id = 0
@@ -2254,15 +2299,20 @@ async def build_overview(
     # Per-user hour buckets alone under-count vs watermarks.
     panel_hour_overlay = 0
     panel_day_overlay = 0
+    panel_hour_weighted = 0
     panel_g24: dict[str, Any] | None = None
+    live_periods: dict[str, Any] = {}
     try:
         from app.services import panel_analytics as panel_analytics_svc
 
         live_periods = await panel_analytics_svc.live_usage_period_totals(
             db, tz_offset_min=tz_offset_min, persist=False
+        ) or {}
+        panel_hour_overlay = int(live_periods.get("raw_hour") or 0)
+        panel_day_overlay = int(live_periods.get("raw_day") or 0)
+        panel_hour_weighted = int(
+            live_periods.get("weighted_hour") or panel_hour_overlay
         )
-        panel_hour_overlay = int((live_periods or {}).get("raw_hour") or 0)
-        panel_day_overlay = int((live_periods or {}).get("raw_day") or 0)
         if panel_hour_overlay > cur:
             cur = panel_hour_overlay
         if panel_day_overlay > today:
@@ -2277,9 +2327,7 @@ async def build_overview(
             for h in hours:
                 if h.get("is_current"):
                     h["raw_bytes"] = int(panel_hour_overlay)
-                    h["weighted_bytes"] = int(
-                        (live_periods or {}).get("weighted_hour") or panel_hour_overlay
-                    )
+                    h["weighted_bytes"] = int(panel_hour_weighted)
             panel_g24["global_hourly"] = hours
             panel_g24["raw_hour"] = int(panel_hour_overlay)
             if panel_day_overlay > 0:
@@ -2603,7 +2651,7 @@ async def build_overview(
             ).all()
             for uid, uname, pend in pend_rows:
                 p = int(pend or 0)
-                if p <= 0:
+                if p <= 0 or p > max_pending:
                     continue
                 top.append(
                     {
@@ -2768,7 +2816,9 @@ async def build_overview(
     global_24h_weighted = global_24h_raw
 
     def _series_flat(hours: list[dict[str, Any]]) -> bool:
-        vals = [int(h.get("raw_bytes") or 0) for h in hours if int(h.get("raw_bytes") or 0) > 0]
+        vals = [
+            int(h.get("raw_bytes") or 0) for h in hours if int(h.get("raw_bytes") or 0) > 0
+        ]
         if len(vals) < 4:
             return False
         same = 0
@@ -2777,8 +2827,66 @@ async def build_overview(
                 same += 1
         return same >= max(3, len(vals) // 3)
 
+    def _scrub_flat_hours(
+        hours: list[dict[str, Any]], *, current_overlay: int = 0
+    ) -> list[dict[str, Any]]:
+        """Zero repeated lifetime-dump bars; keep variance + current live hour."""
+        vals = [int(h.get("raw_bytes") or 0) for h in hours]
+        positive = [v for v in vals if v > 0]
+        if len(positive) < 4:
+            out = [dict(h) for h in hours]
+        else:
+            # Mode of positive values — classic flat lifetime paint.
+            freq: dict[int, int] = {}
+            for v in positive:
+                freq[v] = freq.get(v, 0) + 1
+            mode_val, mode_n = max(freq.items(), key=lambda kv: kv[1])
+            scrub = mode_n >= max(4, len(positive) // 3)
+            out = []
+            for h in hours:
+                row = dict(h)
+                raw = int(row.get("raw_bytes") or 0)
+                if scrub and raw == mode_val and not row.get("is_current"):
+                    row["raw_bytes"] = 0
+                    row["weighted_bytes"] = 0
+                out.append(row)
+        if current_overlay > 0:
+            for row in out:
+                if row.get("is_current"):
+                    row["raw_bytes"] = int(current_overlay)
+                    row["weighted_bytes"] = int(current_overlay)
+                    break
+        return out
+
+    def _apply_g24(g24: dict[str, Any] | None, *, scrub: bool) -> bool:
+        nonlocal global_hourly, global_24h_raw, global_24h_weighted, global_24h_source
+        if not g24:
+            return False
+        panel_hours = list(g24.get("global_hourly") or [])
+        if not any(int(h.get("raw_bytes") or 0) for h in panel_hours):
+            return False
+        if scrub:
+            panel_hours = _scrub_flat_hours(
+                panel_hours, current_overlay=int(panel_hour_overlay or 0)
+            )
+        elif panel_hour_overlay > 0:
+            for h in panel_hours:
+                if h.get("is_current"):
+                    h["raw_bytes"] = int(panel_hour_overlay)
+                    h["weighted_bytes"] = int(
+                        panel_hour_weighted or panel_hour_overlay
+                    )
+        global_hourly = panel_hours
+        global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
+        global_24h_weighted = int(g24.get("weighted_24h") or global_24h_raw)
+        if scrub:
+            global_24h_weighted = global_24h_raw
+        global_24h_source = str(g24.get("source") or "panel_usage_hour_buckets")
+        return True
+
     user_empty = not any(int(h.get("raw_bytes") or 0) for h in global_hourly)
-    if user_empty:
+    user_flat = (not user_empty) and _series_flat(global_hourly)
+    if user_empty or user_flat:
         try:
             g24 = panel_g24
             if not g24:
@@ -2788,40 +2896,31 @@ async def build_overview(
                     db, tz_offset_min=tz_offset_min
                 )
             panel_hours = list((g24 or {}).get("global_hourly") or [])
-            panel_raw = int((g24 or {}).get("raw_24h") or 0)
-            if any(int(h.get("raw_bytes") or 0) for h in panel_hours) and not _series_flat(
-                panel_hours
-            ):
-                global_hourly = panel_hours
-                global_24h_raw = panel_raw
-                global_24h_weighted = int((g24 or {}).get("weighted_24h") or panel_raw)
-                global_24h_source = str(
-                    (g24 or {}).get("source") or "panel_usage_hour_buckets"
-                )
+            panel_flat = _series_flat(panel_hours)
+            # Prefer non-flat panel; if user empty, accept panel even when flat
+            # (scrubbed) — never leave the 24h chart all zeros.
+            if panel_hours and (not panel_flat or user_empty):
+                _apply_g24(g24, scrub=panel_flat)
+            elif user_flat and panel_hours and not panel_flat:
+                _apply_g24(g24, scrub=False)
         except Exception:  # noqa: BLE001
             logger.debug("panel hourly fallback failed", exc_info=True)
-    elif _series_flat(global_hourly):
-        # Rare: user buckets themselves stuck — try panel if it looks healthier.
-        try:
-            g24 = panel_g24
-            if not g24:
-                from app.services import panel_analytics as panel_analytics_svc
 
-                g24 = await panel_analytics_svc.build_global_hourly_24h(
-                    db, tz_offset_min=tz_offset_min
-                )
-            panel_hours = list((g24 or {}).get("global_hourly") or [])
-            if panel_hours and not _series_flat(panel_hours):
-                global_hourly = panel_hours
-                global_24h_raw = int((g24 or {}).get("raw_24h") or 0)
-                global_24h_weighted = int(
-                    (g24 or {}).get("weighted_24h") or global_24h_raw
-                )
-                global_24h_source = str(
-                    (g24 or {}).get("source") or "panel_usage_hour_buckets"
-                )
-        except Exception:  # noqa: BLE001
-            pass
+    if not any(int(h.get("raw_bytes") or 0) for h in global_hourly):
+        # Last resort: synthesize current hour from live panel marks.
+        if panel_hour_overlay > 0:
+            global_hourly = _scrub_flat_hours(
+                global_hourly, current_overlay=int(panel_hour_overlay)
+            )
+            global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
+            global_24h_weighted = global_24h_raw
+            global_24h_source = "live_period_marks"
+        global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
+        global_24h_weighted = global_24h_raw
+    else:
+        global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
+        if global_24h_source == "usage_hour_buckets":
+            global_24h_weighted = global_24h_raw
 
     raw_hour = _hour_over_hour(
         cur,

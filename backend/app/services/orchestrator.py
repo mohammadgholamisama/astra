@@ -8281,10 +8281,14 @@ async def collect_links_detailed(
     ]
     # Always show on feed+HTML when volume/time finished (apps can still update)
     head.extend(quota_block_notices(user_status_s))
+    # #Time in promo = this sub update (feed fetch) as Jalali day+month.
+    from datetime import datetime, timezone as _tz
+
+    _promo_updated_at = datetime.now(_tz.utc)
     for promo_text in get_promo_config_texts_for_user(
         include_first=bool(getattr(user, "include_promo_first", True))
     ):
-        promo = build_promo_row(promo_text)
+        promo = build_promo_row(promo_text, updated_at=_promo_updated_at)
         if promo:
             head.append(promo)
 
@@ -8563,6 +8567,8 @@ async def collect_links_detailed(
     )
     from app.services.config_orders import (
         has_operator_order_map,
+        is_manual_order_locked,
+        link_avg_ping,
         link_order_index,
         to_ping_operator,
     )
@@ -8628,35 +8634,61 @@ async def collect_links_detailed(
                     prev["group_id"] = row.get("group_id")
         rows = list(by_fp.values()) + no_fp
 
-    # ISP-aware order: when a ping-built per-ISP map exists (Rightel/…),
-    # keep that map's relative order among this user's links — do NOT
-    # re-bucket via category slots (that washed out the ISP arrangement
-    # and made every network look the same). Otherwise: category slots
-    # + global average ping rank.
+    # Ordering modes:
+    #   • manual_lock ON  → admin drag order for the stable head, then rotate
+    #     the last 20 from configs not already in that head.
+    #   • auto (default)  → 20 مستقیم / 50 تانل / 9 گیمینگ by multi-device
+    #     avg ping (+ quality), then 20 leftover that rotate each Update.
+    #   • ISP map (mci/irancell/rightel) → same slots, ranked by that ISP's
+    #     ping-hub samples, leftover still rotates.
     _rank_op = to_ping_operator(rank_operator) or None
-    if _rank_op and has_operator_order_map(_rank_op):
+    _uid = int(getattr(user, "id", 0) or 0)
+    _prev_leftover = frozenset()
+    if _uid and not include_hidden:
+        try:
+            _prev_leftover = frozenset(_LAST_LEFTOVER_FPS.get(_uid) or ())
+        except Exception:  # noqa: BLE001
+            _prev_leftover = frozenset()
+
+    def _link_fp(row: dict) -> str:
+        link = str(row.get("link") or "").strip()
+        return link.split("#", 1)[0].lower() if link else ""
+
+    head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
+    if is_manual_order_locked():
         rows = sorted(
             rows,
-            key=lambda row: link_order_index(
-                str(row.get("link") or ""), operator=_rank_op
-            ),
+            key=lambda row: link_order_index(str(row.get("link") or "")),
         )
-        # ISP map already encodes ping preference — keep head stable, rotate
-        # the last 20 from configs not already in that head.
+        # Head follows admin drag order; last 20 still rotate to unseen links.
         if not include_hidden:
-            head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
             rows = pick_random_leftover(
                 rows,
                 head_n=head_n,
                 leftover_n=int(LEFTOVER_SLOT),
+                pool_factor=8,
+                avoid=_prev_leftover,
+                id_of=_link_fp,
             )
-    else:
+    elif _rank_op and has_operator_order_map(_rank_op):
+        # Same 20/50/9/20 category layout, ranked by THIS ISP's ping samples
+        # (Irancell vs MCI can diverge). Leftover-20 still rotates each Update.
         rows = arrange_subscription_rows(
             rows,
-            ping_rank_of=lambda row: link_order_index(
+            ping_rank_of=lambda row: link_avg_ping(
                 str(row.get("link") or ""), operator=_rank_op
             ),
             leftover_random=not include_hidden,
+            leftover_avoid=_prev_leftover if not include_hidden else None,
+        )
+    else:
+        rows = arrange_subscription_rows(
+            rows,
+            # Rank inside slots by stored multi-device average — NOT the
+            # admin drag index (that previously made every sub ignore tests).
+            ping_rank_of=lambda row: link_avg_ping(str(row.get("link") or "")),
+            leftover_random=not include_hidden,
+            leftover_avoid=_prev_leftover if not include_hidden else None,
         )
 
     # Normal clients: always fill up to SUB_MAX_CONFIGS with best-ranked first
@@ -8666,6 +8698,18 @@ async def collect_links_detailed(
         max_n = int(SUB_MAX_CONFIGS)
         if max_n > 0 and len(rows) > max_n:
             rows = rows[:max_n]
+        # Remember this Update's leftover-20 so the next open prefers new links
+        if _uid and len(rows) > head_n:
+            try:
+                _LAST_LEFTOVER_FPS[_uid] = {
+                    _link_fp(r) for r in rows[head_n:] if _link_fp(r)
+                }
+                if len(_LAST_LEFTOVER_FPS) > 8000:
+                    # Drop oldest-ish arbitrary slice
+                    for k in list(_LAST_LEFTOVER_FPS.keys())[:2000]:
+                        _LAST_LEFTOVER_FPS.pop(k, None)
+            except Exception:  # noqa: BLE001
+                pass
 
     renamed = apply_display_name(
         rows,
@@ -9820,6 +9864,8 @@ def _weighted_total_from_stored(accounts: list[PanelAccount]) -> int:
 
 # Users who just opened /sub — quota watch pulls these first so «مصرف» moves live.
 _LIVE_USAGE_PRIORITY: dict[int, float] = {}
+# Last leftover-20 link fingerprints per user — next Update prefers new tails.
+_LAST_LEFTOVER_FPS: dict[int, set[str]] = {}
 # Cap concurrent usage pulls that hold a DB session across remote HTTP.
 # Without this, dozens of bg/quota/admin pulls exhausted the pool and
 # left sub «مصرف» stuck while the user was downloading.

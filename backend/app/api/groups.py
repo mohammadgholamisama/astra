@@ -391,18 +391,21 @@ def _normalize_config_tag(raw: str | None) -> str:
     return _clip_config_tag(raw)
 
 
-def _normalize_usage_cost(raw: int | None) -> int | None:
+def _normalize_usage_cost(raw: float | int | None) -> float | None:
     if raw is None:
         return None
     try:
-        n = int(raw)
+        n = float(raw)
     except (TypeError, ValueError):
+        return None
+    if not (n == n):  # NaN
         return None
     if n < 0:
         raise ValueError("هزینه مصرف نمی‌تواند منفی باشد")
     if n > 1_000_000:
         raise ValueError("هزینه مصرف خیلی بزرگ است")
-    return n
+    # Keep a few decimals without float noise (5.5, 1.25, …)
+    return round(n, 4)
 
 
 def _normalize_order_kind(raw: str | None) -> str:

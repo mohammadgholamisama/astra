@@ -103,6 +103,21 @@ server {
     include /opt/astra/nginx/astra-xray-ws.conf;
 
     location / {
+        # Block third-party iframe embeds of the panel SPA.
+        add_header X-Frame-Options "DENY" always;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
         try_files $uri $uri/ /index.html;
     }
+}
+
+# Unknown Host / default SNI must never serve the panel (mirror-domain lock).
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_certificate     /etc/letsencrypt/live/__DOMAIN__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__DOMAIN__/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    location / { return 444; }
 }

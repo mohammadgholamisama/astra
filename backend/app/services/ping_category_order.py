@@ -66,12 +66,12 @@ def detect_category(label: str | None) -> str:
     return normalize_order_kind(label)
 
 
-def _cost_key(raw: Any) -> int:
+def _cost_key(raw: Any) -> float:
     """Ascending cost; missing cost sorts after numbered ones."""
     try:
         if raw is None or str(raw).strip() == "":
             return 10**9
-        return int(raw)
+        return float(raw)
     except (TypeError, ValueError):
         return 10**9
 
@@ -95,7 +95,9 @@ def arrange_by_category_slots(
     gaming_slot: int = GAMING_SLOT,
     leftover_slot: int = LEFTOVER_SLOT,
     leftover_random: bool = False,
-    leftover_pool_factor: int = 4,
+    leftover_pool_factor: int = 8,
+    leftover_avoid: set[str] | frozenset[str] | None = None,
+    leftover_id_of: Callable[[T], str] | None = None,
     # Deprecated kwargs kept so old call sites don't break
     tunnel_per_cost: int | None = None,
     tunnel_budget: int | None = None,
@@ -108,6 +110,8 @@ def arrange_by_category_slots(
     When ``leftover_random`` is True, the last N slots are a random sample from
     the best leftover pool (configs not already picked in direct/tunnel/gaming),
     so each subscription Update can rotate the tail without touching the head.
+    ``leftover_avoid`` = ids from the previous tail — prefer configs that were
+    NOT in the last Update so the user actually sees new links.
     """
     # Honor legacy tunnel_budget/tunnel_per_cost if a caller still passes them
     # without tunnel_slot — treat as a flat tunnel window size.
@@ -242,10 +246,40 @@ def arrange_by_category_slots(
     if not leftover_random or len(leftover) <= lim:
         return head + leftover[:lim]
     # Best pool (quality-sorted) then random sample so Update rotates.
-    factor = max(1, int(leftover_pool_factor or 4))
+    # Prefer links that were NOT in the previous leftover-20.
+    factor = max(1, int(leftover_pool_factor or 8))
     pool_n = min(len(leftover), max(lim, lim * factor))
     pool = leftover[:pool_n]
-    picked_tail = random.sample(pool, lim)
+    avoid = set(leftover_avoid or ())
+    def _lid(it: T) -> str:
+        if leftover_id_of is not None:
+            try:
+                return str(leftover_id_of(it) or "")
+            except Exception:  # noqa: BLE001
+                return ""
+        return str(id(it))
+
+    fresh = [it for it in pool if _lid(it) not in avoid]
+    # Need enough unseen configs; otherwise mix fresh + rest of pool.
+    if len(fresh) >= lim:
+        sample_pool = fresh
+    else:
+        sample_pool = fresh + [it for it in pool if _lid(it) in avoid]
+    if len(sample_pool) < lim:
+        sample_pool = pool
+    picked_tail = random.sample(sample_pool, lim)
+    # Retry a couple times if overlap with previous tail is still very high
+    if avoid and len(pool) > lim:
+        best = picked_tail
+        best_overlap = len({_lid(x) for x in best} & avoid)
+        for _ in range(3):
+            cand = random.sample(sample_pool, lim)
+            ov = len({_lid(x) for x in cand} & avoid)
+            if ov < best_overlap:
+                best, best_overlap = cand, ov
+            if best_overlap <= max(2, lim // 5):
+                break
+        picked_tail = best
     picked_tail.sort(key=segment_key)
     return head + picked_tail
 
@@ -255,12 +289,15 @@ def pick_random_leftover(
     *,
     head_n: int,
     leftover_n: int = LEFTOVER_SLOT,
-    pool_factor: int = 4,
+    pool_factor: int = 8,
+    avoid: set[str] | frozenset[str] | None = None,
+    id_of: Callable[[T], str] | None = None,
 ) -> list[T]:
     """Keep ``head_n`` prefix; fill leftover with a rotating random sample of the rest.
 
-    Used for ISP-ordered feeds where category slots were skipped but the last
-    20 still must rotate from configs not already in the head.
+    Used for ISP/manual-ordered feeds where category slots were skipped but the
+    last 20 still must rotate from configs not already in the head.
+    Prefer ids not in ``avoid`` (previous Update's leftover) when possible.
     """
     if leftover_n <= 0 or len(items) <= head_n:
         return list(items[: max(0, head_n + leftover_n)])
@@ -268,9 +305,33 @@ def pick_random_leftover(
     rest = list(items[head_n:])
     if len(rest) <= leftover_n:
         return head + rest
+
+    def _lid(it: T) -> str:
+        if id_of is not None:
+            try:
+                return str(id_of(it) or "")
+            except Exception:  # noqa: BLE001
+                return str(id(it))
+        return str(id(it))
+
+    avoid_s = set(avoid or ())
     pool_n = min(len(rest), max(leftover_n, leftover_n * max(1, int(pool_factor))))
     pool = rest[:pool_n]
-    picked = random.sample(pool, leftover_n)
+    fresh = [it for it in pool if _lid(it) not in avoid_s]
+    sample_pool = fresh if len(fresh) >= leftover_n else (fresh + [it for it in pool if _lid(it) in avoid_s]) or pool
+    if len(sample_pool) < leftover_n:
+        sample_pool = pool
+    picked = random.sample(sample_pool, leftover_n)
+    if avoid_s and len(pool) > leftover_n:
+        best, best_ov = picked, len({_lid(x) for x in picked} & avoid_s)
+        for _ in range(3):
+            cand = random.sample(sample_pool, leftover_n)
+            ov = len({_lid(x) for x in cand} & avoid_s)
+            if ov < best_ov:
+                best, best_ov = cand, ov
+            if best_ov <= max(2, leftover_n // 5):
+                break
+        picked = best
     pos = {id(x): i for i, x in enumerate(rest)}
     picked.sort(key=lambda x: pos.get(id(x), 10**9))
     return head + picked
@@ -341,6 +402,7 @@ def arrange_subscription_rows(
     *,
     ping_rank_of: Callable[[dict[str, Any]], Any] | None = None,
     leftover_random: bool = True,
+    leftover_avoid: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Order one user's sub feed by group.order_kind slots.
 
@@ -368,6 +430,10 @@ def arrange_subscription_rows(
             return -1.0
         return v
 
+    def _row_id(row: dict[str, Any]) -> str:
+        link = str(row.get("link") or "").strip()
+        return link.split("#", 1)[0].lower() if link else ""
+
     for row in rows:
         row["order_kind"] = _kind(row)
 
@@ -378,4 +444,7 @@ def arrange_subscription_rows(
         category_of=_kind,
         cost_of=lambda row: row.get("usage_cost"),
         leftover_random=bool(leftover_random),
+        leftover_pool_factor=8,
+        leftover_avoid=leftover_avoid,
+        leftover_id_of=_row_id,
     )

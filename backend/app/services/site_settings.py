@@ -6,6 +6,8 @@ Values are stored in DB and cached in-process for hot path (sub links).
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import threading
@@ -16,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.site_setting import SiteSetting
+
+logger = logging.getLogger("astra.site_settings")
 
 KEY_SUB_BASE_URL = "sub_base_url"
 KEY_PANEL_BASE_URL = "panel_base_url"
@@ -34,6 +38,8 @@ KEY_STATUS_LINE_TEMPLATE = "status_line_template"
 KEY_STATUS_PANEL_LABEL = "status_panel_label"
 # Iran edge reverse-tunnel vs Cloudflare direct for public sub
 KEY_SUB_EDGE_MODE = "sub_edge_mode"
+# Config-order: when "1", ignore app ping-rank and keep admin drag order on subs
+KEY_CONFIG_ORDER_MANUAL = "config_order_manual"
 
 _ALLOWED_KEYS = frozenset(
     {
@@ -50,12 +56,18 @@ _ALLOWED_KEYS = frozenset(
         KEY_STATUS_LINE_TEMPLATE,
         KEY_STATUS_PANEL_LABEL,
         KEY_SUB_EDGE_MODE,
+        KEY_CONFIG_ORDER_MANUAL,
     }
 )
 
 _lock = threading.RLock()
 _cache: dict[str, str] = {}
 _loaded = False
+# Shared across uvicorn workers (3×) so promo/brand edits don't "snap back"
+# when the next request hits a worker that still has a stale in-process cache.
+_REDIS_BLOB_KEY = b"astra:site_settings:blob"
+_REDIS_VER_KEY = b"astra:site_settings:ver"
+_local_ver: int = -1
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 _HTML = re.compile(r"[<>\"'`]")
@@ -174,19 +186,84 @@ def is_valid_domain(domain: str) -> bool:
     return bool(_DOMAIN_RE.match(d))
 
 
-def _set_cache(data: dict[str, str]) -> None:
-    global _loaded
+def _set_cache(data: dict[str, str], *, ver: int | None = None) -> None:
+    global _loaded, _local_ver
     with _lock:
         _cache.clear()
         _cache.update(data)
         _loaded = True
+        if ver is not None:
+            _local_ver = int(ver)
 
 
 def invalidate_cache() -> None:
-    global _loaded
+    global _loaded, _local_ver
     with _lock:
         _cache.clear()
         _loaded = False
+        _local_ver = -1
+
+
+def _publish_shared_cache(data: dict[str, str]) -> None:
+    """Push settings blob + bump version so sibling workers reload."""
+    global _local_ver
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        if client is None:
+            return
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        pipe = client.pipeline(transaction=False)
+        pipe.set(_REDIS_BLOB_KEY, payload)
+        pipe.incr(_REDIS_VER_KEY)
+        pipe.expire(_REDIS_BLOB_KEY, 86400 * 7)
+        pipe.expire(_REDIS_VER_KEY, 86400 * 7)
+        results = pipe.execute()
+        ver = int(results[1] or 0)
+        with _lock:
+            _local_ver = ver
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("site_settings redis publish failed: %s", exc)
+
+
+def _pull_shared_cache() -> bool:
+    """If another worker published newer settings, adopt them. Return True if local is ready."""
+    global _local_ver
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        if client is None:
+            with _lock:
+                return bool(_loaded)
+        raw_ver = client.get(_REDIS_VER_KEY)
+        ver = int(raw_ver or 0)
+        with _lock:
+            if _loaded and ver == _local_ver and ver >= 0:
+                return True
+        raw = client.get(_REDIS_BLOB_KEY)
+        if not raw:
+            with _lock:
+                return bool(_loaded)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return False
+        clean = {str(k): str(v or "") for k, v in data.items() if str(k) in _ALLOWED_KEYS}
+        _set_cache(clean, ver=ver)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("site_settings redis pull failed: %s", exc)
+        with _lock:
+            return bool(_loaded)
+
+
+def _ensure_cache_hot() -> None:
+    """Sync getters: prefer shared redis before trusting empty/stale local."""
+    if _pull_shared_cache():
+        return
 
 
 def get_sub_base_url() -> str:
@@ -204,6 +281,7 @@ def get_panel_base_url() -> str:
 
 
 def get_brand_name() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded and KEY_BRAND_NAME in _cache and _cache[KEY_BRAND_NAME]:
             return _cache[KEY_BRAND_NAME]
@@ -211,6 +289,7 @@ def get_brand_name() -> str:
 
 
 def get_link_channel() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             return (_cache.get(KEY_LINK_CHANNEL) or "").strip()
@@ -307,6 +386,7 @@ def normalize_status_panel_label(raw: str | None) -> str:
 
 
 def get_config_brand_tag() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             return (_cache.get(KEY_CONFIG_BRAND_TAG) or "").strip()
@@ -314,6 +394,7 @@ def get_config_brand_tag() -> str:
 
 
 def get_promo_config_enabled() -> bool:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             return (_cache.get(KEY_PROMO_CONFIG_ENABLED) or "").strip() in (
@@ -326,6 +407,7 @@ def get_promo_config_enabled() -> bool:
 
 
 def get_promo_config_text() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             return (_cache.get(KEY_PROMO_CONFIG_TEXT) or "").strip()
@@ -333,6 +415,7 @@ def get_promo_config_text() -> str:
 
 
 def get_promo_config_text_2() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             return (_cache.get(KEY_PROMO_CONFIG_TEXT_2) or "").strip()
@@ -364,6 +447,7 @@ def get_promo_config_texts_for_user(*, include_first: bool = True) -> list[str]:
 
 
 def get_status_line_template() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             text = (_cache.get(KEY_STATUS_LINE_TEMPLATE) or "").strip()
@@ -373,12 +457,39 @@ def get_status_line_template() -> str:
 
 
 def get_status_panel_label() -> str:
+    _ensure_cache_hot()
     with _lock:
         if _loaded:
             text = (_cache.get(KEY_STATUS_PANEL_LABEL) or "").strip()
             if text:
                 return text
     return _DEFAULT_STATUS_LABEL
+
+
+def get_config_order_manual() -> bool:
+    """True = admin drag order locked; app ping-rank must not rewrite subs."""
+    _ensure_cache_hot()
+    with _lock:
+        if _loaded:
+            return (_cache.get(KEY_CONFIG_ORDER_MANUAL) or "").strip() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+    return False
+
+
+async def set_config_order_manual(db: AsyncSession, enabled: bool) -> bool:
+    row = await db.get(SiteSetting, KEY_CONFIG_ORDER_MANUAL)
+    want = "1" if enabled else "0"
+    if row is None:
+        db.add(SiteSetting(key=KEY_CONFIG_ORDER_MANUAL, value=want))
+    else:
+        row.value = want
+    await db.commit()
+    await refresh_cache(db)
+    return bool(enabled)
 
 
 def ssl_helper_available() -> bool:
@@ -407,9 +518,13 @@ async def refresh_cache(db: AsyncSession) -> None:
     )
     rows = {r.key: (r.value or "") for r in result.scalars().all()}
     _set_cache(rows)
+    _publish_shared_cache(dict(rows))
 
 
 async def ensure_loaded(db: AsyncSession) -> None:
+    # Prefer shared redis (sibling worker may have newer promo text).
+    if _pull_shared_cache():
+        return
     with _lock:
         ready = _loaded
     if not ready:
@@ -417,7 +532,8 @@ async def ensure_loaded(db: AsyncSession) -> None:
 
 
 async def read_settings(db: AsyncSession) -> dict:
-    await ensure_loaded(db)
+    # Always reload from DB for admin UI — never show another worker's stale promo.
+    await refresh_cache(db)
     panel_dom, sub_dom = install_domains()
     return {
         "sub_base_url": get_sub_base_url(),

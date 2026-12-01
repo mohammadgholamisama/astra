@@ -200,8 +200,44 @@ func mergeRank(prev, cand models.FingerprintRank) models.FingerprintRank {
 	if cand.Label != "" {
 		out.Label = cand.Label
 	}
+	out.OperatorPings = mergeOperatorPingLists(out.OperatorPings, cand.OperatorPings)
 	// Never forward failures for hide
 	out.FailDeviceCount = 0
+	return out
+}
+
+func mergeOperatorPingLists(a, b []models.OperatorPing) []models.OperatorPing {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	byOp := map[models.Operator]models.OperatorPing{}
+	for _, p := range a {
+		byOp[p.Operator] = p
+	}
+	for _, p := range b {
+		prev, ok := byOp[p.Operator]
+		if !ok {
+			byOp[p.Operator] = p
+			continue
+		}
+		if p.HasSample && p.PingMs > 0 {
+			if !prev.HasSample || prev.PingMs <= 0 || p.PingMs < prev.PingMs {
+				byOp[p.Operator] = p
+				continue
+			}
+		}
+		if p.UpdatedAt > prev.UpdatedAt {
+			out := prev
+			out.UpdatedAt = p.UpdatedAt
+			byOp[p.Operator] = out
+		}
+	}
+	out := make([]models.OperatorPing, 0, len(models.AllOperators))
+	for _, op := range models.AllOperators {
+		if p, ok := byOp[op]; ok {
+			out = append(out, p)
+		}
+	}
 	return out
 }
 

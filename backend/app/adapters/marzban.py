@@ -39,9 +39,6 @@ _TOKEN_TTL = 240.0  # seconds
 _INBOUNDS_TTL = 120.0
 
 
-_NO_RESET_STRATEGIES = frozenset({"", "no_reset", "none", "never"})
-
-
 def _as_used_int(raw: object) -> int | None:
     if raw is None or raw == "":
         return None
@@ -52,13 +49,17 @@ def _as_used_int(raw: object) -> int | None:
 
 
 def parse_panel_used_bytes(data: dict) -> int:
-    """Bytes this remote has actually consumed.
+    """Bytes this remote has consumed for the **current billing period**.
 
-    PasarGuard ``no_reset`` plans keep the real total in
-    ``lifetime_used_traffic``. A modify/reset often zeros ``used_traffic``
-    while the usage chart and lifetime still hold the bytes the user spent.
-    Reading only the zeroed counter published 0. Periodic plans
-    (day/week/month) keep the current period in ``used_traffic``.
+    Prefer ``used_traffic`` (the live period meter the panel UI shows). That
+    counter goes back to 0 after renew / ``/reset`` — which is what Astra
+    quota must follow.
+
+    ``lifetime_used_traffic`` is cumulative history from account creation and
+    must NOT keep charging after a renew. It is only a fallback when the
+    period field is missing entirely.
+
+    Periodic strategies (day/week/month/year) always use the period meter.
     """
     if not isinstance(data, dict):
         return 0
@@ -68,19 +69,15 @@ def parse_panel_used_bytes(data: dict) -> int:
         if "lifetime_used_traffic" in data
         else None
     )
-    strategy = str(data.get("data_limit_reset_strategy") or "no_reset").strip().lower()
-    if strategy in _NO_RESET_STRATEGIES:
-        vals = [v for v in (used, life) if v is not None]
-        if vals:
-            return max(vals)
-    elif used is not None:
+    # Period meter wins whenever the panel exposes it (including 0 after renew).
+    if used is not None:
         return used
-    elif life is not None and life > 0:
+    if life is not None:
         return life
 
     for key in ("current_usage", "total_usage"):
         got = _as_used_int(data.get(key))
-        if got is not None and got > 0:
+        if got is not None:
             return got
 
     traffic = data.get("traffic")

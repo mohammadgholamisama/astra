@@ -938,7 +938,7 @@ _OPS: dict[tuple[str, str], tuple[str, str]] = {
                 "**عملکرد:** لیست کامل گروه‌ها + پنل‌های متصل را برمی‌گرداند.",
                 "**ورودی:** بدون body و بدون path param. فقط هدر امنیتی.",
                 "**فیلدهای پاسخ (هر آیتم):** `id` int · `name` string(3…64) · `description` string|null · "
-                "`is_disabled` bool · `config_tag` string(≤200) · `usage_cost` int|null(0…1e6) · "
+                "`is_disabled` bool · `config_tag` string(≤200) · `usage_cost` number|null(0…1e6, اعشار) · "
                 "`order_kind` `direct|tunnel|gaming|other` · `notices` string[] · `category_id` int|null · "
                 "`sort_order` int · `panels[]` · `created_at` datetime|null",
             ]

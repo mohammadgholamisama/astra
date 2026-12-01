@@ -115,6 +115,31 @@ function formatCoeffInput(c: number): string {
   return String(Math.round(c * 10000) / 10000);
 }
 
+/** Parse optional usage_cost (empty → null; decimals + fa digits OK). */
+function parseUsageCost(raw: string): number | null {
+  let s = raw.trim();
+  if (!s) return null;
+  s = s
+    .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+    .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+    .replace(/,/g, ".");
+  if (s === "." || s === "-") return null;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error("هزینه مصرف باید عدد صفر یا بزرگ‌تر باشد (اعشار مجاز)");
+  }
+  if (n > 1_000_000) {
+    throw new Error("هزینه مصرف خیلی بزرگ است");
+  }
+  return Math.round(n * 10000) / 10000;
+}
+
+function formatUsageCostInput(n: number): string {
+  if (!Number.isFinite(n)) return "";
+  if (n === Math.floor(n)) return String(n);
+  return String(Math.round(n * 10000) / 10000);
+}
+
 function allMarzInbounds(catalog: MarzProtocolInfo[]): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const p of catalog) {
@@ -1407,7 +1432,7 @@ export default function GroupsPage() {
                       className="badge muted"
                       title="هزینه مصرف این گروه"
                     >
-                      هزینه {toFaDigits(g.usage_cost)}
+                      هزینه {toFaDigits(formatUsageCostInput(g.usage_cost))}
                     </span>
                   ) : null}
                 </div>

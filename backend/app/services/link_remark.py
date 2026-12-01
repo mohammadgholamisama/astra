@@ -11,11 +11,31 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsp
 # Client remarks for REAL configs use ASCII digits — Persian digits break some parsers
 _FA_TO_EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
-# Stable fake endpoint — clients show remark, ping fails (intentional for info/promo)
+# Stable fake endpoint — clients SHOW the remark; ping/connect fails on purpose.
+# Use RFC 2606 ``.invalid`` (not 127.0.0.1): VPN apps / our feed sanitize drop
+# loopback, so status + promo + empty text rows never appeared in app imports.
+_NOTICE_HOST = "notice.invalid"
 _NOTICE_LINK_BASE = (
-    "vless://00000000-0000-0000-0000-000000000001@127.0.0.1:80"
+    "vless://00000000-0000-0000-0000-000000000001@"
+    f"{_NOTICE_HOST}:80"
     "?encryption=none&security=none&type=tcp&headerType=none"
 )
+
+
+def is_info_placeholder_link(link: str) -> bool:
+    """True for status / promo / notice rows (display-only, not a real proxy)."""
+    low = (link or "").lower()
+    if not low:
+        return False
+    if _NOTICE_HOST in low:
+        return True
+    # Legacy bases still in old caches / HTML
+    return (
+        "127.0.0.1" in low
+        or "localhost" in low
+        or "@[::1]" in low
+        or "@0.0.0.0" in low
+    )
 
 
 def to_en_digits(value: object) -> str:
@@ -210,9 +230,12 @@ def build_config_remark(
 ) -> str:
     """Real config title:
 
-    - no tag:  ``#2. 2.5G | name``
-    - with tag: ``#2. text 2.5G | name``
-    - with flag: ``#2. 2.5G | name 🇩🇪``
+    - no tag:  ``#02. 2.5G | name``
+    - with tag: ``#02. text 2.5G | name``
+    - with flag: ``#02. 2.5G | name 🇩🇪``
+
+    Zero-padded ids so VPN apps that sort remarks alphabetically keep the
+    same order as the subscription page (``#10`` must not jump before ``#2``).
 
     brand_tag comes from group/settings; location_flag from host:port map.
     """
@@ -228,12 +251,14 @@ def build_config_remark(
     if flag and not all(0x1F1E6 <= ord(ch) <= 0x1F1FF for ch in flag):
         flag = "".join(ch for ch in flag if 0x1F1E6 <= ord(ch) <= 0x1F1FF)
     _badge, remain = remain_badge(used, limit)
-    cid = int(config_id)
+    cid = max(1, int(config_id))
+    # 2-digit pad covers SUB_MAX (99); wider ids still sort correctly (#100).
+    cid_s = f"{cid:02d}" if cid < 100 else str(cid)
     name_part = f"{base} {flag}".strip() if flag else base
     if tag:
-        remark = f"#{cid}. {tag} {remain} | {name_part}"
+        remark = f"#{cid_s}. {tag} {remain} | {name_part}"
     else:
-        remark = f"#{cid}. {remain} | {name_part}"
+        remark = f"#{cid_s}. {remain} | {name_part}"
     remark = " ".join(remark.split()).strip()
     if len(remark) <= _REMARK_MAX:
         return remark
@@ -508,8 +533,30 @@ def quota_block_notices(user_status: str | None) -> list[dict]:
     ]
 
 
-def build_promo_row(text: str) -> dict | None:
-    remark = " ".join(str(text or "").split()).strip()[:200]
+_PROMO_TIME_TOKEN = re.compile(r"#\s*Time\b", re.IGNORECASE)
+
+
+def expand_promo_placeholders(
+    text: str, *, updated_at: object | None = None
+) -> str:
+    """Replace ``#Time`` with Jalali day+month of last sub update (e.g. ۱۴ مرداد)."""
+    raw = str(text or "")
+    if not raw or "#time" not in raw.lower():
+        return raw
+    try:
+        from app.services.jalali import format_jalali_day_month
+
+        stamp = format_jalali_day_month(updated_at)
+    except Exception:  # noqa: BLE001
+        stamp = "—"
+    return _PROMO_TIME_TOKEN.sub(stamp, raw)
+
+
+def build_promo_row(
+    text: str, *, updated_at: object | None = None
+) -> dict | None:
+    expanded = expand_promo_placeholders(text, updated_at=updated_at)
+    remark = " ".join(str(expanded or "").split()).strip()[:200]
     if not remark:
         return None
     link = build_notice_link(remark)

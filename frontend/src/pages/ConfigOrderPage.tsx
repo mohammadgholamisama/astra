@@ -46,6 +46,8 @@ type Workspace = {
   sample_ready: boolean;
   total_sample_links: number;
   ordered_count: number;
+  /** ON = ignore app tests; keep admin drag order on every sub */
+  manual_lock?: boolean;
 };
 
 type SamplePanelRow = {
@@ -201,6 +203,8 @@ export default function ConfigOrderPage() {
   const sampleReady = !!data?.sample_ready;
   const totalSample = data?.total_sample_links ?? 0;
 
+  const manualLock = !!data?.manual_lock;
+
   const save = useMutation({
     mutationFn: (next: OrderItem[]) =>
       api<Workspace>("/api/admin/config-order", {
@@ -225,6 +229,30 @@ export default function ConfigOrderPage() {
       pushToast(
         "err",
         e instanceof ApiError ? e.message : "ذخیره ترتیب ناموفق بود"
+      );
+    },
+  });
+
+  const setManualLock = useMutation({
+    mutationFn: (enabled: boolean) =>
+      api<Workspace>("/api/admin/config-order/manual-lock", {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      }),
+    onSuccess: (ws, enabled) => {
+      qc.setQueryData(["config-order"], ws);
+      if (ws?.items) setItems(ws.items);
+      pushToast(
+        "ok",
+        enabled
+          ? "ترتیب دستی روشن شد — اپ دیگر ترتیب ساب را عوض نمی‌کند"
+          : "ترتیب خودکار روشن شد — میانگین تست اپ + چرخش ۲۰تای آخر"
+      );
+    },
+    onError: (e) => {
+      pushToast(
+        "err",
+        e instanceof ApiError ? e.message : "تغییر حالت ترتیب ناموفق بود"
       );
     },
   });
@@ -558,7 +586,8 @@ export default function ConfigOrderPage() {
     toggleHide.isPending ||
     setFlag.isPending ||
     unhideAll.isPending ||
-    probeFlags.isPending;
+    probeFlags.isPending ||
+    setManualLock.isPending;
 
   function applyOrder(next: OrderItem[], { persist = true }: { persist?: boolean } = {}) {
     const ordered = next.map((it, i) => ({ ...it, sort_order: i }));
@@ -724,11 +753,12 @@ export default function ConfigOrderPage() {
           <p className="page-sub">
             شمارهٔ <strong>#</strong> همان شمارهٔ صفحهٔ ساب است. نوع هر کانفیگ از{" "}
             <strong>گزینهٔ «نوع ترتیب ساب»</strong> روی گروه می‌آید (نه از اسم کانفیگ).
-            چیدمان: اول <strong>۲۰ مستقیم</strong>، سپس <strong>۵۰ تانل</strong>،
-            سپس <strong>۹ گیمینگ</strong>، سپس <strong>۲۰ باقی‌مانده</strong>{" "}
-            (بهترین‌ها). ساب کاربر حداکثر <strong>۹۹</strong>؛ اپ تست کل موجودی
-            نمونه را می‌گیرد. عدد «کانفیگ یکتا» = اندپوینت‌های یکتا (host:port)،
-            نه تعداد پنل — پنل‌های فروش فعال الان حدود ۲۰ تا هستند.
+            چیدمان خودکار: اول <strong>۲۰ مستقیم</strong>، سپس{" "}
+            <strong>۵۰ تانل</strong>، سپس <strong>۹ گیمینگ</strong>، سپس{" "}
+            <strong>۲۰ باقی‌مانده</strong> که هر بار آپدیت ساب عوض می‌شود — بر
+            اساس میانگین تست اپ. اگر «ترتیب دستی» روشن باشد، همین ترتیب ذخیره‌شده
+            اعمال می‌شود و اپ دیگر ترتیب را عوض نمی‌کند. ساب کاربر حداکثر{" "}
+            <strong>۹۹</strong>.
           </p>
         </div>
         <div className="config-order-hero-actions">
@@ -877,6 +907,29 @@ export default function ConfigOrderPage() {
               </button>
             ))}
           </div>
+          <label
+            className={`configs-switch config-order-manual-lock${
+              setManualLock.isPending ? " busy" : ""
+            }${manualLock ? " on" : ""}`}
+            title={
+              manualLock
+                ? "روشن: ترتیب ذخیره‌شدهٔ همین صفحه روی همه ساب‌ها؛ تست اپ اعمال نمی‌شود"
+                : "خاموش: ترتیب بر اساس میانگین تست اپ (یک یا چند دستگاه)؛ ۲۰تای آخر هر آپدیت ساب عوض می‌شود"
+            }
+          >
+            <span className="configs-switch-label">
+              <ListOrdered size={14} />
+              ترتیب دستی
+            </span>
+            <input
+              type="checkbox"
+              checked={manualLock}
+              disabled={busy || setManualLock.isPending}
+              onChange={() => setManualLock.mutate(!manualLock)}
+              aria-label="قفل ترتیب دستی — نادیده گرفتن تست اپ"
+            />
+            <span className="configs-switch-track" aria-hidden />
+          </label>
           <label
             className={`configs-switch config-order-auto-flag${
               probeFlags.isPending ? " busy" : ""

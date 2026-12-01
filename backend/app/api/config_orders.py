@@ -4,11 +4,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_admin
 from app.core.database import get_db
 from app.schemas.config_order import (
+    ConfigOrderManualLockBody,
     ConfigOrderSaveBody,
     ConfigOrderWorkspaceOut,
     PingRankBody,
 )
 from app.services import config_orders as order_svc
+from app.services import site_settings as site_svc
 
 router = APIRouter(tags=["Config Order"])
 
@@ -33,6 +35,21 @@ async def put_config_order(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.put("/api/admin/config-order/manual-lock", response_model=ConfigOrderWorkspaceOut)
+async def put_config_order_manual_lock(
+    body: ConfigOrderManualLockBody,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    """Toggle: ON = keep admin drag order (ignore app tests on sub).
+
+    OFF = arrange by multi-device averages from the app; last 20 rotate
+    on each subscription Update.
+    """
+    await site_svc.set_config_order_manual(db, bool(body.enabled))
+    return await order_svc.list_workspace(db)
+
+
 @router.post("/api/admin/config-order/ping-rank", response_model=ConfigOrderWorkspaceOut)
 async def apply_ping_rank(
     body: PingRankBody,
@@ -42,6 +59,7 @@ async def apply_ping_rank(
     """Reorder config-order from multi-device ping averages (host/port/match_host).
 
     Called by the Go ping-hub every ~10 minutes (X-Api-Key auth).
+    When manual-lock is on, scores are stored but order is not rewritten.
     """
     if not body.items:
         raise HTTPException(status_code=400, detail="items required")

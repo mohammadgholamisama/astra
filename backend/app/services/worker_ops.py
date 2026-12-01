@@ -655,13 +655,17 @@ def install_command(worker: WorkerNode, token: str) -> str:
 def to_out(
     worker: WorkerNode,
     *,
+    panels: list[Panel] | None = None,
     token: str | None = None,
     include_install: bool = False,
     install_ok: bool | None = None,
     install_log: str | None = None,
     message: str | None = None,
 ) -> WorkerOut:
-    panels = list(getattr(worker, "panels", None) or [])
+    # Prefer explicit admin-assignment list when provided (preferred sticky).
+    panel_rows = list(
+        panels if panels is not None else (getattr(worker, "panels", None) or [])
+    )
     briefs = [
         WorkerPanelBrief(
             id=int(p.id),
@@ -669,7 +673,7 @@ def to_out(
             type=str(getattr(p.type, "value", p.type)),
             is_active=bool(p.is_active),
         )
-        for p in panels
+        for p in panel_rows
     ]
     tok = token or (wc.peek_raw_token(int(worker.id)) if include_install else None)
     meta = dict(getattr(worker, "meta", None) or {})
@@ -691,7 +695,7 @@ def to_out(
         ssh_user=worker.ssh_user,
         listen_port=int(worker.listen_port or 2090),
         panels=briefs,
-        panel_ids=[int(p.id) for p in panels],
+        panel_ids=[int(p.id) for p in panel_rows],
         created_at=worker.created_at,
         token=tok,
         install_command=(
@@ -703,25 +707,77 @@ def to_out(
     )
 
 
+async def _admin_panels_by_worker(db: AsyncSession) -> dict[int, list[Panel]]:
+    """Sticky admin assign map for Workers page.
+
+    preferred_worker_id is what the admin saved. Active worker_id is only the
+    runtime lease (failover may move it). Auto-balanced panels (preferred NULL)
+    still show under their current lease holder.
+    """
+    rows = (
+        await db.execute(select(Panel).order_by(Panel.id.asc()))
+    ).scalars().all()
+    out: dict[int, list[Panel]] = {}
+    for p in rows:
+        pref = getattr(p, "preferred_worker_id", None)
+        lease = getattr(p, "worker_id", None)
+        if pref is not None:
+            out.setdefault(int(pref), []).append(p)
+        elif lease is not None:
+            out.setdefault(int(lease), []).append(p)
+    return out
+
+
+async def _admin_panels_for_worker(
+    db: AsyncSession, worker_id: int
+) -> list[Panel]:
+    wid = int(worker_id)
+    mapped = await _admin_panels_by_worker(db)
+    return list(mapped.get(wid) or [])
+
+
 async def list_workers(db: AsyncSession) -> list[WorkerOut]:
     rows = (
-        await db.execute(
-            select(WorkerNode)
-            .options(selectinload(WorkerNode.panels))
-            .order_by(WorkerNode.id.asc())
-        )
+        await db.execute(select(WorkerNode).order_by(WorkerNode.id.asc()))
     ).scalars().all()
-    return [to_out(w) for w in rows]
+    by_worker = await _admin_panels_by_worker(db)
+    return [to_out(w, panels=by_worker.get(int(w.id), [])) for w in rows]
 
 
 async def get_worker(db: AsyncSession, worker_id: int) -> WorkerNode | None:
+    # populate_existing: expire_on_commit=False otherwise keeps stale panels
+    # after bulk UPDATE in _set_panel_ids.
     return (
         await db.execute(
             select(WorkerNode)
             .where(WorkerNode.id == int(worker_id))
             .options(selectinload(WorkerNode.panels))
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
+
+
+def _sync_lease_memory_after_assign(
+    worker_id: int, panel_ids: set[int], *, dropped: set[int] | None = None
+) -> None:
+    """Keep astra-bg lease table aligned with admin assign (same process + Redis)."""
+    try:
+        from app.core.redis_cache import get_redis
+        from app.services.worker_lease import pin_admin_assign
+
+        pin_admin_assign(int(worker_id), {int(x) for x in panel_ids}, ttl_sec=120)
+        if dropped:
+            r = get_redis()
+            if r is not None:
+                for pid in dropped:
+                    try:
+                        r.delete(f"astra:assign-pin:{int(pid)}")
+                    except Exception:  # noqa: BLE001
+                        pass
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "lease memory sync soft-fail worker=%s", worker_id, exc_info=True
+        )
 
 
 async def _set_panel_ids(
@@ -759,6 +815,18 @@ async def _set_panel_ids(
             .where(Panel.id.in_(want))
             .values(worker_id=wid, preferred_worker_id=wid)
         )
+    # Relationship cache is stale after bulk UPDATE — expire so next load is fresh.
+    try:
+        from sqlalchemy.orm import attributes as sa_attr
+
+        inst = await db.get(WorkerNode, wid)
+        if inst is not None:
+            sa_attr.expire(inst, ["panels"])
+    except Exception:  # noqa: BLE001
+        pass
+    _sync_lease_memory_after_assign(
+        wid, want, dropped={*drop_pref, *drop}
+    )
 
 
 async def create_worker(db: AsyncSession, body: WorkerCreate) -> WorkerOut:
@@ -1072,7 +1140,9 @@ async def update_worker(
             tok,
             active=bool(fresh.is_active),
         )
-    return to_out(fresh)
+    # Always return sticky admin assign — not the runtime lease relationship.
+    admin_panels = await _admin_panels_for_worker(db, int(worker_id))
+    return to_out(fresh, panels=admin_panels)
 
 
 async def rotate_token(db: AsyncSession, worker_id: int) -> WorkerOut:
@@ -1439,7 +1509,9 @@ async def probe_one_worker(
                     row.last_error = last_error
                 await write_db.commit()
                 # Lean payload — full install_log was bloating Settings probe JSON.
-                fresh_out = to_out(row, install_log="")
+                # Use sticky admin assign so probe patch doesn't wipe panel list.
+                admin_panels = await _admin_panels_for_worker(write_db, wid)
+                fresh_out = to_out(row, panels=admin_panels, install_log="")
     except Exception:  # noqa: BLE001
         logger.exception("probe_one_worker status write failed worker=%s", wid)
 
@@ -1725,8 +1797,16 @@ async def sync_assignments_to_worker(
         return False, "توکن در حافظه نیست — یک‌بار Rotate یا نصب مجدد"
     from app.models.panel import PanelType
 
+    # Push active lease panels from DB (never trust stale relationship cache).
+    lease_rows = (
+        await db.execute(
+            select(Panel)
+            .where(Panel.worker_id == int(worker_id))
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
     panels = []
-    for p in worker.panels or []:
+    for p in lease_rows:
         if not p.is_active:
             continue
         # Astra nodes need master DB/xray — never assign to remote worker agent.

@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   ListOrdered,
   LogOut,
+  Network,
   Search,
   Server,
   Settings,

@@ -130,6 +130,19 @@ def format_jalali_from_dt(
     return date_part
 
 
+def format_jalali_day_month(dt=None) -> str:
+    """Short Jalali + time for promo ``#Time`` — e.g. «۱۰ آذر ۲۲:۳۰» (Tehran)."""
+    from datetime import datetime, timezone
+
+    parsed = _as_datetime(dt) if dt is not None else datetime.now(timezone.utc)
+    if parsed is None:
+        parsed = datetime.now(timezone.utc)
+    local = _to_tehran(parsed)
+    _jy, jm, jd = gregorian_to_jalali(local.year, local.month, local.day)
+    hm = to_fa_digits(f"{local.hour:02d}:{local.minute:02d}")
+    return f"{to_fa_digits(jd)} {_MONTHS[jm - 1]} {hm}"
+
+
 def format_jalali_from_unix(
     ts: int | None,
     *,

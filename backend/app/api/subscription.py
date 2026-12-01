@@ -89,13 +89,11 @@ _bg_usage_sem = asyncio.Semaphore(2)
 # wait on a full rebuild every tap of «Update» while bg heal catches up.
 # Cache key: (user_id, include_hidden, op_bucket) — op_bucket separates ISP orders
 _feed_cache: dict[tuple[int, bool, str], tuple[float, bytes, bool]] = {}
-# Longer TTL = more instant Update hits (apps still send no-cache; server is warm).
-# V2Box / Happ / v2rayNG hammer Update; keep warm bodies for minutes.
-# Curated feed includes a random leftover-20 tail — keep TTL short so each
-# VPN «Update» can rotate those configs without hammering DB every tap.
-_FEED_CACHE_TTL = 35.0
-# Emergency/raw bodies must expire fast so group config_tag names replace them
-_FEED_CACHE_TTL_PARTIAL = 20.0
+# Curated feed rotates the last 20 leftover configs on every Update /info open.
+# Keep TTL tiny (burst coalescing only) — a 30s+ cache froze that tail.
+_FEED_CACHE_TTL = 1.5
+# Emergency/raw bodies must expire fast so ordered+leftover replace them
+_FEED_CACHE_TTL_PARTIAL = 2.0
 _FEED_CACHE_MAX = 4000
 
 # Token→body cache: serve Update with ZERO DB checkout (survives pool starve).
@@ -104,7 +102,8 @@ _token_feed_cache: dict[tuple[str, str], tuple[float, bytes, dict]] = {}
 _TOKEN_FEED_MAX = 6000
 # Shared across uvicorn workers — memory miss still hits disk warm body.
 _TOKEN_DISK_DIR = Path("/tmp/astra_sub_tok")
-_TOKEN_DISK_TTL = 40.0
+# Must stay ≤ leftover rotation window (same as _FEED_CACHE_TTL).
+_TOKEN_DISK_TTL = 1.5
 
 # Background ranked rebuild after emergency-first miss (debounced).
 _bg_rank_last: dict[int, float] = {}
@@ -301,7 +300,7 @@ def _token_feed_put(
         payload,
     )
     _token_disk_put(token, body, payload, rank_operator=rank_operator)
-    # Redis L2 — only complete feeds (partial/emergency stay short-lived local).
+    # Redis L2 — short TTL only (leftover-20 must rotate every Update).
     if bool(payload.get("complete", True)):
         try:
             from app.core.redis_cache import sub_cache_set
@@ -312,6 +311,7 @@ def _token_feed_put(
                 body,
                 op_bucket=_op_bucket(rank_operator),
                 user_id=int(uid) if uid is not None else None,
+                ttl=max(2, int(_FEED_CACHE_TTL + 0.99)),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1055,15 +1055,16 @@ async def _bg_ranked_feed_rebuild(
                     cleaned.append(s)
                 links = cleaned
                 from app.adapters.http_utils import is_share_link as _isl
+                from app.services.link_remark import is_info_placeholder_link
 
                 real_n = sum(
                     1
                     for x in links
-                    if _isl(x)
-                    and "127.0.0.1" not in (x or "")
-                    and "localhost" not in (x or "").lower()
+                    if _isl(x) and not is_info_placeholder_link(x)
                 )
-                if real_n <= 0:
+                if real_n <= 0 and not any(is_info_placeholder_link(x) for x in links):
+                    return
+                if not links:
                     return
                 body = _encode_feed(links)
                 if not body:
@@ -1115,6 +1116,16 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
         return None
     if len(raw) > _MAX_VPN_SHARE_URI:
         return None
+    # Status / promo / empty-text rows — keep for apps (host is notice.invalid).
+    try:
+        from app.services.link_remark import is_info_placeholder_link
+
+        if is_info_placeholder_link(raw) and "notice.invalid" in raw.lower():
+            if len(raw) > _MAX_VPN_SHARE_URI:
+                return None
+            return raw
+    except Exception:  # noqa: BLE001
+        pass
     if "@[" in raw or _looks_like_ipv6_host(raw):
         return None
     low = raw.lower()
@@ -1224,20 +1235,52 @@ def _filter_emergency_link_texts(
     return out
 
 
+def _order_emergency_rows(
+    rows: list[dict], *, rank_operator: str | None = None
+) -> list[dict]:
+    """Align fast/emergency rows with saved config-order before numbering.
+
+    HTML ``/info`` uses ``collect_links_detailed``; the VPN cold path used to
+    emit ``ORDER BY panel_accounts.id`` so apps saw a different sequence.
+    Prefer the same ``link_order_index`` the ranked rebuild / manual lock use.
+    When ``rank_operator`` has an ISP map, that map's order is used.
+    """
+    if not rows:
+        return rows
+    try:
+        from app.services.config_orders import link_order_index
+
+        return sorted(
+            rows,
+            key=lambda r: (
+                link_order_index(
+                    str(r.get("link") or ""), operator=rank_operator
+                ),
+                int(r.get("panel_id") or 0),
+                str(r.get("link") or ""),
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        return rows
+
+
 def _stamp_group_tags_on_links(
     user,
     rows: list[dict],
+    *,
+    rank_operator: str | None = None,
 ) -> list[str]:
     """Rewrite share-link remarks with group ``config_tag`` (نامحدود حجم…).
 
     Emergency/fast paths used to return raw panel remarks (Turbo / flags) and
     skip the text admins typed on Groups — stamp tags here so Update always
-    shows ``#1. نامحدود حجمDبدون ضریب … | user``.
+    shows ``#01. نامحدود حجمDبدون ضریب … | user``.
     """
     from app.services.link_remark import apply_display_name
 
     if not rows:
         return []
+    rows = _order_emergency_rows(rows, rank_operator=rank_operator)
     used = int(getattr(user, "used_traffic", 0) or 0)
     limit = int(getattr(user, "data_limit", 0) or 0)
     uname = (getattr(user, "username", None) or "user").strip() or "user"
@@ -1266,7 +1309,9 @@ def _stamp_group_tags_on_links(
     return out
 
 
-def _emergency_links_from_accounts(user, *, max_n: int | None = None) -> list[str]:
+def _emergency_links_from_accounts(
+    user, *, max_n: int | None = None, rank_operator: str | None = None
+) -> list[str]:
     """Fast path — cached share URIs **with group config_tag names**."""
     from app.services.ping_category_order import SUB_MAX_CONFIGS
 
@@ -1327,12 +1372,20 @@ def _emergency_links_from_accounts(user, *, max_n: int | None = None) -> list[st
                 }
             )
             if len(tagged) >= cap:
-                return _stamp_group_tags_on_links(user, tagged)
-    return _stamp_group_tags_on_links(user, tagged)
+                return _stamp_group_tags_on_links(
+                    user, tagged, rank_operator=rank_operator
+                )
+    return _stamp_group_tags_on_links(
+        user, tagged, rank_operator=rank_operator
+    )
 
 
 async def _sql_emergency_share_links(
-    db: AsyncSession, user, *, max_n: int | None = None
+    db: AsyncSession,
+    user,
+    *,
+    max_n: int | None = None,
+    rank_operator: str | None = None,
 ) -> list[str]:
     """SQL share URIs with group ``config_tag`` stamped into remarks."""
     from sqlalchemy import text
@@ -1416,7 +1469,9 @@ async def _sql_emergency_share_links(
         )
         if len(tagged) >= cap:
             break
-    return _stamp_group_tags_on_links(user, tagged)
+    return _stamp_group_tags_on_links(
+        user, tagged, rank_operator=rank_operator
+    )
 
 
 def _looks_like_ipv6_host(link: str) -> bool:
@@ -1481,10 +1536,14 @@ async def _collect_feed_links(
     db: AsyncSession | None = None,
     rank_operator: str | None = None,
 ) -> list[str]:
-    """Assemble ordered/filtered share links from cached account data only."""
+    """Assemble ordered/filtered share links from cached account data only.
+
+    Includes status / promo / group notice rows (same order as ``/info``) so
+    VPN apps show the same advertising + empty-text configs as the browser page.
+    """
     return await collect_links(
         user,
-        include_notices=False,
+        include_notices=True,
         include_hidden=include_hidden,
         db=db,
         live_rebuild=False,
@@ -1883,12 +1942,16 @@ async def _configs_for_info_fallback(
         links = []
     if not links:
         try:
-            links = await _sql_emergency_share_links(db, user)
+            links = await _sql_emergency_share_links(
+                db, user, rank_operator=rank_operator
+            )
         except Exception:  # noqa: BLE001
             links = []
     if not links:
         try:
-            links = _emergency_links_from_accounts(user)
+            links = _emergency_links_from_accounts(
+                user, rank_operator=rank_operator
+            )
         except Exception:  # noqa: BLE001
             links = []
     out: list[dict] = []
@@ -2300,16 +2363,121 @@ async def _serve_subscription_db(
                 share_count=_sc_early,
             )
 
-    # VPN Update cold miss: SQL share links only (no ORM of 80+ accounts).
-    # ORM accounts load was still 1–4s for fat users → apps «آپدیت نشد».
+    # VPN Update cold miss: prefer the SAME ordered collect as /info so apps
+    # do not import a different sequence than the browser list. Fall back to
+    # SQL emergency (incomplete) only when ordered collect is too slow/empty.
     if (
         curated_early
         and not is_probe
         and not blocked_early
         and user.status != UserStatus.disabled
     ):
+        rank_operator = rank_operator_early
+        ordered_links: list[str] = []
         try:
-            emergency = await _sql_emergency_share_links(db, user)
+            user_full = await load_user_by_token(db, token)
+            if user_full is not None:
+                user = user_full
+                raw_links = await asyncio.wait_for(
+                    _collect_feed_links(
+                        user,
+                        include_hidden=False,
+                        db=db,
+                        rank_operator=rank_operator,
+                    ),
+                    timeout=3.2,
+                )
+                seen_o: set[str] = set()
+                for x in raw_links or []:
+                    s = _sanitize_vpn_share_link(x or "")
+                    if not s or s in seen_o:
+                        continue
+                    seen_o.add(s)
+                    ordered_links.append(s)
+        except BaseException as exc:  # noqa: BLE001
+            if _is_cancel(exc):
+                raise
+            logger.warning("sub ordered-cold user=%s: %s", uname_safe, exc)
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            ordered_links = []
+
+        from app.adapters.http_utils import is_share_link as _isl_cold
+        from app.services.link_remark import is_info_placeholder_link as _is_info
+
+        real_ordered = [
+            x for x in ordered_links if _isl_cold(x) and not _is_info(x)
+        ]
+        # Serve when we have real proxies OR at least status/promo text rows
+        if real_ordered or any(_is_info(x) for x in ordered_links):
+            body = _encode_feed(ordered_links)
+            real_n = len(real_ordered) + sum(1 for x in ordered_links if _is_info(x))
+            if body and real_n > 0:
+                _meta = _feed_meta_for_user(
+                    user, complete=True, share_count=real_n
+                )
+                for _op in {None, rank_operator}:
+                    _feed_cache_put(
+                        uid_safe,
+                        False,
+                        body,
+                        complete=True,
+                        rank_operator=_op,
+                    )
+                    _token_feed_put(
+                        token, body, _meta, rank_operator=_op
+                    )
+                _schedule_bg_maintain(uid_safe)
+                try:
+                    from app.services.orchestrator import mark_live_usage_priority
+
+                    mark_live_usage_priority(uid_safe)
+                    _schedule_bg_usage(uid_safe)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    from app.services.user_analytics import record_sub_fetch
+
+                    hdrs = {k: v for k, v in request.headers.items()}
+                    client_host = (
+                        request.client.host if request.client else None
+                    )
+                    asyncio.create_task(
+                        record_sub_fetch(
+                            user_id=uid_safe,
+                            headers=hdrs,
+                            client_host=client_host,
+                            is_probe=False,
+                        ),
+                        name=f"astra-sub-fetch-{uid_safe}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+                def _headers_ordered(b: bytes) -> dict[str, str]:
+                    digest = hashlib.sha256(b or b"").hexdigest()[:12]
+                    hdrs = _sub_headers(
+                        user, body_rev=f"{digest}-{int(time.time())}"
+                    )
+                    hdrs["x-astra-rank-op"] = (rank_operator or "global")[:32]
+                    hdrs["x-astra-cache"] = "ordered-cold"
+                    return hdrs
+
+                logger.info(
+                    "sub ordered-cold user=%s n=%s",
+                    uname_safe,
+                    real_n,
+                )
+                return _feed_response(
+                    body, _headers_ordered(body), share_count=real_n
+                )
+
+        try:
+            emergency = await _sql_emergency_share_links(
+                db, user, rank_operator=rank_operator
+            )
         except BaseException as exc:  # noqa: BLE001
             if _is_cancel(exc):
                 raise
@@ -2319,18 +2487,16 @@ async def _serve_subscription_db(
             real_n = len(emergency)
             body = _encode_feed(emergency)
             if body and real_n > 0:
-                rank_operator = rank_operator_early
-                # Tags already stamped from groups.config_tag — safe to cache.
+                # Incomplete until ranked/ordered collect replaces it.
                 _meta = _feed_meta_for_user(
-                    user, complete=True, share_count=real_n
+                    user, complete=False, share_count=real_n
                 )
-                # Warm global + ISP buckets so next Update from any operator hits.
                 for _op in {None, rank_operator}:
                     _feed_cache_put(
                         uid_safe,
                         False,
                         body,
-                        complete=True,
+                        complete=False,
                         rank_operator=_op,
                     )
                     _token_feed_put(
@@ -2605,26 +2771,48 @@ async def _serve_subscription_db(
                 )
 
         from app.adapters.http_utils import is_share_link as _isl
+        from app.services.link_remark import is_info_placeholder_link as _is_info_row
 
         def _count_real(items: list[str]) -> int:
+            """Count importable rows (real proxies + status/promo text configs)."""
+            return sum(1 for x in items if _isl(x) or _is_info_row(x))
+
+        def _count_proxy(items: list[str]) -> int:
             return sum(
-                1
-                for x in items
-                if _isl(x)
-                and "127.0.0.1" not in (x or "")
-                and "localhost" not in (x or "").lower()
+                1 for x in items if _isl(x) and not _is_info_row(x)
             )
 
-        # VPN Update (V2Box / Happ / v2rayNG): serve DB share links NOW.
-        # Ranked collect was 0.7–8s under load → apps showed empty / no update.
-        # Emergency body caches; bg upgrades to ISP-ranked order within seconds.
+        # VPN Update fallback: prefer ordered collect (same as /info). Only if
+        # that fails, serve emergency — always incomplete so ranked rebuild wins.
         if curated and not blocked and has_links:
-            emergency = _emergency_links_from_accounts(user)
-            if emergency:
-                real_n = _count_real(emergency)
-                body = _encode_feed(emergency)
+            ordered_fb: list[str] = []
+            try:
+                ordered_fb = await asyncio.wait_for(
+                    _collect_feed_links(
+                        user,
+                        include_hidden=False,
+                        db=db,
+                        rank_operator=rank_operator,
+                    ),
+                    timeout=2.5,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "sub ordered-fallback user=%s: %s", uname_safe, exc
+                )
+                ordered_fb = []
+            if ordered_fb:
+                _seen_fb: set[str] = set()
+                _clean_fb: list[str] = []
+                for x in ordered_fb:
+                    s = _sanitize_vpn_share_link(x or "")
+                    if not s or s in _seen_fb:
+                        continue
+                    _seen_fb.add(s)
+                    _clean_fb.append(s)
+                real_n = _count_real(_clean_fb)
+                body = _encode_feed(_clean_fb)
                 if body and real_n > 0:
-                    # Group config_tag already stamped on remarks
                     _feed_cache_put(
                         int(user.id),
                         False,
@@ -2637,6 +2825,40 @@ async def _serve_subscription_db(
                         body,
                         _feed_meta_for_user(
                             user, complete=True, share_count=real_n
+                        ),
+                        rank_operator=rank_operator,
+                    )
+                    _schedule_bg_maintain(int(user.id))
+                    logger.info(
+                        "sub ordered-fallback user=%s n=%s",
+                        uname_safe,
+                        real_n,
+                    )
+                    _ord_hdrs = _headers_for(body)
+                    _ord_hdrs["x-astra-cache"] = "ordered-fallback"
+                    return _feed_response(
+                        body, _ord_hdrs, share_count=real_n
+                    )
+
+            emergency = _emergency_links_from_accounts(
+                user, rank_operator=rank_operator
+            )
+            if emergency:
+                real_n = _count_real(emergency)
+                body = _encode_feed(emergency)
+                if body and real_n > 0:
+                    _feed_cache_put(
+                        int(user.id),
+                        False,
+                        body,
+                        complete=False,
+                        rank_operator=rank_operator,
+                    )
+                    _token_feed_put(
+                        token,
+                        body,
+                        _feed_meta_for_user(
+                            user, complete=False, share_count=real_n
                         ),
                         rank_operator=rank_operator,
                     )
@@ -2701,12 +2923,14 @@ async def _serve_subscription_db(
             links = _clean_c
 
         real_n = _count_real(links)
+        proxy_n = _count_proxy(links)
 
         # Empty / sparse feed: keep CF/Iran tunnel budgets tight.
         # Sparse-but-nonempty returns immediately; empty gets hydrate + emergency.
-        if not include_hidden and real_n < 55:
+        # Use proxy_n so status/promo text rows don't hide a hollow inventory.
+        if not include_hidden and proxy_n < 55:
             _schedule_bg_maintain(int(user.id), force=True)
-            if real_n <= 0 and curated:
+            if proxy_n <= 0 and curated:
                 try:
                     from app.services.orchestrator import hydrate_share_links_pool_safe
 
@@ -2716,7 +2940,9 @@ async def _serve_subscription_db(
                     )
                     if n:
                         user = await load_user_by_token(db, token) or user
-                        emergency = _emergency_links_from_accounts(user)
+                        emergency = _emergency_links_from_accounts(
+                            user, rank_operator=rank_operator
+                        )
                         if emergency:
                             links = emergency
                         else:
@@ -2739,11 +2965,12 @@ async def _serve_subscription_db(
                             _clean_r.append(s)
                         links = _clean_r
                         real_n = _count_real(links)
+                        proxy_n = _count_proxy(links)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "sub empty-recollect user=%s: %s", uname_safe, exc
                     )
-            elif real_n <= 0:
+            elif proxy_n <= 0:
                 logger.info(
                     "sub empty-bg-only user=%s curated=%s",
                     uname_safe,
@@ -2751,15 +2978,17 @@ async def _serve_subscription_db(
                 )
             else:
                 logger.info(
-                    "sub sparse-bg-only user=%s real_n=%s (no request hydrate)",
+                    "sub sparse-bg-only user=%s proxy_n=%s (no request hydrate)",
                     uname_safe,
-                    real_n,
+                    proxy_n,
                 )
 
         # Last resort: ranked collect empty but DB already has share links
         # (timeout / claims blip). Serve raw account links so apps never get 0.
-        if curated and real_n <= 0 and _user_has_share_links(user):
-            emergency = _emergency_links_from_accounts(user)
+        if curated and proxy_n <= 0 and _user_has_share_links(user):
+            emergency = _emergency_links_from_accounts(
+                user, rank_operator=rank_operator
+            )
             if emergency:
                 logger.warning(
                     "sub emergency-feed user=%s n=%s (collect empty)",
@@ -2768,6 +2997,7 @@ async def _serve_subscription_db(
                 )
                 links = emergency
                 real_n = _count_real(links)
+                proxy_n = _count_proxy(links)
 
         body = _encode_feed(links)
         if not body or real_n <= 0:
@@ -2778,7 +3008,7 @@ async def _serve_subscription_db(
                 real_n,
             )
         elif curated and real_n > 0 and not blocked:
-            _complete = bool(complete and real_n >= 40)
+            _complete = bool(complete and proxy_n >= 40)
             _feed_cache_put(
                 int(user.id),
                 False,

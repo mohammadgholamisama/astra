@@ -26,6 +26,7 @@ from app.api import (
     integration as integration_api,
     panels,
     settings as settings_api,
+    sub_cluster as sub_cluster_api,
     subscription,
     system,
     templates,
@@ -42,6 +43,7 @@ from app.models import site_setting as _site_setting_model  # noqa: F401
 from app.models import user_analytics as _user_analytics_model  # noqa: F401
 from app.models import panel_analytics as _panel_analytics_model  # noqa: F401
 from app.models import worker as _worker_model  # noqa: F401
+from app.models import tunnel_cluster as _tunnel_cluster_model  # noqa: F401
 from app.models.user import PanelAccount, User, UserStatus
 from app.core.config import get_settings
 from app.openapi_fa import OPENAPI_DESC, OPENAPI_TAGS, customize_openapi
@@ -72,6 +74,21 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logger = logging.getLogger("astra")
+
+
+async def _sub_cluster_dns_failover_loop() -> None:
+    """HTTPS /health + TCP, Cloudflare DNS failover every 30s (free DNS API)."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            from app.services import tunnel_cluster as tc
+
+            await tc.tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("tunnel-cluster failover loop failed")
+        await asyncio.sleep(30)
 
 
 async def _auto_retry_errors_loop() -> None:
@@ -988,8 +1005,24 @@ async def _analytics_sample_loop() -> None:
     cycle = 0
     while True:
         try:
-            stats = await analytics_svc.sample_all_users_once()
-            panel_stats = await panel_analytics_svc.sample_all_panels_once()
+            # Panel sample first — cheap and must not wait behind a hung user scan.
+            # A stuck user sampler previously froze panel hour buckets for ~18h.
+            try:
+                panel_stats = await asyncio.wait_for(
+                    panel_analytics_svc.sample_all_panels_once(),
+                    timeout=90.0,
+                )
+            except asyncio.TimeoutError:
+                panel_stats = {"timeout": 1}
+                logger.warning("analytics panel sample timed out")
+            try:
+                stats = await asyncio.wait_for(
+                    analytics_svc.sample_all_users_once(),
+                    timeout=180.0,
+                )
+            except asyncio.TimeoutError:
+                stats = {"timeout": 1}
+                logger.warning("analytics user sample timed out")
             # Keep /api/system online counts fresh for both analytics pages
             if cycle % 2 == 0:
                 try:
@@ -1164,6 +1197,10 @@ async def lifespan(_app: FastAPI):
                 _delayed(_telegram_backup_loop, 120, "tg-backup"),
                 name="astra-telegram-backup",
             ),
+            asyncio.create_task(
+                _sub_cluster_dns_failover_loop(),
+                name="astra-sub-cluster-dns-failover",
+            ),
         ]
         logger.info("astra lifespan: background loops ON (this worker)")
     else:
@@ -1267,6 +1304,73 @@ class SubHostGuardMiddleware(BaseHTTPMiddleware):
         return HTMLResponse(_SUB_HOST_LANDING, status_code=200)
 
 
+class DenyFrameMiddleware(BaseHTTPMiddleware):
+    """Block clickjacking / third-party iframes of the panel UI and API HTML."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        # DENY + CSP: modern browsers honor frame-ancestors; older use XFO.
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+
+def _request_host(request: Request) -> str:
+    return (request.headers.get("host") or "").split(":", 1)[0].strip().lower()
+
+
+def _allowed_panel_hosts() -> set[str]:
+    """Canonical panel hostnames (plus local loopback for health checks)."""
+    out: set[str] = {"localhost", "127.0.0.1", "::1"}
+    panel = (getattr(settings, "ASTRA_PANEL_DOMAIN", None) or "").strip().lower()
+    if panel:
+        out.add(panel)
+        if panel.startswith("www."):
+            out.add(panel[4:])
+        else:
+            out.add(f"www.{panel}")
+    base = (getattr(settings, "PANEL_BASE_URL", None) or "").strip()
+    if base:
+        try:
+            from urllib.parse import urlparse
+
+            h = (urlparse(base).hostname or "").strip().lower()
+            if h:
+                out.add(h)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+class PanelHostAllowMiddleware(BaseHTTPMiddleware):
+    """Reject admin/API traffic whose Host is not the configured panel domain.
+
+    Stops mirror sites that point a foreign domain (or default-SNI) at this
+    origin — X-Frame-Options alone cannot block a reverse-proxy / Host spoof.
+    Subscription host keeps using SubHostGuard separately.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        panel = (getattr(settings, "ASTRA_PANEL_DOMAIN", None) or "").strip().lower()
+        if not panel:
+            return await call_next(request)
+        host = _request_host(request)
+        sub = (getattr(settings, "ASTRA_SUB_DOMAIN", None) or "").strip().lower()
+        # Sub domain is handled by SubHostGuard — don't 403 it here.
+        if sub and host == sub:
+            return await call_next(request)
+        path = request.url.path or "/"
+        # Always allow health on any host (LB probes may use IP).
+        if path == "/health" or path.startswith("/api/public/"):
+            return await call_next(request)
+        allowed = _allowed_panel_hosts()
+        if host in allowed:
+            return await call_next(request)
+        # Foreign Host → hard deny (no SPA, no admin API).
+        return Response(status_code=403, content=b"Forbidden host")
+
+
 class SubSkipGZipMiddleware(GZipMiddleware):
     """v2rayNG / v2rayN / Streisand often read only the first ~16KB of gzip or
     HTTP/2 DATA. Compressing /sub turns a 200-config feed into ~30 visible
@@ -1290,6 +1394,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(SubHostGuardMiddleware)
+app.add_middleware(DenyFrameMiddleware)
+# Outermost: refuse foreign Host mirrors of the panel (not just iframes).
+app.add_middleware(PanelHostAllowMiddleware)
 
 app.include_router(auth.router)
 app.include_router(users.router)
@@ -1309,6 +1416,7 @@ app.include_router(backup.router)
 app.include_router(subscription.router)
 app.include_router(system.router)
 app.include_router(analytics.router)
+app.include_router(sub_cluster_api.router)
 
 # Wrap once so /docs shows Persian summaries without recursion.
 _orig_openapi = app.openapi

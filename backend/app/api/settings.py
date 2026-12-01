@@ -109,6 +109,22 @@ async def put_settings_api(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_SETTINGS", "message": str(exc)},
         ) from exc
+    # Promo/status edits must not leave warm Base64 bodies with old remarks.
+    try:
+        from pathlib import Path
+
+        from app.api.subscription import clear_feed_cache
+
+        clear_feed_cache()
+        tok_dir = Path("/tmp/astra_sub_tok")
+        if tok_dir.is_dir():
+            for p in tok_dir.iterdir():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
     return SiteSettingsOut(**data)
 
 

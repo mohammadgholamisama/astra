@@ -696,13 +696,17 @@ export default function SettingsPage() {
                     <span className="settings-promo-num">۲</span>
                     <div>
                       <strong>تبلیغ دوم</strong>
-                      <p>خط سوم ساب · اگر خالی باشد فقط تبلیغ اول می‌آید</p>
+                      <p>
+                        خط سوم ساب · اگر خالی باشد فقط تبلیغ اول می‌آید ·{" "}
+                        <code dir="ltr">#Time</code> = تاریخ و ساعت شمسی آخرین آپدیت
+                        ساب (مثل ۱۰ آذر ۲۲:۳۰)
+                      </p>
                     </div>
                   </div>
                   <textarea
                     value={promoText2}
                     onChange={(e) => setPromoText2(e.target.value)}
-                    placeholder="کانال ما | @example"
+                    placeholder="قبل اتصال با فیلترشکن خاموش آپدیت بزنید❌ ||آخرین‌بار: #Time"
                     maxLength={200}
                     rows={2}
                     disabled={!promoEnabled}

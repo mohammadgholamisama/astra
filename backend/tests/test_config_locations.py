@@ -167,7 +167,7 @@ def test_remark_appends_flag_after_name():
 
 
 def test_build_config_remark_without_flag():
-    assert build_config_remark(name="u", config_id=1, limit=0) == "#1. ∞ | u"
+    assert build_config_remark(name="u", config_id=1, limit=0) == "#01. ∞ | u"
 
 
 def test_no_flag_when_unmatched():

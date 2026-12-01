@@ -1,0 +1,18 @@
+[Unit]
+Description=Astra sub edge → master LocalForward (:18081 → master:2086)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=AUTOSSH_GATETIME=0
+Environment=AUTOSSH_PORT=0
+Environment=AUTOSSH_POLL=5
+ExecStart=/usr/local/bin/astra-edge-to-master-run
+Restart=always
+RestartSec=3
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

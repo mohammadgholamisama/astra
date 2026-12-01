@@ -85,6 +85,7 @@ func (s *PanelSyncService) SyncPingRanks(ctx context.Context, ranks []models.Fin
 			SampleCount:     sampleN,
 			DeviceCount:     devN,
 			FailDeviceCount: r.FailDeviceCount,
+			OperatorPings:   append([]models.OperatorPing(nil), r.OperatorPings...),
 		}
 		candPacketOK := cand.HasPacketLoss && cand.PacketLossPct >= 0 && cand.PacketLossPct < 100
 		candOK := cand.AvgPing > 0 || cand.DownloadKbps > 0 || cand.UploadKbps > 0 || candPacketOK || cand.StabilityPct > 0 || cand.UptimePct > 0
@@ -97,7 +98,19 @@ func (s *PanelSyncService) SyncPingRanks(ctx context.Context, ranks []models.Fin
 			continue
 		}
 		merged := prev
-		if cand.AvgPing > 0 && (prev.AvgPing <= 0 || cand.AvgPing < prev.AvgPing) {
+		// Weighted average ping by device_count (not min) so multi-device
+		// / multi-operator rows match the ranking Astra applies on sub.
+		if cand.AvgPing > 0 && prev.AvgPing > 0 {
+			w0 := prev.DeviceCount
+			if w0 < 1 {
+				w0 = 1
+			}
+			w1 := cand.DeviceCount
+			if w1 < 1 {
+				w1 = 1
+			}
+			merged.AvgPing = (prev.AvgPing*float64(w0) + cand.AvgPing*float64(w1)) / float64(w0+w1)
+		} else if cand.AvgPing > 0 && prev.AvgPing <= 0 {
 			merged.AvgPing = cand.AvgPing
 		}
 		if cand.DownloadKbps > merged.DownloadKbps {
@@ -130,6 +143,7 @@ func (s *PanelSyncService) SyncPingRanks(ctx context.Context, ranks []models.Fin
 		if cand.Label != "" && merged.Label == "" {
 			merged.Label = cand.Label
 		}
+		merged.OperatorPings = mergeOperatorPings(merged.OperatorPings, cand.OperatorPings)
 		best[key] = merged
 	}
 	if len(best) == 0 {
@@ -178,14 +192,64 @@ func (s *PanelSyncService) SyncSortedConfigs(ctx context.Context, configs []mode
 	ranks := make([]models.FingerprintRank, 0, len(configs))
 	for _, c := range configs {
 		ranks = append(ranks, models.FingerprintRank{
-			Host:      c.Host,
-			Port:      c.Port,
-			MatchHost: c.MatchHost,
-			Label:     c.Remark,
-			AvgPing:   c.AvgPing,
+			Host:          c.Host,
+			Port:          c.Port,
+			MatchHost:     c.MatchHost,
+			Label:         c.Remark,
+			AvgPing:       c.AvgPing,
+			DeviceCount:   c.DeviceCount,
+			OperatorPings: append([]models.OperatorPing(nil), c.OperatorPings...),
 		})
 	}
 	return s.SyncPingRanks(ctx, ranks)
+}
+
+func mergeOperatorPings(a, b []models.OperatorPing) []models.OperatorPing {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	byOp := map[models.Operator]models.OperatorPing{}
+	for _, p := range a {
+		byOp[p.Operator] = p
+	}
+	for _, p := range b {
+		prev, ok := byOp[p.Operator]
+		if !ok {
+			byOp[p.Operator] = p
+			continue
+		}
+		// Prefer a positive sample; if both positive keep the lower ping.
+		if p.HasSample && p.PingMs > 0 {
+			if !prev.HasSample || prev.PingMs <= 0 || p.PingMs < prev.PingMs {
+				byOp[p.Operator] = p
+				continue
+			}
+		}
+		if p.UpdatedAt > prev.UpdatedAt {
+			out := prev
+			out.UpdatedAt = p.UpdatedAt
+			byOp[p.Operator] = out
+		}
+	}
+	out := make([]models.OperatorPing, 0, len(models.AllOperators))
+	for _, op := range models.AllOperators {
+		if p, ok := byOp[op]; ok {
+			out = append(out, p)
+		}
+	}
+	for op, p := range byOp {
+		known := false
+		for _, k := range models.AllOperators {
+			if k == op {
+				known = true
+				break
+			}
+		}
+		if !known {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func truncate(s string, n int) string {

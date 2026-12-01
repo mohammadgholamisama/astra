@@ -460,6 +460,9 @@ func (a *Aggregator) RankedFingerprints(ctx context.Context) ([]models.Fingerpri
 		bestUlByDevice := map[string]float64{}
 		bestLossByDevice := map[string]float64{}
 		failedDevices := map[string]struct{}{}
+		// Per-operator device bests (for Astra ISP-ordered sub feeds)
+		opBestByDevice := map[models.Operator]map[string]float64{}
+		opLatest := map[models.Operator]int64{}
 		var label string
 		var sampleN int
 
@@ -493,6 +496,9 @@ func (a *Aggregator) RankedFingerprints(ctx context.Context) ([]models.Fingerpri
 					if id == "" {
 						id = dev
 					}
+					if rec.UpdatedAt > opLatest[op] {
+						opLatest[op] = rec.UpdatedAt
+					}
 					if !recordSuccess(rec) {
 						if _, ok := bestByDevice[id]; !ok {
 							failedDevices[id] = struct{}{}
@@ -504,6 +510,14 @@ func (a *Aggregator) RankedFingerprints(ctx context.Context) ([]models.Fingerpri
 						ms := float64(rec.PingMs)
 						if prev, ok := bestByDevice[id]; !ok || ms < prev {
 							bestByDevice[id] = ms
+						}
+						byDev := opBestByDevice[op]
+						if byDev == nil {
+							byDev = map[string]float64{}
+							opBestByDevice[op] = byDev
+						}
+						if prev, ok := byDev[id]; !ok || ms < prev {
+							byDev[id] = ms
 						}
 					} else if _, ok := bestByDevice[id]; !ok {
 						// Speed/packet-only success — count device without ping
@@ -570,6 +584,33 @@ func (a *Aggregator) RankedFingerprints(ctx context.Context) ([]models.Fingerpri
 			avgLoss = math.Round((sum/float64(len(bestLossByDevice)))*10) / 10
 			hasLoss = true
 		}
+		opPings := make([]models.OperatorPing, 0, len(models.AllOperators))
+		for _, op := range models.AllOperators {
+			byDev := opBestByDevice[op]
+			opPing := models.OperatorPing{
+				Operator:  op,
+				LabelFA:   op.LabelFA(),
+				PingMs:    -1,
+				UpdatedAt: opLatest[op],
+				HasSample: len(byDev) > 0,
+			}
+			if len(byDev) > 0 {
+				var sum float64
+				var n int
+				for _, ms := range byDev {
+					if ms > 0 {
+						sum += ms
+						n++
+					}
+				}
+				if n > 0 {
+					opPing.PingMs = int64(math.Round(sum / float64(n)))
+					opPing.HasSample = true
+				}
+			}
+			opPings = append(opPings, opPing)
+		}
+
 		out = append(out, models.FingerprintRank{
 			Host:            host,
 			Port:            port,
@@ -583,6 +624,7 @@ func (a *Aggregator) RankedFingerprints(ctx context.Context) ([]models.Fingerpri
 			SampleCount:     sampleN,
 			DeviceCount:     len(bestByDevice),
 			FailDeviceCount: len(failedDevices),
+			OperatorPings:   opPings,
 		})
 	}
 

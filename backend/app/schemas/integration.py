@@ -54,12 +54,12 @@ class IntegrationGroupCreate(BaseModel):
         description="برچسب اختیاری برای فیلتر/اتوماسیون. string؛ حداکثر ۲۰۰ کاراکتر.",
         examples=[""],
     )
-    usage_cost: int | None = Field(
+    usage_cost: float | None = Field(
         default=None,
         ge=0,
         le=1_000_000,
-        description="ضریب/هزینه مصرف اختیاری. integer|null؛ ۰…۱۰۰۰۰۰۰. null = بدون مقدار.",
-        examples=[100],
+        description="ضریب/هزینه مصرف اختیاری. number|null؛ اعشار مجاز؛ ۰…۱۰۰۰۰۰۰. null = بدون مقدار.",
+        examples=[5.5],
     )
     order_kind: Literal["direct", "tunnel", "gaming", "other"] = Field(
         default="other",
@@ -189,7 +189,9 @@ class IntegrationGroupOut(BaseModel):
     description: str | None = Field(default=None, description="توضیح. string|null.")
     is_disabled: bool = Field(default=False, description="غیرفعال بودن. boolean.")
     config_tag: str = Field(default="", description="برچسب. string ≤200.")
-    usage_cost: int | None = Field(default=None, description="هزینه مصرف. integer|null.")
+    usage_cost: float | None = Field(
+        default=None, description="هزینه مصرف. number|null (اعشار مجاز)."
+    )
     order_kind: str = Field(default="other", description="direct|tunnel|gaming|other.")
     notices: list[str] = Field(default_factory=list, description="اعلان‌ها. array[string].")
     category_id: int | None = Field(default=None, description="دسته فروش. integer|null.")

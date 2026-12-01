@@ -1,0 +1,36 @@
+#!/bin/bash
+# Iran edge initiates SSH to foreign master and LocalForwards
+#   edge:127.0.0.1:18081  →  master:127.0.0.1:2086
+# Works when DC firewall blocks inbound SSH from abroad.
+set -euo pipefail
+export AUTOSSH_GATETIME=0
+export AUTOSSH_PORT=0
+export AUTOSSH_POLL=5
+
+KEY=/root/.ssh/astra_edge_to_master
+MASTER="${ASTRA_MASTER_HOST:-31.15.16.12}"
+MASTER_PORT="${ASTRA_MASTER_SSH_PORT:-22}"
+LOCAL_PORT=18081
+REMOTE_TARGET=127.0.0.1
+REMOTE_PORT=2086
+
+if [[ ! -f "$KEY" ]]; then
+  echo "missing $KEY" >&2
+  exit 1
+fi
+
+exec /usr/bin/autossh -M 0 -N \
+  -i "$KEY" \
+  -p "$MASTER_PORT" \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=4 \
+  -o ConnectTimeout=20 \
+  -o TCPKeepAlive=yes \
+  -o StrictHostKeyChecking=accept-new \
+  -o UserKnownHostsFile=/root/.ssh/known_hosts \
+  -o BatchMode=yes \
+  -o IPQoS=throughput \
+  -o Compression=no \
+  -L "127.0.0.1:${LOCAL_PORT}:${REMOTE_TARGET}:${REMOTE_PORT}" \
+  "root@${MASTER}"

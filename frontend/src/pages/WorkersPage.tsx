@@ -72,7 +72,7 @@ function WorkerPanelPicker({
   selected: number[];
   onChange: (ids: number[]) => void;
   disabled?: boolean;
-  /** When set, panels owned by other workers show as taken (exclusive). */
+  /** When set, panels owned by other workers are locked (grey, not addable). */
   currentWorkerId?: number | null;
   ownership?: Record<number, PanelOwner>;
 }) {
@@ -82,19 +82,25 @@ function WorkerPanelPicker({
     () => panels.filter((p) => p.is_active !== false),
     [panels]
   );
+  function isLockedToOther(panelId: number): PanelOwner | null {
+    if (!ownership) return null;
+    const owner = ownership[panelId];
+    if (!owner) return null;
+    // Create-worker modal: any owned panel is locked.
+    if (currentWorkerId == null) return owner;
+    if (owner.id !== currentWorkerId) return owner;
+    return null;
+  }
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const list = [...activePanels].sort((a, b) => {
       const aOn = selectedSet.has(a.id) ? 0 : 1;
       const bOn = selectedSet.has(b.id) ? 0 : 1;
       if (aOn !== bOn) return aOn - bOn;
-      const aOther =
-        ownership?.[a.id] && ownership[a.id].id !== currentWorkerId ? 1 : 2;
-      const bOther =
-        ownership?.[b.id] && ownership[b.id].id !== currentWorkerId ? 1 : 2;
-      if (!selectedSet.has(a.id) && !selectedSet.has(b.id) && aOther !== bOther) {
-        return aOther - bOther;
-      }
+      // Locked (on another worker) go last.
+      const aLock = isLockedToOther(a.id) ? 1 : 0;
+      const bLock = isLockedToOther(b.id) ? 1 : 0;
+      if (aLock !== bLock) return aLock - bLock;
       return a.name.localeCompare(b.name, "fa");
     });
     if (!needle) return list;
@@ -106,19 +112,20 @@ function WorkerPanelPicker({
         (ownership?.[p.id]?.name || "").toLowerCase().includes(needle)
     );
   }, [activePanels, q, selectedSet, ownership, currentWorkerId]);
-  const allIds = filtered.map((p) => p.id);
+  // Select-all only toggles panels this worker can own (not locked elsewhere).
+  const selectableIds = filtered
+    .filter((p) => !isLockedToOther(p.id))
+    .map((p) => p.id);
   const allOn =
-    allIds.length > 0 && allIds.every((id) => selectedSet.has(id));
+    selectableIds.length > 0 &&
+    selectableIds.every((id) => selectedSet.has(id));
   const selectedPanels = activePanels.filter((p) => selectedSet.has(p.id));
   const takenElsewhere = useMemo(() => {
-    if (!ownership || !currentWorkerId) return 0;
-    return activePanels.filter((p) => {
-      const o = ownership[p.id];
-      return o && o.id !== currentWorkerId && !selectedSet.has(p.id);
-    }).length;
-  }, [activePanels, ownership, currentWorkerId, selectedSet]);
+    return activePanels.filter((p) => isLockedToOther(p.id)).length;
+  }, [activePanels, ownership, currentWorkerId]);
 
   function toggle(id: number) {
+    if (isLockedToOther(id)) return;
     if (selectedSet.has(id)) onChange(selected.filter((x) => x !== id));
     else onChange([...selected, id]);
   }
@@ -141,12 +148,16 @@ function WorkerPanelPicker({
           <button
             type="button"
             className="worker-panel-link-btn"
-            disabled={disabled || allIds.length === 0}
+            disabled={disabled || selectableIds.length === 0}
             onClick={() => {
               if (allOn) {
-                onChange(selected.filter((id) => !allIds.includes(id)));
+                onChange(
+                  selected.filter((id) => !selectableIds.includes(id))
+                );
               } else {
-                onChange(Array.from(new Set([...selected, ...allIds])));
+                onChange(
+                  Array.from(new Set([...selected, ...selectableIds]))
+                );
               }
             }}
           >
@@ -163,18 +174,19 @@ function WorkerPanelPicker({
             </button>
           )}
           <span className="worker-panel-count">
-            {toFaDigits(selected.length)} از {toFaDigits(activePanels.length)}
+            {toFaDigits(selected.length)} از{" "}
+            {toFaDigits(activePanels.length - takenElsewhere)} آزاد
             {takenElsewhere > 0
-              ? ` · ${toFaDigits(takenElsewhere)} روی ورکر دیگر`
+              ? ` · ${toFaDigits(takenElsewhere)} قفل روی ورکر دیگر`
               : ""}
           </span>
         </div>
       </div>
 
-      {currentWorkerId != null && (
+      {(currentWorkerId != null || takenElsewhere > 0) && (
         <p className="worker-panel-hint muted">
-          هر پنل فقط روی یک ورکر است. اگر پنلی روی ورکر دیگر باشد، با انتخاب اینجا
-          از آنجا برداشته می‌شود.
+          هر پنل فقط روی یک ورکر است. پنل‌های تخصیص‌شده به ورکر دیگر خاکستری و
+          قفل‌اند — برای جابه‌جایی اول از ورکر قبلی بردارید.
         </p>
       )}
 
@@ -202,44 +214,38 @@ function WorkerPanelPicker({
         ) : (
           filtered.map((p) => {
             const on = selectedSet.has(p.id);
-            const owner = ownership?.[p.id];
-            const other =
-              owner &&
-              currentWorkerId != null &&
-              owner.id !== currentWorkerId &&
-              !on
-                ? owner
-                : null;
-            const moving =
-              owner &&
-              currentWorkerId != null &&
-              owner.id !== currentWorkerId &&
-              on
-                ? owner
-                : null;
+            const lockedOwner = isLockedToOther(p.id);
+            const locked = Boolean(lockedOwner);
+            const rowDisabled = Boolean(disabled || locked);
             return (
               <label
                 key={p.id}
                 role="listitem"
                 className={`worker-panel-row${on ? " on" : ""}${
-                  other ? " taken" : ""
-                }${moving ? " moving" : ""}${disabled ? " is-disabled" : ""}`}
+                  locked ? " taken is-disabled" : ""
+                }${disabled && !locked ? " is-disabled" : ""}`}
                 title={
-                  other
-                    ? `الان روی «${other.name}» — با انتخاب به این ورکر منتقل می‌شود`
-                    : moving
-                      ? `با ذخیره از «${moving.name}» برداشته می‌شود`
-                      : undefined
+                  lockedOwner
+                    ? `روی «${lockedOwner.name}» است — اینجا قابل افزودن نیست`
+                    : undefined
                 }
+                onClick={(e) => {
+                  if (locked) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
+                }}
               >
                 <input
                   type="checkbox"
-                  checked={on}
-                  disabled={disabled}
+                  checked={on && !locked}
+                  disabled={rowDisabled}
                   onChange={() => toggle(p.id)}
                 />
                 <span className="worker-panel-check" aria-hidden>
-                  {on ? <Check size={13} strokeWidth={2.5} /> : null}
+                  {on && !locked ? (
+                    <Check size={13} strokeWidth={2.5} />
+                  ) : null}
                 </span>
                 <span className="worker-panel-row-body">
                   <b>{p.name}</b>
@@ -247,14 +253,9 @@ function WorkerPanelPicker({
                     {p.type}
                   </span>
                 </span>
-                {other ? (
+                {lockedOwner ? (
                   <span className="worker-panel-owner">
-                    روی {other.name}
-                  </span>
-                ) : null}
-                {moving ? (
-                  <span className="worker-panel-owner moving-badge">
-                    انتقال از {moving.name}
+                    روی {lockedOwner.name}
                   </span>
                 ) : null}
               </label>
@@ -544,9 +545,31 @@ export default function WorkersPage() {
         method: "PUT",
         body: JSON.stringify({ panel_ids }),
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["workers"] });
+    onSuccess: (res) => {
+      const assigned = new Set(res.panel_ids || []);
+      qc.setQueryData<WorkerNode[] | undefined>(["workers"], (prev) => {
+        if (!prev) return prev;
+        return prev.map((w) => {
+          if (w.id === res.id) return { ...w, ...res };
+          // Exclusive assign — strip panels that moved onto this worker.
+          const panels = (w.panels || []).filter((p) => !assigned.has(p.id));
+          const panel_ids = (w.panel_ids || []).filter((id) => !assigned.has(id));
+          return { ...w, panels, panel_ids };
+        });
+      });
+      void qc.invalidateQueries({ queryKey: ["workers"] });
       setAssignWorker(null);
+      setWorkerPanelIds([]);
+      setWorkerActionMsg({
+        type: "ok",
+        text: `تخصیص ذخیره شد — ${toFaDigits(res.panel_ids?.length || 0)} پنل`,
+      });
+    },
+    onError: (e) => {
+      setWorkerActionMsg({
+        type: "err",
+        text: e instanceof Error ? e.message : "ذخیره تخصیص ناموفق",
+      });
     },
   });
 

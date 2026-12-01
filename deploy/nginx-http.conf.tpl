@@ -80,6 +80,18 @@ server {
     }
 
     location / {
+        # Block third-party iframe embeds of the panel SPA.
+        add_header X-Frame-Options "DENY" always;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
         try_files $uri $uri/ /index.html;
     }
+}
+
+# Unknown Host must never serve the panel (mirror-domain lock).
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    location / { return 444; }
 }

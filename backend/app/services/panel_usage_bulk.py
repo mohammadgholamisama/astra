@@ -82,7 +82,7 @@ def _as_int(raw: object) -> int | None:
 
 
 def parse_user_used_traffic(data: dict[str, Any]) -> int:
-    """Same rule as live get_usage: no_reset plans use the real consumed total."""
+    """Same rule as live get_usage: current period ``used_traffic`` (renew→0)."""
     from app.adapters.marzban import parse_panel_used_bytes
 
     return parse_panel_used_bytes(data)

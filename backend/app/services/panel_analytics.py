@@ -374,13 +374,16 @@ async def apply_panel_raw_sample(
     # Absurd jump vs elapsed time → adopt new baseline; never paint lifetime
     # into hour buckets (that made «مصرف کل ۲۴س» flat multi-TB bars).
     max_natural = max(30 * 1024 * 1024, int(dt * (500_000_000 / 8)))
+    chart_h = _hour_ts(now)
     if delta > max_natural:
         state.last_raw_total = raw
         state.last_sample_at = now
-        chart_h = _hour_ts(now)
-        if int(getattr(state, "period_hour_ts", 0) or 0) != chart_h:
-            state.period_hour_ts = chart_h
-            state.period_hour_raw = raw
+        # Always re-seed hour mark — a stale mark already on this hour
+        # would otherwise dump multi-TB into «این ساعت» via live − mark.
+        state.period_hour_ts = chart_h
+        state.period_hour_raw = raw
+        if int(getattr(state, "period_day_raw", 0) or 0) > raw > 0:
+            state.period_day_raw = raw
         return
     rate_bps = (delta * 8.0) / dt_rate if delta > 0 else 0.0
     active = delta >= _ONLINE_MIN_BYTES
@@ -401,7 +404,6 @@ async def apply_panel_raw_sample(
     state.last_sample_at = now
     # Keep chart-hour watermark aligned with the sample cursor so overview
     # never re-seeds mid-hour to the full lifetime total.
-    chart_h = _hour_ts(now)
     if int(getattr(state, "period_hour_ts", 0) or 0) != chart_h:
         state.period_hour_ts = chart_h
         state.period_hour_raw = raw - delta if delta > 0 else raw
@@ -1930,6 +1932,18 @@ async def live_usage_period_totals(
     for (pid,) in (await db.execute(select(Panel.id))).all():
         panel_ids.add(int(pid))
 
+    now_ts = int(now.timestamp())
+    # ~500Mbps sustained — anything larger is a stale-mark dump, not traffic.
+    _MAX_BPS = 500_000_000 / 8.0
+    max_hour_bytes = max(
+        30 * 1024 * 1024,
+        int(max(1, now_ts - chart_hour) * _MAX_BPS),
+    )
+    max_day_bytes = max(
+        max_hour_bytes,
+        int(max(1, now_ts - day) * _MAX_BPS),
+    )
+
     for pid in panel_ids:
         live = int(live_totals.get(pid, 0))
         live_w = int(weighted_totals.get(pid, 0))
@@ -1948,6 +1962,8 @@ async def live_usage_period_totals(
         )
         if st is not None and mark_h_ts == chart_hour and mark_h_raw > live > 0:
             mark_h_raw = live
+        if st is not None and mark_d_ts == day and mark_d_raw > live > 0:
+            mark_d_raw = live
         h, new_h_ts, new_h_raw = _period_from_live_mark(
             live,
             mark_ts=mark_h_ts,
@@ -1962,8 +1978,20 @@ async def live_usage_period_totals(
             period_ts=day,
             bucket=0,
         )
+        # Stale watermark on the current period → reseed instead of TB spikes.
+        reseated = False
+        if h > max_hour_bytes:
+            h = 0
+            new_h_ts = chart_hour
+            new_h_raw = live
+            reseated = True
+        if d > max_day_bytes:
+            d = max(h, 0)
+            new_d_ts = day
+            new_d_raw = max(0, live - d)
+            reseated = True
         d = max(d, h)
-        if persist and st is not None:
+        if st is not None and (persist or reseated):
             st.period_hour_ts = new_h_ts
             st.period_hour_raw = new_h_raw
             st.period_day_ts = new_d_ts
@@ -1978,7 +2006,7 @@ async def live_usage_period_totals(
         total_hour_w += h_w
         total_day_w += d_w
 
-    if marks_touched and persist:
+    if marks_touched:
         try:
             await db.commit()
         except Exception:  # noqa: BLE001

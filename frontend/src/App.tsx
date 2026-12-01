@@ -1,4 +1,5 @@
 import { Navigate, Route, Routes } from "react-router-dom";
+import ClusterPage from "./pages/ClusterPage";
 import { useAuth } from "./store/auth";
 import Layout from "./components/Layout";
 import LoginPage from "./pages/LoginPage";
@@ -45,6 +46,7 @@ export default function App() {
         <Route path="config-lookup" element={<ConfigLookupPage />} />
         <Route path="backup" element={<BackupPage />} />
         <Route path="workers" element={<WorkersPage />} />
+        <Route path="cluster" element={<ClusterPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />

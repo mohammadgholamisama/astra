@@ -45,11 +45,40 @@ ORDER_SAMPLE_NOTE = "نمونه ترتیب کانفیگ — حذف دستی نک
 _lock = threading.RLock()
 # (host, port, match_host) → sort index (0-based)
 _order_idx: dict[tuple[str, int, str], int] = {}
+# (host, port, match_host) → last multi-device avg ping (ms); missing = unscored
+_ping_avg: dict[tuple[str, int, str], float] = {}
+# Per-ISP maps from ping-hub operator_pings (mci / irancell / rightel)
+_operator_ping: dict[str, dict[tuple[str, int, str], float]] = {}
+_operator_order_idx: dict[str, dict[tuple[str, int, str], int]] = {}
 _loaded = False
+_op_maps_ver: int = -1
+_REDIS_OP_BLOB_KEY = b"astra:op_ping_maps:blob"
+_REDIS_OP_VER_KEY = b"astra:op_ping_maps:ver"
+_KNOWN_PING_OPS = frozenset({"mci", "irancell", "rightel"})
+# Minimum scored fingerprints before an ISP map is trusted for /sub
+_OP_MAP_MIN_SCORED = 3
 
 
 def _fp_key(host: str, port: int, match_host: str = "") -> tuple[str, int, str]:
     return (host, int(port), match_host or "")
+
+
+def _fp_key_str(key: tuple[str, int, str]) -> str:
+    return f"{key[0]}|{int(key[1])}|{key[2] or ''}"
+
+
+def _parse_fp_key_str(raw: str) -> tuple[str, int, str] | None:
+    parts = str(raw or "").split("|", 2)
+    if len(parts) != 3:
+        return None
+    try:
+        port = int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    host = (parts[0] or "").strip().lower()
+    if not host or port < 1 or port > 65535:
+        return None
+    return (host, port, (parts[2] or "").strip().lower())
 
 
 def _sni_core(match_host: str) -> str:
@@ -104,6 +133,7 @@ def _find_sample(
 
 def apply_cache(rows: list[ConfigLinkOrder]) -> None:
     next_map: dict[tuple[str, int, str], int] = {}
+    next_ping: dict[tuple[str, int, str], float] = {}
     ordered = sorted(rows, key=lambda r: (int(r.sort_order or 0), int(r.id or 0)))
     for i, row in enumerate(ordered):
         try:
@@ -119,9 +149,17 @@ def apply_cache(rows: list[ConfigLinkOrder]) -> None:
         if key in next_map:
             continue
         next_map[key] = i
+        try:
+            avg = getattr(row, "avg_ping", None)
+            avg_f = float(avg) if avg is not None else None
+        except (TypeError, ValueError):
+            avg_f = None
+        if avg_f is not None and avg_f >= 0:
+            next_ping[key] = avg_f
     with _lock:
-        global _order_idx, _loaded
+        global _order_idx, _ping_avg, _loaded
         _order_idx = next_map
+        _ping_avg = next_ping
         _loaded = True
 
 
@@ -137,33 +175,233 @@ def order_index_map() -> dict[tuple[str, int, str], int]:
         return dict(_order_idx)
 
 
+def is_manual_order_locked() -> bool:
+    """Admin locked drag-order — app tests must not rewrite sub arrangement."""
+    try:
+        from app.services.site_settings import get_config_order_manual
+
+        return bool(get_config_order_manual())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def to_ping_operator(raw: str | None) -> str | None:
-    """Normalize ISP/operator label for ping-based sub ordering."""
+    """Normalize ISP/operator label for ping-based sub ordering.
+
+    Only ``mci`` / ``irancell`` / ``rightel`` produce a dedicated map.
+    ``other`` / empty / unknown → ``None`` (global averages).
+    """
     text = " ".join(str(raw or "").split()).strip().lower()
-    if not text:
+    if not text or text in ("other", "unknown", "global", "-"):
         return None
-    return text[:64]
+    aliases = {
+        "همراه اول": "mci",
+        "همراه‌اول": "mci",
+        "mci": "mci",
+        "hamrah": "mci",
+        "hamrahaval": "mci",
+        "ایرانسل": "irancell",
+        "iranell": "irancell",
+        "irancell": "irancell",
+        "mtn": "irancell",
+        "رایتل": "rightel",
+        "rightel": "rightel",
+        "ritele": "rightel",
+    }
+    mapped = aliases.get(text, text)
+    if mapped in _KNOWN_PING_OPS:
+        return mapped
+    return None
+
+
+def _op_map_ready(op: str) -> bool:
+    """True when this ISP has enough scored fingerprints to drive /sub."""
+    with _lock:
+        ping_map = _operator_ping.get(op) or {}
+        order_map = _operator_order_idx.get(op) or {}
+    scored = sum(1 for v in ping_map.values() if v is not None and float(v) > 0)
+    if scored >= _OP_MAP_MIN_SCORED:
+        return True
+    return len(order_map) >= _OP_MAP_MIN_SCORED
 
 
 def has_operator_order_map(operator: str | None) -> bool:
-    """True when a per-ISP ping rank map is loaded.
+    """True when a per-ISP ping rank map is loaded for this operator."""
+    _pull_operator_maps_from_redis()
+    op = to_ping_operator(operator)
+    if not op:
+        return False
+    return _op_map_ready(op)
 
-    Global config-order cache is ISP-agnostic; until per-operator maps are
-    wired, always fall back to category-slot arrangement.
-    """
-    _ = operator
-    return False
+
+def _publish_operator_maps() -> None:
+    """Share per-ISP ping/order maps with sibling uvicorn workers via Redis."""
+    global _op_maps_ver
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        if client is None:
+            return
+        with _lock:
+            blob = {
+                "ping": {
+                    op: {_fp_key_str(k): float(v) for k, v in (mp or {}).items()}
+                    for op, mp in _operator_ping.items()
+                },
+                "order": {
+                    op: {_fp_key_str(k): int(v) for k, v in (mp or {}).items()}
+                    for op, mp in _operator_order_idx.items()
+                },
+            }
+        import json
+
+        payload = json.dumps(blob, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        pipe = client.pipeline(transaction=False)
+        pipe.set(_REDIS_OP_BLOB_KEY, payload)
+        pipe.incr(_REDIS_OP_VER_KEY)
+        results = pipe.execute()
+        ver = int(results[1] or 0)
+        with _lock:
+            _op_maps_ver = ver
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("op ping maps redis publish failed: %s", exc)
+
+
+def _pull_operator_maps_from_redis() -> None:
+    """Adopt newer per-ISP maps published by another worker (or after restart)."""
+    global _op_maps_ver, _operator_ping, _operator_order_idx
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        if client is None:
+            return
+        raw_ver = client.get(_REDIS_OP_VER_KEY)
+        ver = int(raw_ver or 0)
+        with _lock:
+            if _op_maps_ver >= 0 and ver == _op_maps_ver:
+                return
+        raw = client.get(_REDIS_OP_BLOB_KEY)
+        if not raw:
+            with _lock:
+                _op_maps_ver = ver
+            return
+        import json
+
+        if isinstance(raw, (bytes, bytearray)):
+            data = json.loads(raw.decode("utf-8", errors="ignore"))
+        else:
+            data = json.loads(str(raw))
+        ping_in = data.get("ping") if isinstance(data, dict) else None
+        order_in = data.get("order") if isinstance(data, dict) else None
+        next_ping: dict[str, dict[tuple[str, int, str], float]] = {}
+        next_order: dict[str, dict[tuple[str, int, str], int]] = {}
+        if isinstance(ping_in, dict):
+            for op_raw, mp in ping_in.items():
+                op = to_ping_operator(str(op_raw))
+                if not op or not isinstance(mp, dict):
+                    continue
+                bucket: dict[tuple[str, int, str], float] = {}
+                for k_raw, v in mp.items():
+                    key = _parse_fp_key_str(str(k_raw))
+                    if key is None:
+                        continue
+                    try:
+                        avg = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if avg > 0:
+                        bucket[key] = avg
+                if bucket:
+                    next_ping[op] = bucket
+        if isinstance(order_in, dict):
+            for op_raw, mp in order_in.items():
+                op = to_ping_operator(str(op_raw))
+                if not op or not isinstance(mp, dict):
+                    continue
+                bucket_o: dict[tuple[str, int, str], int] = {}
+                for k_raw, v in mp.items():
+                    key = _parse_fp_key_str(str(k_raw))
+                    if key is None:
+                        continue
+                    try:
+                        bucket_o[key] = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                if bucket_o:
+                    next_order[op] = bucket_o
+        with _lock:
+            _operator_ping = next_ping
+            _operator_order_idx = next_order
+            _op_maps_ver = ver
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("op ping maps redis pull failed: %s", exc)
+
+
+def _apply_operator_maps(
+    ping_maps: dict[str, dict[tuple[str, int, str], float]],
+    order_maps: dict[str, dict[tuple[str, int, str], int]],
+) -> None:
+    with _lock:
+        global _operator_ping, _operator_order_idx
+        _operator_ping = {
+            op: dict(mp) for op, mp in ping_maps.items() if op in _KNOWN_PING_OPS
+        }
+        _operator_order_idx = {
+            op: dict(mp) for op, mp in order_maps.items() if op in _KNOWN_PING_OPS
+        }
+    _publish_operator_maps()
+
+
+def _resolve_order_key(
+    host: str,
+    port: int,
+    match: str,
+    remark: str = "",
+    *,
+    operator: str | None = None,
+) -> tuple[str, int, str] | None:
+    """Best matching fingerprint key present in the order/ping caches."""
+    op = to_ping_operator(operator)
+    with _lock:
+        op_ping = _operator_ping.get(op or "") if op else None
+        op_order = _operator_order_idx.get(op or "") if op else None
+
+        def _hit(key: tuple[str, int, str]) -> bool:
+            if op and (
+                (op_order is not None and key in op_order)
+                or (op_ping is not None and key in op_ping)
+            ):
+                return True
+            return key in _order_idx or key in _ping_avg
+
+        if remark:
+            ob_key = _fp_key(
+                host, port, f"{match}|ob|{remark}" if match else f"|ob|{remark}"
+            )
+            if _hit(ob_key):
+                return ob_key
+        exact = _fp_key(host, port, match)
+        if _hit(exact):
+            return exact
+        if match:
+            general = _fp_key(host, port, "")
+            if _hit(general):
+                return general
+        return None
 
 
 def link_order_index(link: str, *, operator: str | None = None) -> int:
-    """Sort rank for a share link; large number if not in the global list.
+    """Sort rank for a share link; large number if not in the list.
 
-    Match priority:
-      1) Astra outbound slot host:port:sni|ob|remark
-      2) exact host:port:match_host
-      3) host:port with empty match_host
+    When ``operator`` has a loaded ISP map, that map's index wins; otherwise
+    the global (multi-device) config-order index is used.
     """
-    _ = operator
+    _pull_operator_maps_from_redis()
+    op = to_ping_operator(operator)
     ep = extract_link_endpoint(link)
     if not ep:
         return 10**6
@@ -174,22 +412,56 @@ def link_order_index(link: str, *, operator: str | None = None) -> int:
     if not norm:
         return 10**6
     host, port, match = norm
-    with _lock:
-        if remark:
-            ob_key = _fp_key(
-                host, port, f"{match}|ob|{remark}" if match else f"|ob|{remark}"
-            )
-            hit = _order_idx.get(ob_key)
-            if hit is not None:
-                return hit
-        exact = _order_idx.get(_fp_key(host, port, match))
-        if exact is not None:
-            return exact
-        if match:
-            general = _order_idx.get(_fp_key(host, port, ""))
-            if general is not None:
-                return general
+    key = _resolve_order_key(host, port, match, remark or "", operator=op)
+    if key is None:
         return 10**6
+    with _lock:
+        if op:
+            op_map = _operator_order_idx.get(op) or {}
+            if key in op_map:
+                return int(op_map[key])
+        return int(_order_idx.get(key, 10**6))
+
+
+def link_avg_ping(link: str, *, operator: str | None = None) -> float:
+    """Average ping (ms) for a share link; ``-1`` if unscored.
+
+    With ``operator`` set to mci/irancell/rightel, prefer that ISP's samples
+    from ping-hub. Falls back to the multi-device global average.
+    """
+    _pull_operator_maps_from_redis()
+    op = to_ping_operator(operator)
+    ep = extract_link_endpoint(link)
+    if not ep:
+        return -1.0
+    host, port = ep
+    match = extract_link_match_host(link) or ""
+    remark = extract_link_remark_key(link)
+    norm = try_normalize_endpoint(host, port, match)
+    if not norm:
+        return -1.0
+    host, port, match = norm
+    key = _resolve_order_key(host, port, match, remark or "", operator=op)
+    if key is None:
+        return -1.0
+    with _lock:
+        if op:
+            op_ping = (_operator_ping.get(op) or {}).get(key)
+            if op_ping is not None:
+                try:
+                    v = float(op_ping)
+                    if v > 0:
+                        return v
+                except (TypeError, ValueError):
+                    pass
+        avg = _ping_avg.get(key)
+    if avg is None:
+        return -1.0
+    try:
+        v = float(avg)
+    except (TypeError, ValueError):
+        return -1.0
+    return v if v >= 0 else -1.0
 
 
 def _normalize_label(raw: str | None) -> str | None:
@@ -351,7 +623,7 @@ def _ingest_link(
     protocol: str | None = None,
     distinct_remark: bool = False,
     category_name: str | None = None,
-    usage_cost: int | None = None,
+    usage_cost: float | None = None,
 ) -> None:
     raw = (link or "").strip()
     if not raw:
@@ -401,17 +673,25 @@ def _ingest_link(
     if not entry.get("protocol") and (protocol or proto):
         entry["protocol"] = protocol or proto
     cat = (category_name or "").strip() or None
-    if cat and not entry.get("category_name"):
-        entry["category_name"] = cat
+    if cat:
+        prev_cat = (entry.get("category_name") or "").strip() or None
+        # Prefer a real order_kind over «other» / empty when the same
+        # fingerprint appears in multiple groups.
+        if not prev_cat or (prev_cat == "other" and cat != "other"):
+            entry["category_name"] = cat
     if usage_cost is not None:
         try:
-            cost_i = int(usage_cost)
+            cost_f = float(usage_cost)
         except (TypeError, ValueError):
-            cost_i = None
-        if cost_i is not None and cost_i >= 0:
+            cost_f = None
+        if cost_f is not None and cost_f == cost_f and cost_f >= 0:
             prev = entry.get("usage_cost")
-            if prev is None or cost_i < int(prev):
-                entry["usage_cost"] = cost_i
+            try:
+                prev_f = float(prev) if prev is not None else None
+            except (TypeError, ValueError):
+                prev_f = None
+            if prev_f is None or cost_f < prev_f:
+                entry["usage_cost"] = round(cost_f, 4)
 
 
 def _endpoint_meta(host: str, port: int, match_host: str) -> dict[str, Any]:
@@ -468,7 +748,7 @@ def _item_out(
         display = source_remark
     cost_raw = s.get("usage_cost")
     try:
-        cost_out = int(cost_raw) if cost_raw is not None else None
+        cost_out = round(float(cost_raw), 4) if cost_raw is not None else None
     except (TypeError, ValueError):
         cost_out = None
     cat_out = (str(s.get("category_name") or "").strip() or None)
@@ -518,9 +798,9 @@ async def _sample_fingerprints(db: AsyncSession) -> dict[tuple[str, int, str], d
     groups_by_id = {int(g.id): g for g in (user.groups or []) if getattr(g, "id", None)}
     tag_by_gid: dict[int, str] = {}
     tag_by_panel: dict[int, str] = {}
-    cost_by_gid: dict[int, int] = {}
+    cost_by_gid: dict[int, float] = {}
     cat_by_gid: dict[int, str] = {}
-    cost_by_panel: dict[int, int] = {}
+    cost_by_panel: dict[int, float] = {}
     cat_by_panel: dict[int, str] = {}
     try:
         from app.models.group import Group, GroupPanel
@@ -547,7 +827,7 @@ async def _sample_fingerprints(db: AsyncSession) -> dict[tuple[str, int, str], d
                 pass
             try:
                 if cost is not None:
-                    cost_by_gid[gid_i] = int(cost)
+                    cost_by_gid[gid_i] = round(float(cost), 4)
             except (TypeError, ValueError):
                 pass
             cat_by_gid[gid_i] = normalize_order_kind(order_kind)
@@ -580,7 +860,7 @@ async def _sample_fingerprints(db: AsyncSession) -> dict[tuple[str, int, str], d
         group_name = ""
         group_tag = ""
         category_name: str | None = None
-        usage_cost: int | None = None
+        usage_cost: float | None = None
         if gid is not None:
             gid_i = int(gid)
             if gid_i in groups_by_id:
@@ -718,6 +998,7 @@ async def list_workspace(db: AsyncSession) -> ConfigOrderWorkspaceOut:
         sample_ready=bool(samples),
         total_sample_links=len(samples),
         ordered_count=len(saved),
+        manual_lock=is_manual_order_locked(),
     )
 
 
@@ -729,6 +1010,9 @@ async def apply_ping_rank(
 
     App / hub ping tests only change sort order. Subscription visibility is
     manual (config-order hide toggles) — failed ping must not remove from sub.
+
+    When ``manual_lock`` is on, scores are stored for display but the saved
+    drag order is left untouched (subs keep admin arrangement).
 
     One-shot: clear leftover auto-hides from older hub builds that wrongly
     hid dead pings (flag file under data/).
@@ -746,10 +1030,13 @@ async def apply_ping_rank(
     # Never call set_hidden(True) here. One-shot undo of old auto-hide damage.
     await clear_stale_ping_auto_hides_once(db)
 
+    locked = is_manual_order_locked()
+
     workspace = await list_workspace(db)
     current = list(workspace.items)
 
     score: dict[tuple[str, int, str], float] = {}
+    score_weight: dict[tuple[str, int, str], int] = {}
     downloads: dict[tuple[str, int, str], float] = {}
     uploads: dict[tuple[str, int, str], float] = {}
     packet_loss: dict[tuple[str, int, str], float] = {}
@@ -758,6 +1045,10 @@ async def apply_ping_rank(
     uptimes: dict[tuple[str, int, str], float] = {}
     devices: dict[tuple[str, int, str], int] = {}
     labels: dict[tuple[str, int, str], str] = {}
+    # Per-ISP ping averages from hub operator_pings
+    op_scores: dict[str, dict[tuple[str, int, str], float]] = {
+        op: {} for op in _KNOWN_PING_OPS
+    }
     # host:port → best exact key (fallback when match_host differs app↔panel)
     by_host_port: dict[tuple[str, int], tuple[str, int, str]] = {}
 
@@ -836,17 +1127,23 @@ async def apply_ping_rank(
         if not (avg > 0 or speed_ok or packet_ok or stab_ok or up_ok):
             continue
 
+        w = max(int(dcount or 0), 1)
         if avg > 0:
-            if key not in score or avg < score[key]:
+            if key not in score or float(score.get(key) or 0) <= 0:
                 score[key] = avg
-                devices[key] = max(dcount, 1)
-            elif dcount > devices.get(key, 0):
-                devices[key] = dcount
+                score_weight[key] = w
+            else:
+                # Weighted average across devices / operators (not min-ping).
+                w0 = max(int(score_weight.get(key) or 1), 1)
+                score[key] = (float(score[key]) * w0 + avg * w) / float(w0 + w)
+                score_weight[key] = w0 + w
+            devices[key] = max(devices.get(key, 0), w)
         else:
             # Speed/packet-only success (no ping) — keep in score for ordering
             if key not in score:
                 score[key] = 0.0
-            devices[key] = max(devices.get(key, 0), max(dcount, 1))
+                score_weight[key] = w
+            devices[key] = max(devices.get(key, 0), w)
         if dl > 0 and dl > downloads.get(key, 0):
             downloads[key] = dl
         if ul > 0 and ul > uploads.get(key, 0):
@@ -871,6 +1168,7 @@ async def apply_ping_rank(
         empty_key = _fp_key(key[0], key[1], "")
         if empty_key not in score:
             score[empty_key] = score[key]
+            score_weight[empty_key] = score_weight.get(key, 1)
             devices[empty_key] = devices.get(key, 1)
             if key in downloads:
                 downloads[empty_key] = downloads[key]
@@ -885,6 +1183,38 @@ async def apply_ping_rank(
             if key in uptimes:
                 uptimes[empty_key] = uptimes[key]
         _remember_hp(key)
+
+        # Per-operator samples (irancell / mci / rightel) for ISP-ordered subs
+        op_raw = raw.get("operator_pings") or raw.get("operators") or []
+        if isinstance(op_raw, list):
+            for item in op_raw:
+                if not isinstance(item, dict):
+                    continue
+                op = to_ping_operator(
+                    str(item.get("operator") or item.get("op") or "")
+                )
+                if not op:
+                    continue
+                try:
+                    ping = float(
+                        item.get("ping_ms")
+                        if item.get("ping_ms") is not None
+                        else item.get("avg_ping")
+                        if item.get("avg_ping") is not None
+                        else -1
+                    )
+                except (TypeError, ValueError):
+                    ping = -1.0
+                has = bool(item.get("has_sample", ping > 0))
+                if not has or ping <= 0:
+                    continue
+                bucket = op_scores.setdefault(op, {})
+                prev = bucket.get(key)
+                if prev is None or ping < prev:
+                    bucket[key] = ping
+                empty_op = _fp_key(key[0], key[1], "")
+                if empty_op not in bucket:
+                    bucket[empty_op] = ping
 
     if not current:
         return await list_workspace(db)
@@ -910,67 +1240,177 @@ async def apply_ping_rank(
             existing = -1.0
         return existing if existing > 0 else 1e18
 
-    # All fingerprints fill order_kind slots — ping only ranks inside a slot.
-    arranged = arrange_by_category_slots(
-        current,
-        avg_of=_avg,
-        label_of=lambda it: it.label
-        or labels.get(_sk(it), "")
-        or labels.get(_fp_key(it.host, int(it.port), it.match_host or ""), "")
-        or "",
-        device_of=lambda it: devices.get(_sk(it), getattr(it, "device_count", None) or 1),
-        download_of=lambda it: downloads.get(_sk(it), 0),
-        upload_of=lambda it: uploads.get(_sk(it), 0),
-        packet_of=lambda it: packet_loss.get(_sk(it), 101.0),
-        jitter_of=lambda it: jitters.get(_sk(it), -1.0),
-        stability_of=lambda it: stabilities.get(_sk(it), -1.0),
-        uptime_of=lambda it: uptimes.get(_sk(it), -1.0),
-        # Only group.order_kind (exposed as category_name on workspace items)
-        category_of=lambda it: getattr(it, "category_name", None) or "",
-        cost_of=lambda it: getattr(it, "usage_cost", None),
-    )
-    ordered = list(arranged)
-
-    payload: list[ConfigOrderItemIn] = []
-    for it in ordered:
-        key = _sk(it)
-        label = it.label or labels.get(key) or labels.get(
-            _fp_key(it.host, int(it.port), it.match_host or ""), None
-        )
-        payload.append(
-            ConfigOrderItemIn(
-                host=it.host,
-                port=int(it.port),
-                match_host=it.match_host or "",
-                label=label,
-            )
-        )
-
     scored_n = sum(1 for it in current if _sk(it) in score)
-    logger.info(
-        "apply_ping_rank scored=%s total=%s (order_kind slots, no hide)",
-        scored_n,
-        len(payload),
-    )
-    await save_order(db, payload)
 
-    result = await db.execute(select(ConfigLinkOrder))
-    rows = list(result.scalars().all())
-    for row in rows:
-        try:
-            key = _fp_key(
+    if locked:
+        # Keep admin drag order; only refresh stored averages for the UI/sub.
+        result = await db.execute(select(ConfigLinkOrder))
+        rows = list(result.scalars().all())
+        for row in rows:
+            try:
+                key = _fp_key(
+                    normalize_host(row.host),
+                    int(row.port),
+                    normalize_match_host(row.match_host or ""),
+                )
+            except (ValueError, TypeError):
+                continue
+            hit = key if key in score else _resolve_key(
                 normalize_host(row.host),
                 int(row.port),
                 normalize_match_host(row.match_host or ""),
             )
-        except (ValueError, TypeError):
-            continue
-        if key in score:
-            row.avg_ping = float(score[key])
-            row.device_count = int(devices.get(key) or 1)
-    await db.commit()
-    await refresh_cache(db)
-    workspace = await list_workspace(db)
+            if hit is None or hit not in score:
+                continue
+            row.avg_ping = float(score[hit])
+            row.device_count = int(devices.get(hit) or 1)
+        await db.commit()
+        await refresh_cache(db)
+        logger.info(
+            "apply_ping_rank manual_lock=1 scored=%s (order unchanged)",
+            scored_n,
+        )
+        workspace = await list_workspace(db)
+    else:
+        # All fingerprints fill order_kind slots — ping only ranks inside a slot.
+        arranged = arrange_by_category_slots(
+            current,
+            avg_of=_avg,
+            label_of=lambda it: it.label
+            or labels.get(_sk(it), "")
+            or labels.get(_fp_key(it.host, int(it.port), it.match_host or ""), "")
+            or "",
+            device_of=lambda it: devices.get(
+                _sk(it), getattr(it, "device_count", None) or 1
+            ),
+            download_of=lambda it: downloads.get(_sk(it), 0),
+            upload_of=lambda it: uploads.get(_sk(it), 0),
+            packet_of=lambda it: packet_loss.get(_sk(it), 101.0),
+            jitter_of=lambda it: jitters.get(_sk(it), -1.0),
+            stability_of=lambda it: stabilities.get(_sk(it), -1.0),
+            uptime_of=lambda it: uptimes.get(_sk(it), -1.0),
+            # Only group.order_kind (exposed as category_name on workspace items)
+            category_of=lambda it: getattr(it, "category_name", None) or "",
+            cost_of=lambda it: getattr(it, "usage_cost", None),
+        )
+        ordered = list(arranged)
+
+        payload: list[ConfigOrderItemIn] = []
+        for it in ordered:
+            key = _sk(it)
+            label = it.label or labels.get(key) or labels.get(
+                _fp_key(it.host, int(it.port), it.match_host or ""), None
+            )
+            payload.append(
+                ConfigOrderItemIn(
+                    host=it.host,
+                    port=int(it.port),
+                    match_host=it.match_host or "",
+                    label=label,
+                )
+            )
+
+        logger.info(
+            "apply_ping_rank scored=%s total=%s (order_kind slots, no hide)",
+            scored_n,
+            len(payload),
+        )
+        await save_order(db, payload)
+
+        result = await db.execute(select(ConfigLinkOrder))
+        rows = list(result.scalars().all())
+        for row in rows:
+            try:
+                key = _fp_key(
+                    normalize_host(row.host),
+                    int(row.port),
+                    normalize_match_host(row.match_host or ""),
+                )
+            except (ValueError, TypeError):
+                continue
+            if key in score:
+                row.avg_ping = float(score[key])
+                row.device_count = int(devices.get(key) or 1)
+        await db.commit()
+        await refresh_cache(db)
+        workspace = await list_workspace(db)
+
+    # Build / refresh per-ISP order maps (even when manual_lock keeps drag order).
+    # Used by /sub so Irancell vs MCI get different rankings inside category slots.
+    try:
+        op_order_maps: dict[str, dict[tuple[str, int, str], int]] = {}
+        ws_items = list(workspace.items)
+
+        def _item_key(it: ConfigOrderItemOut) -> tuple[str, int, str]:
+            try:
+                return _fp_key(
+                    normalize_host(it.host),
+                    int(it.port),
+                    normalize_match_host(it.match_host or ""),
+                )
+            except (ValueError, TypeError):
+                return _fp_key(str(it.host or ""), int(it.port or 0), it.match_host or "")
+
+        for op, op_score in op_scores.items():
+            if not op_score:
+                continue
+            scored_op = sum(1 for v in op_score.values() if v and float(v) > 0)
+            if scored_op < _OP_MAP_MIN_SCORED:
+                continue
+
+            def _op_avg(
+                it: ConfigOrderItemOut, _score: dict = op_score
+            ) -> float:
+                key = _item_key(it)
+                if key in _score and float(_score[key]) > 0:
+                    return float(_score[key])
+                empty = _fp_key(key[0], key[1], "")
+                if empty in _score and float(_score[empty]) > 0:
+                    return float(_score[empty])
+                return 1e18
+
+            arranged_op = arrange_by_category_slots(
+                ws_items,
+                avg_of=_op_avg,
+                label_of=lambda it: it.label or "",
+                category_of=lambda it: getattr(it, "category_name", None) or "",
+                cost_of=lambda it: getattr(it, "usage_cost", None),
+            )
+            idx_map: dict[tuple[str, int, str], int] = {}
+            for i, it in enumerate(arranged_op):
+                key = _item_key(it)
+                if key not in idx_map:
+                    idx_map[key] = i
+            op_order_maps[op] = idx_map
+
+        # Keep previous maps for operators missing from this cycle (partial hub push)
+        with _lock:
+            merged_ping = {
+                op: dict(mp) for op, mp in _operator_ping.items() if op in _KNOWN_PING_OPS
+            }
+            merged_order = {
+                op: dict(mp)
+                for op, mp in _operator_order_idx.items()
+                if op in _KNOWN_PING_OPS
+            }
+        for op, mp in op_scores.items():
+            if mp:
+                merged_ping[op] = dict(mp)
+        for op, mp in op_order_maps.items():
+            if mp:
+                merged_order[op] = dict(mp)
+        _apply_operator_maps(merged_ping, merged_order)
+        logger.info(
+            "apply_ping_rank op_maps=%s scored_ops=%s",
+            {
+                op: len(mp)
+                for op, mp in merged_order.items()
+            },
+            {op: len(mp) for op, mp in merged_ping.items()},
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("per-operator ping maps failed after ping-rank")
+
     # Panel analytics: attribute this test cycle to each panel
     try:
         from app.services.panel_analytics import record_ping_rank_for_panels
@@ -1036,12 +1476,17 @@ async def seed_order_kind_from_folders_once(db: AsyncSession) -> int:
 
 
 async def relayout_order_from_stored(db: AsyncSession) -> int:
-    """Re-apply 20/35×cost/9 layout for ALL fingerprints via group.order_kind/cost.
+    """Re-apply 20/50/9 layout for ALL fingerprints via group.order_kind/cost.
 
     Ping only ranks inside a slot — missing ping no longer pushes a config
     out of its مستقیم/تانل/گیمینگ window.
+    Skipped while manual-lock is on so admin drag order stays frozen.
     """
     from app.services.ping_category_order import arrange_by_category_slots
+
+    if is_manual_order_locked():
+        logger.info("relayout_order_from_stored skipped (manual_lock)")
+        return 0
 
     try:
         workspace = await list_workspace(db)
@@ -1157,7 +1602,36 @@ async def save_order(db: AsyncSession, items: list[ConfigOrderItemIn]) -> Config
 
     Invalid fingerprints are skipped (never abort the whole reorder) so one
     odd host cannot block saving the rest — order still applies to all subs.
+    Preserves existing avg_ping / device_count so a drag-save does not wipe
+    multi-device scores needed for auto sub ranking.
     """
+    # Snapshot scores before wipe
+    prev_meta: dict[tuple[str, int, str], tuple[float | None, int | None]] = {}
+    try:
+        old_rows = list((await db.execute(select(ConfigLinkOrder))).scalars().all())
+        for row in old_rows:
+            try:
+                key = _fp_key(
+                    normalize_host(row.host),
+                    int(row.port),
+                    normalize_match_host(row.match_host or ""),
+                )
+            except (ValueError, TypeError):
+                continue
+            avg = getattr(row, "avg_ping", None)
+            dcount = getattr(row, "device_count", None)
+            try:
+                avg_f = float(avg) if avg is not None else None
+            except (TypeError, ValueError):
+                avg_f = None
+            try:
+                d_i = int(dcount) if dcount is not None else None
+            except (TypeError, ValueError):
+                d_i = None
+            prev_meta[key] = (avg_f, d_i)
+    except Exception:  # noqa: BLE001
+        logger.debug("save_order prev ping snapshot failed", exc_info=True)
+
     await db.execute(delete(ConfigLinkOrder))
     await db.flush()
 
@@ -1180,6 +1654,7 @@ async def save_order(db: AsyncSession, items: list[ConfigOrderItemIn]) -> Config
         if key in seen:
             continue
         seen.add(key)
+        meta = prev_meta.get(key) or (None, None)
         db.add(
             ConfigLinkOrder(
                 host=host,
@@ -1187,6 +1662,8 @@ async def save_order(db: AsyncSession, items: list[ConfigOrderItemIn]) -> Config
                 match_host=match,
                 sort_order=saved,
                 label=_normalize_label(raw.label),
+                avg_ping=meta[0],
+                device_count=meta[1],
             )
         )
         saved += 1

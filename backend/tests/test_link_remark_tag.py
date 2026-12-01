@@ -66,4 +66,4 @@ def test_user_coefficient_x1_2_not_sliced_like_old_24():
     )
     assert "باضریبx1.2]" in remark
     assert "باضریبx1 50G" not in remark
-    assert remark.startswith("#99.")
+    assert remark.startswith("#99.")  # 2-digit pad; 99 stays 99

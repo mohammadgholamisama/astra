@@ -696,6 +696,60 @@ def _migrate_group_config_hide_nullable_group_id(connection: Connection) -> list
     return changed
 
 
+def _migrate_group_usage_cost_float(connection: Connection) -> list[str]:
+    """Allow decimal usage_cost on groups (INTEGER → DOUBLE PRECISION)."""
+    changed: list[str] = []
+    inspector = inspect(connection)
+    if "groups" not in set(inspector.get_table_names()):
+        return changed
+    cols = {c["name"]: c for c in inspector.get_columns("groups")}
+    col = cols.get("usage_cost")
+    if not col:
+        return changed
+    dialect = connection.dialect.name
+    typ = col.get("type")
+    type_name = (getattr(typ, "__visit_name__", None) or type(typ).__name__ or "").lower()
+    compiled = ""
+    try:
+        compiled = str(typ).lower() if typ is not None else ""
+    except Exception:  # noqa: BLE001
+        compiled = type_name
+    already_float = any(
+        x in compiled or x in type_name
+        for x in ("float", "double", "real", "numeric", "decimal")
+    )
+    if already_float:
+        return changed
+    if dialect == "postgresql":
+        try:
+            udt = connection.execute(
+                text(
+                    """
+                    SELECT udt_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'groups'
+                      AND column_name = 'usage_cost'
+                    """
+                )
+            ).scalar()
+            if udt and str(udt).lower() in ("float4", "float8", "numeric"):
+                return changed
+            connection.execute(
+                text(
+                    'ALTER TABLE "groups" '
+                    "ALTER COLUMN usage_cost TYPE DOUBLE PRECISION "
+                    "USING usage_cost::double precision"
+                )
+            )
+            changed.append("groups.usage_cost.float")
+            logger.info("Migrated groups.usage_cost to DOUBLE PRECISION")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not migrate groups.usage_cost to float: %s", exc)
+    # SQLite affinity is flexible — leave as-is
+    return changed
+
+
 def _migrate_group_config_tag_widen(connection: Connection) -> list[str]:
     """Widen groups.config_tag from VARCHAR(24) → VARCHAR(200) (UI no longer truncates).
 
@@ -955,12 +1009,13 @@ def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     mig3 = _migrate_group_config_hide_match_host(connection)
     mig4 = _migrate_group_config_hide_nullable_group_id(connection)
     mig5 = _migrate_group_config_tag_widen(connection)
+    mig7 = _migrate_group_usage_cost_float(connection)
     added_idx = _add_missing_indexes(connection)
     perf_idx = _ensure_dashboard_perf_indexes(connection)
     return {
         "added_columns": added_cols,
         "added_indexes": added_idx + perf_idx,
-        "migrations": mig6 + mig_lrr + mig_pref + mig + mig2 + mig3 + mig4 + mig5,
+        "migrations": mig6 + mig_lrr + mig_pref + mig + mig2 + mig3 + mig4 + mig5 + mig7,
     }
 
 

@@ -3,10 +3,17 @@ const API_BASE = import.meta.env.VITE_API_BASE || "";
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(status: number, message: string, code?: string) {
+  retryAfter?: number;
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    retryAfter?: number
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -16,7 +23,11 @@ function authHeaders(): HeadersInit {
 }
 
 /** Parse FastAPI `detail` (string | object | validation array). */
-function parseApiDetail(body: unknown): { message: string; code?: string } {
+function parseApiDetail(body: unknown): {
+  message: string;
+  code?: string;
+  retryAfter?: number;
+} {
   if (!body || typeof body !== "object") {
     return { message: "خطای ناشناخته" };
   }
@@ -34,10 +45,18 @@ function parseApiDetail(body: unknown): { message: string; code?: string } {
     return { message: parts.filter(Boolean).join("؛ ") || "داده نامعتبر است" };
   }
   if (detail && typeof detail === "object") {
-    const d = detail as { message?: unknown; msg?: unknown; code?: unknown };
+    const d = detail as {
+      message?: unknown;
+      msg?: unknown;
+      code?: unknown;
+      retry_after?: unknown;
+    };
     const message = String(d.message || d.msg || "خطای درخواست");
     const code = d.code != null ? String(d.code) : undefined;
-    return { message, code };
+    let retryAfter: number | undefined;
+    const ra = Number(d.retry_after);
+    if (Number.isFinite(ra) && ra > 0) retryAfter = Math.floor(ra);
+    return { message, code, retryAfter };
   }
   return { message: "خطای درخواست" };
 }
@@ -81,11 +100,13 @@ export async function api<T>(
   if (!res.ok) {
     let message = res.statusText || "خطای درخواست";
     let code: string | undefined;
+    let retryAfter: number | undefined;
     try {
       const j = await res.json();
       const parsed = parseApiDetail(j);
       message = parsed.message;
       code = parsed.code;
+      retryAfter = parsed.retryAfter;
     } catch {
       if (res.status === 502 || res.status === 504) {
         message = "پاسخ از سرور نرسید (تایم‌اوت) — دوباره تلاش کنید";
@@ -105,7 +126,7 @@ export async function api<T>(
         window.location.assign("/login");
       }
     }
-    throw new ApiError(res.status, message, code);
+    throw new ApiError(res.status, message, code, retryAfter);
   }
   if (res.status === 204) return undefined as T;
   return res.json();
@@ -120,7 +141,31 @@ export async function login(username: string, password: string) {
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body,
   });
-  if (!res.ok) throw new ApiError(res.status, "نام کاربری یا رمز اشتباه است");
+  if (!res.ok) {
+    let message = "نام کاربری یا رمز عبور اشتباه است";
+    let code: string | undefined;
+    let retryAfter: number | undefined;
+    try {
+      const j = await res.json();
+      const parsed = parseApiDetail(j);
+      if (parsed.message) message = parsed.message;
+      code = parsed.code;
+      retryAfter = parsed.retryAfter;
+    } catch {
+      /* ignore */
+    }
+    const hdr = Number(res.headers.get("Retry-After") || 0);
+    if (!retryAfter && Number.isFinite(hdr) && hdr > 0) {
+      retryAfter = Math.floor(hdr);
+    }
+    if (res.status === 429) {
+      message =
+        message ||
+        "ورود موقتاً قفل شده — چند دقیقه دیگر دوباره تلاش کنید";
+      code = code || "LOGIN_LOCKED";
+    }
+    throw new ApiError(res.status, message, code, retryAfter);
+  }
   return res.json() as Promise<{ access_token: string; token_type: string }>;
 }
 

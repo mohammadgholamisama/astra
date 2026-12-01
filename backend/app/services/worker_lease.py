@@ -21,9 +21,11 @@ logger = logging.getLogger("astra.worker.lease")
 # 18s absorbs a heavy cold-sweep gap without false revoke churn, still
 # fails over in <18s if the worker is genuinely gone. Failback needs 2
 # consecutive healthy observations.
-_HB_STALE_SEC = 18.0
-_LEASE_TTL_SEC = 30.0
-_FAILBACK_STREAK = 2
+# 25s absorbs a slow worker cold-sweep without false revoke; still fails over
+# quickly if the agent is genuinely gone. Failback on first healthy HB.
+_HB_STALE_SEC = 25.0
+_LEASE_TTL_SEC = 35.0
+_FAILBACK_STREAK = 1
 # Large/slow remotes — spread evenly across online workers when a 2nd node joins.
 _HEAVY_PANEL_IDS = frozenset({3, 4, 5, 17, 25, 39, 60, 62, 63})
 
@@ -198,6 +200,45 @@ def _set_lease(
         pass
 
 
+def pin_admin_assign(worker_id: int, panel_ids: set[int], *, ttl_sec: int = 120) -> None:
+    """Pin admin sticky assign so rebalance won't bounce leases for a short window."""
+    wid = int(worker_id)
+    try:
+        from app.core.redis_cache import get_redis
+
+        r = get_redis()
+    except Exception:  # noqa: BLE001
+        r = None
+    for pid in panel_ids:
+        pid_i = int(pid)
+        _set_lease(pid_i, wid, preferred=wid, ttl=float(ttl_sec))
+        if r is None:
+            continue
+        try:
+            r.set(
+                f"astra:assign-pin:{pid_i}",
+                str(wid).encode(),
+                ex=max(30, int(ttl_sec)),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _admin_pin_worker(panel_id: int) -> int | None:
+    try:
+        from app.core.redis_cache import get_redis
+
+        r = get_redis()
+        if r is None:
+            return None
+        raw = r.get(f"astra:assign-pin:{int(panel_id)}")
+        if not raw:
+            return None
+        return int(raw)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def refresh_leases_for_worker(worker_id: int) -> None:
     """Extend TTL for all panels currently leased to this worker."""
     wid = int(worker_id)
@@ -330,13 +371,40 @@ async def rebalance_once() -> dict[str, int]:
             heavy_load = _heavy_load_from(list(panels), healthy)
 
             moves: list[tuple[int, int | None, int | None]] = []  # pid, old, new
+            # Admin sticky: preferred holders get a longer HB grace before failover
+            # so a slow agent doesn't bounce panels off the assigned worker.
+            _PREF_GRACE_SEC = _HB_STALE_SEC * 2.5
             for pid, cur_wid, pref in panels:
                 pid = int(pid)
                 cur = int(cur_wid) if cur_wid else None
                 preferred = int(pref) if pref else None
                 cur_fresh = bool(cur and cur in healthy)
 
+                pin_w = _admin_pin_worker(pid)
+                if pin_w and pin_w in active_ids and cur != pin_w:
+                    # Honor fresh admin assign pin — move lease onto pinned worker.
+                    stats["failback"] += 1
+                    moves.append((pid, cur, pin_w))
+                    if cur and cur in load:
+                        load[cur] = max(0, load[cur] - 1)
+                    load[pin_w] = load.get(pin_w, 0) + 1
+                    if pid in _HEAVY_PANEL_IDS:
+                        if cur and cur in heavy_load:
+                            heavy_load[cur] = max(0, heavy_load[cur] - 1)
+                        heavy_load[pin_w] = heavy_load.get(pin_w, 0) + 1
+                    continue
+                if pin_w and cur == pin_w:
+                    # Don't revoke off a freshly admin-pinned lease.
+                    _set_lease(pid, cur, preferred=preferred or pin_w)
+                    continue
+
                 if cur and not cur_fresh:
+                    # Keep admin-assigned lease through brief HB gaps.
+                    if preferred and cur == preferred and cur in active_ids:
+                        age = last_heartbeat_age(cur)
+                        if age is not None and age <= _PREF_GRACE_SEC:
+                            _set_lease(pid, cur, preferred=preferred)
+                            continue
                     # Failover — revoke and reassign.
                     stats["revoked"] += 1
                     new_w = _pick_worker(
@@ -365,7 +433,7 @@ async def rebalance_once() -> dict[str, int]:
                     and int(_OK_STREAK.get(preferred, 0) or 0) >= _FAILBACK_STREAK
                     and cur != preferred
                 ):
-                    # Failback to preferred after 2 consecutive healthy HBs.
+                    # Failback to preferred after healthy HB(s).
                     stats["failback"] += 1
                     moves.append((pid, cur, preferred))
                     if cur and cur in load:
