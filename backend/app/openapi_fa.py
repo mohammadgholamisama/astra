@@ -930,6 +930,23 @@ _OPS: dict[tuple[str, str], tuple[str, str]] = {
         "اگر سرویس بالا باشد `{status: ok}` می‌دهد؛ بدون احراز هویت.",
     ),
     # ── Integration v1 ─────────────────────────────────────
+    ("get", "/api/v1/group-categories"): (
+        "دسته‌بندی گروه‌ها با لیست گروه داخل هر دسته — مناسب فروشگاه",
+        "\n\n".join(
+            [
+                "**کجا:** سایت/فروشگاه بیرونی با `X-Api-Key` برای نمایش پلن‌ها به‌صورت دسته‌بندی‌شده.",
+                "**عملکرد دقیق:** همه دسته‌های فروش را برمی‌گرداند؛ داخل هر دسته آرایهٔ `groups` "
+                "(نام، توضیح، هزینه، وضعیت و …) هست. گروه‌های بدون دسته در انتهای لیست با "
+                "`id: null` و نام «بدون دسته» می‌آیند.",
+                "**query:** `include_disabled` bool (پیش‌فرض true) · "
+                "`include_uncategorized` bool (پیش‌فرض true) · "
+                "`include_empty` bool (پیش‌فرض true).",
+                "**پاسخ هر دسته:** `id` int|null · `name` string · `sort_order` int · "
+                "`groups_count` int · `groups[]` با `id`/`name`/`description`/`is_disabled`/"
+                "`usage_cost`/`order_kind`/`notices`/`sort_order`/`panels_count`.",
+            ]
+        ),
+    ),
     ("get", "/api/v1/groups"): (
         "استعلام همه گروه‌های فروش (API خارجی) — لیست پلن‌ها با پنل‌های وصل",
         "\n\n".join(

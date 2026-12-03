@@ -7,7 +7,6 @@ from app.core.config import get_settings
 from app.core.database import get_db, pool_status
 from app.core.security import decode_token
 from app.models.admin import Admin
-from app.models.user import User
 from app.services import update_ops
 from app.services.host_metrics import collect_host_metrics
 from app.services.version_info import get_version
@@ -55,7 +54,7 @@ async def system_stats(
     """Dashboard stats — live DB aggregates (no stale cache)."""
     import time as _time
 
-    from sqlalchemy import case, text
+    from sqlalchemy import text
 
     from app.core.database import AsyncSessionLocal
 
@@ -78,19 +77,34 @@ async def system_stats(
         await get_current_admin(request, token, db)
 
         # One round-trip for users + panels + groups (keeps dashboard snappy).
+        # Active = still usable now (status active AND not past expire).
+        # Traffic / top users use «effective» usage: min(used, limit) when
+        # limited, so inflated lifetime leftovers cannot skew the board.
         agg = (
             await db.execute(
                 text(
                     """
                     SELECT
                       (SELECT count(*) FROM users) AS users_total,
-                      (SELECT count(*) FROM users WHERE status = 'active') AS users_active,
+                      (SELECT count(*) FROM users
+                         WHERE status = 'active'
+                           AND (expire IS NULL OR expire = 0 OR expire > :now_ts)
+                      ) AS users_active,
                       (SELECT count(*) FROM users
                          WHERE status = 'expired'
                             OR (expire IS NOT NULL AND expire > 0 AND expire <= :now_ts)
                       ) AS users_expired,
                       (SELECT count(*) FROM users WHERE status = 'limited') AS users_limited,
-                      (SELECT coalesce(sum(used_traffic), 0) FROM users) AS traffic,
+                      (SELECT count(*) FROM users WHERE status = 'on_hold') AS users_on_hold,
+                      (SELECT coalesce(sum(
+                          CASE
+                            WHEN coalesce(data_limit, 0) > 0
+                                 AND coalesce(used_traffic, 0) > data_limit
+                              THEN data_limit
+                            ELSE coalesce(used_traffic, 0)
+                          END
+                        ), 0) FROM users) AS traffic,
+                      (SELECT coalesce(sum(coalesce(used_traffic, 0)), 0) FROM users) AS traffic_raw,
                       (SELECT count(*) FROM panels) AS panels_total,
                       (SELECT count(*) FROM panels WHERE is_active IS TRUE) AS panels_active,
                       (SELECT count(*) FROM groups) AS groups_total
@@ -125,40 +139,41 @@ async def system_stats(
             )
         ).mappings().first() or {}
 
+        # Rank by the same effective usage the UI shows (not raw inflated meters).
         top_rows = (
             await db.execute(
-                select(
-                    User.username,
-                    User.display_name,
-                    User.used_traffic,
-                    User.data_limit,
-                    User.status,
-                    User.expire,
+                text(
+                    """
+                    SELECT
+                      username,
+                      display_name,
+                      used_traffic,
+                      data_limit,
+                      status,
+                      expire,
+                      CASE
+                        WHEN coalesce(data_limit, 0) > 0
+                             AND coalesce(used_traffic, 0) > data_limit
+                          THEN data_limit
+                        ELSE coalesce(used_traffic, 0)
+                      END AS effective_used
+                    FROM users
+                    WHERE coalesce(used_traffic, 0) > 0
+                    ORDER BY effective_used DESC, used_traffic DESC, id ASC
+                    LIMIT 10
+                    """
                 )
-                .where(User.used_traffic > 0)
-                .order_by(User.used_traffic.desc())
-                .limit(8)
             )
-        ).all()
+        ).mappings().all()
         top_users = [
             {
-                "username": r.username,
-                "display_name": r.display_name,
-                # Dashboard card is "current usage" for quick admin scan.
-                # When a user is over-limit, cap shown usage at quota so stale/
-                # legacy inflated counters do not dominate this leaderboard.
-                "used_traffic": int(
-                    min(
-                        int(r.used_traffic or 0),
-                        int(r.data_limit or 0),
-                    )
-                    if int(r.data_limit or 0) > 0
-                    else int(r.used_traffic or 0)
-                ),
-                "raw_used_traffic": int(r.used_traffic or 0),
-                "data_limit": int(r.data_limit or 0),
-                "status": getattr(r.status, "value", r.status),
-                "expire": int(r.expire or 0) if r.expire else 0,
+                "username": r["username"],
+                "display_name": r["display_name"],
+                "used_traffic": int(r["effective_used"] or 0),
+                "raw_used_traffic": int(r["used_traffic"] or 0),
+                "data_limit": int(r["data_limit"] or 0),
+                "status": str(r["status"] or ""),
+                "expire": int(r["expire"] or 0) if r["expire"] else 0,
             }
             for r in top_rows
         ]
@@ -171,12 +186,14 @@ async def system_stats(
             "users_active": int(agg["users_active"] or 0),
             "users_expired": int(agg["users_expired"] or 0),
             "users_limited": int(agg["users_limited"] or 0),
+            "users_on_hold": int(agg["users_on_hold"] or 0),
             "users_with_errors": int(err_row.get("users_err") or 0),
             "panels_total": int(agg["panels_total"] or 0),
             "panels_active": int(agg["panels_active"] or 0),
             "groups_total": int(agg["groups_total"] or 0),
             "sync_errors": int(err_row.get("sync_err") or 0),
             "total_used_traffic": int(agg["traffic"] or 0),
+            "total_used_traffic_raw": int(agg["traffic_raw"] or 0),
             "top_users": top_users,
             "update_supported": update_ops.available(),
         }

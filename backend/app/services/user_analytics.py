@@ -728,9 +728,13 @@ async def record_usage_deltas(
                     text(
                         f"""
                         UPDATE user_usage_states AS s
-                        SET last_raw_total = s.last_raw_total + v.delta,
+                        SET last_raw_total = LEAST(
+                              coalesce(u.used_traffic, 0),
+                              s.last_raw_total + v.delta
+                            ),
                             last_sample_at = now()
                         FROM (VALUES {values_cur}) AS v(user_id, delta)
+                        JOIN users u ON u.id = v.user_id
                         WHERE s.user_id = v.user_id
                         """
                     )
@@ -767,10 +771,18 @@ async def apply_raw_sample(
     dt_rate = max(1.0, min(600.0, dt))
 
     if raw < prev:
-        # Remote/local reset — resync cursor, don't invent negative usage
-        delta = 0
-    else:
-        delta = raw - prev
+        # Cursor ran ahead of live (weighted rebase / double-count). Snap down
+        # and keep sampling — do NOT freeze hour buckets for days.
+        state.last_raw_total = raw
+        state.last_sample_at = now
+        # Clamp poisoned period marks so «امروز/این ساعت» can move again.
+        if int(getattr(state, "period_hour_raw", 0) or 0) > raw:
+            state.period_hour_raw = raw
+        if int(getattr(state, "period_day_raw", 0) or 0) > raw:
+            state.period_day_raw = raw
+        return
+
+    delta = raw - prev
 
     # Cap ≈ 80Mbps sustained over the gap. Huge jumps used to rebase-and-drop
     # the whole delta (left usage_hour_buckets frozen for days). Now we credit
@@ -1250,9 +1262,8 @@ async def record_sub_fetch(
     debounce_key = (uid, dkey, nkey)
     last = _sub_log_last.get(debounce_key)
     skip_event = last is not None and (now_m - last) < _SUB_LOG_DEBOUNCE
-    if not skip_event:
-        _sub_log_last[debounce_key] = now_m
-    # Cap debounce map
+    # Cap debounce map. Do NOT set the key until commit succeeds — a failed
+    # SubFetchEvent() used to poison the map and skip real events forever.
     if len(_sub_log_last) > 8000:
         oldest = sorted(_sub_log_last.items(), key=lambda kv: kv[1])[:2000]
         for k, _ in oldest:
@@ -1276,10 +1287,10 @@ async def record_sub_fetch(
                         network_key=nkey[:64],
                         device_key=dkey[:64],
                         client_app=(app or "")[:64],
-                        user_agent=ua,
+                        user_agent=(ua or "")[:400],
                         country=country,
-                        operator=op_code[:16],
-                        device_brand=(brand or "")[:64],
+                        operator=(op_code or "other")[:16],
+                        device_brand=(brand or "")[:32] or None,
                         device_model=(model or "")[:96] if model else None,
                         client_os=(os_name or "")[:64] if os_name else None,
                     )
@@ -1296,7 +1307,12 @@ async def record_sub_fetch(
             # Skip junk local network rows (admin preview / loopback proxy)
             if nkey != "local" and ip_ok:
                 net_key = op_code if op_code != "other" else nkey
-                net_label = op_label if op_code != "other" else nkey
+                if op_code != "other":
+                    net_label = op_label
+                elif ":" in (ip or ""):
+                    net_label = "IPv6 / تشخیص‌نشده"
+                else:
+                    net_label = nkey
                 await _upsert_profile(
                     db,
                     uid,
@@ -1342,8 +1358,10 @@ async def record_sub_fetch(
             st = await _get_or_create_state(db, uid)
             st.last_sub_fetch_at = now
             await db.commit()
+            if not skip_event:
+                _sub_log_last[debounce_key] = now_m
     except Exception:  # noqa: BLE001
-        logger.debug("sub fetch log failed user=%s", uid, exc_info=True)
+        logger.warning("sub fetch log failed user=%s", uid, exc_info=True)
 
 
 async def _upsert_profile(
@@ -1692,6 +1710,21 @@ async def build_user_analytics(
         state = await _get_or_create_state(db, uid)
     cursor = int(state.last_raw_total or 0)
     seeded = bool(state.last_sample_at is not None)
+    # Heal cursor-ahead-of-live (blocks pending + hour buckets)
+    if seeded and cursor > live_raw:
+        state.last_raw_total = live_raw
+        if int(getattr(state, "period_hour_raw", 0) or 0) > live_raw:
+            state.period_hour_raw = live_raw
+        if int(getattr(state, "period_day_raw", 0) or 0) > live_raw:
+            state.period_day_raw = live_raw
+        cursor = live_raw
+        try:
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
     pending = _pending_bytes(live=live_raw, cursor=cursor, seeded=seeded)
 
     # Authoritative hour/day from live watermarks
@@ -1714,25 +1747,99 @@ async def build_user_analytics(
     all_buckets = await _hour_rows(db, uid, range_lo, range_hi)
     by_h_obj = {int(b.hour_ts): b for b in all_buckets}
     by_h_raw = {ts: int(b.raw_bytes or 0) for ts, b in by_h_obj.items()}
+    # Historical hour buckets were sometimes inflated (same delta written into
+    # many hours). Scale them down so charts/compare never exceed live usage.
+    bucket_sum = sum(by_h_raw.values())
+    if live_raw > 0 and bucket_sum > int(live_raw * 1.05):
+        scale = float(live_raw) / float(bucket_sum)
+        by_h_raw = {ts: int(raw * scale) for ts, raw in by_h_raw.items()}
+        for ts, b in by_h_obj.items():
+            # Keep object map consistent for hourly series active_seconds
+            try:
+                b.raw_bytes = int(by_h_raw.get(ts, 0))
+            except Exception:  # noqa: BLE001
+                pass
+
+    bucket_hour = _sum_from_map(by_h_raw, hour, hour_end)
+    bucket_day = _sum_from_map(by_h_raw, day, day_end)
+    # Session growth is ground truth while online — period marks go stale when
+    # the cursor runs ahead of live and sampling pauses.
+    session_grown = 0
+    online_since_dt = _as_utc(state.online_since) if state else None
+    if online_since_dt is not None:
+        session_grown = max(
+            0, live_raw - int(getattr(state, "online_raw_at_start", 0) or 0)
+        )
+    session_before_day = 0
+    session_before_hour = 0
+    if session_grown and online_since_dt is not None:
+        os_ts = int(online_since_dt.timestamp())
+        if os_ts < day:
+            session_before_day = _sum_from_map(
+                by_h_raw, _align_down_hour(os_ts), day
+            )
+        if os_ts < hour:
+            session_before_hour = _sum_from_map(
+                by_h_raw, _align_down_hour(os_ts), hour
+            )
+    session_day = (
+        max(0, session_grown - session_before_day) if session_grown else 0
+    )
+    session_hour = (
+        max(0, session_grown - session_before_hour) if session_grown else 0
+    )
+    # Best-of: watermark, hour buckets, unsampled pending, live session slice
+    cur_hour = min(
+        max(int(cur_hour), int(bucket_hour), int(pending), int(session_hour)),
+        live_raw,
+    )
+    cur_day = min(
+        max(int(cur_day), int(bucket_day), int(pending), int(session_day)),
+        live_raw,
+    )
 
     prev_hour = min(_sum_from_map(by_h_raw, hour - 3600, hour), live_raw)
     prev_day = min(_sum_from_map(by_h_raw, day - 86400, day), live_raw)
-    cur_week = min(_sum_from_map(by_h_raw, week, week_end) + pending, live_raw)
-    prev_week = min(_sum_from_map(by_h_raw, week - 7 * 86400, week), live_raw)
-    cur_month = min(
-        _sum_from_map(by_h_raw, month, next_month_ts) + pending, live_raw
+    # Week/month: current = buckets in window + pending/session today residual
+    cur_week = min(
+        max(
+            _sum_from_map(by_h_raw, week, week_end) + pending,
+            int(cur_day),
+        ),
+        live_raw,
     )
-    prev_month_bytes = min(_sum_from_map(by_h_raw, prev_month, month), live_raw)
-    raw_24h = min(_sum_from_map(by_h_raw, hour - 23 * 3600, hour + 3600), live_raw)
+    prev_week = min(
+        _sum_from_map(by_h_raw, week - 7 * 86400, week),
+        max(0, live_raw - cur_week),
+    )
+    cur_month = min(
+        max(
+            _sum_from_map(by_h_raw, month, next_month_ts) + pending,
+            int(cur_day),
+        ),
+        live_raw,
+    )
+    prev_month_bytes = min(
+        _sum_from_map(by_h_raw, prev_month, month),
+        max(0, live_raw - cur_month),
+    )
+    raw_24h = min(
+        max(
+            _sum_from_map(by_h_raw, hour - 23 * 3600, hour + 3600),
+            int(cur_day),
+        ),
+        live_raw,
+    )
 
     # Last 48h series on UTC hour grid (labels converted locally in UI)
     hourly = []
     for i in range(48):
         ts = series_start + i * 3600
         b = by_h_obj.get(ts)
-        raw = int(b.raw_bytes or 0) if b else 0
+        raw = int(by_h_raw.get(ts, 0) or 0)
         if i == 47:
-            raw += pending
+            # Prefer live hour watermark / session slice when sampling lagged
+            raw = max(raw + pending, int(cur_hour or 0))
         act = int(b.active_seconds or 0) if b else 0
         hourly.append(
             {
@@ -1926,7 +2033,7 @@ async def build_user_analytics(
             "lifetime_raw_cursor": cursor,
             "pending_raw": pending,
             "weighted_used": live_raw,
-            "note": "مصرف‌ها با ضریب و مثل صفحه کاربران؛ بازه‌ها با ساعت محلی دستگاه",
+            "note": "کل مصرف از ابتدای ساخت اکانت (نه فقط این ماه)؛ بازه‌ها با ساعت محلی دستگاه",
         },
         "compare": {
             "hour": {

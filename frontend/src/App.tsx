@@ -13,6 +13,8 @@ import PanelAnalyticsPage from "./pages/PanelAnalyticsPage";
 import BackupPage from "./pages/BackupPage";
 import WorkersPage from "./pages/WorkersPage";
 import SettingsPage from "./pages/SettingsPage";
+import DocsAccessPage from "./pages/DocsAccessPage";
+import ApiKeysPage from "./pages/ApiKeysPage";
 import ConfigOrderPage from "./pages/ConfigOrderPage";
 import ConfigLookupPage from "./pages/ConfigLookupPage";
 
@@ -48,6 +50,8 @@ export default function App() {
         <Route path="workers" element={<WorkersPage />} />
         <Route path="cluster" element={<ClusterPage />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route path="api-keys" element={<ApiKeysPage />} />
+        <Route path="docs-access" element={<DocsAccessPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

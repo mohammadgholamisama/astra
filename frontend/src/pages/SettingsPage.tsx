@@ -1,19 +1,17 @@
 import { FormEvent, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cable,
-  KeyRound,
   Link2,
   Megaphone,
-  Plus,
   RotateCcw,
   Save,
   Settings,
   ShieldCheck,
   Sparkles,
-  Trash2,
 } from "lucide-react";
-import { ApiError, ApiKey, api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import { toFaDigits } from "../lib/format";
 
 const DEFAULT_STATUS_LINE = "✨ {username} - {remain} - {expire} ✨";
@@ -126,12 +124,6 @@ export default function SettingsPage() {
   const [newPass2, setNewPass2] = useState("");
   const [passMsg, setPassMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [keyOpen, setKeyOpen] = useState(false);
-  const [keyName, setKeyName] = useState("");
-  const [keyNote, setKeyNote] = useState("");
-  const [createdKey, setCreatedKey] = useState<string | null>(null);
-  const [confirmKey, setConfirmKey] = useState<ApiKey | null>(null);
-
   const { data, isLoading, error } = useQuery({
     queryKey: ["site-settings"],
     queryFn: () => api<SiteSettings>("/api/admin/settings"),
@@ -166,35 +158,6 @@ export default function SettingsPage() {
         type: "err",
         text: ae.message || e.message || "خطا در تغییر تانل ساب",
       });
-    },
-  });
-
-  const { data: apiKeys = [], isLoading: keysLoading } = useQuery({
-    queryKey: ["api-keys"],
-    queryFn: () => api<ApiKey[]>("/api/admin/api-keys"),
-  });
-
-
-  const createKey = useMutation({
-    mutationFn: () =>
-      api<ApiKey>("/api/admin/api-keys", {
-        method: "POST",
-        body: JSON.stringify({ name: keyName, note: keyNote || null }),
-      }),
-    onSuccess: (res) => {
-      qc.invalidateQueries({ queryKey: ["api-keys"] });
-      setCreatedKey(res.key || null);
-      setKeyName("");
-      setKeyNote("");
-      setKeyOpen(false);
-    },
-  });
-
-  const removeKey = useMutation({
-    mutationFn: (id: number) => api(`/api/admin/api-keys/${id}`, { method: "DELETE" }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["api-keys"] });
-      setConfirmKey(null);
     },
   });
 
@@ -350,7 +313,8 @@ export default function SettingsPage() {
         <div>
           <h1 className="page-title">تنظیمات</h1>
           <p className="page-sub">
-            دامنه پنل و ساب، برند، تبلیغات، SSL، کلید API و لینک‌های صفحه اشتراک —
+            دامنه پنل و ساب، برند، تبلیغات، SSL و لینک‌های صفحه اشتراک —
+            کلیدهای API در صفحهٔ جداگانه «کلیدهای API» هستند.
             مدیریت ورکرها در منوی «ورکرها» است
           </p>
         </div>
@@ -819,88 +783,17 @@ export default function SettingsPage() {
           )}
 
 
-          <div className="settings-card settings-card-wide">
+          <div className="settings-card">
             <header className="settings-card-head">
-              <KeyRound size={20} />
+              <Link2 size={20} />
               <div>
                 <h2>کلیدهای API</h2>
-                <p>
-                  برای ربات تلگرام / اسکریپت — هدر{" "}
-                  <code dir="ltr">X-Api-Key</code> · لیست کامل endpointها از منو: مستندات API
-                </p>
+                <p>ساخت و مدیریت کلیدها در صفحهٔ جداگانه است.</p>
               </div>
             </header>
-
-            {createdKey && (
-              <div className="admin-toast ok admin-key-reveal">
-                <div>
-                  <strong>کلید یک‌بار نمایش داده می‌شود — همین الان کپی کنید</strong>
-                  <code dir="ltr" className="admin-key-value">
-                    {createdKey}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(createdKey);
-                  }}
-                >
-                  کپی
-                </button>
-              </div>
-            )}
-
-            <div className="toolbar" style={{ margin: "0 0 12px" }}>
-              <span className="muted">{toFaDigits(apiKeys.length)} کلید</span>
-              <button
-                type="button"
-                className="btn toolbar-primary"
-                onClick={() => setKeyOpen(true)}
-              >
-                <Plus size={16} />
-                ساخت کلید
-              </button>
-            </div>
-
-            {keysLoading ? (
-              <p className="muted">در حال بارگذاری…</p>
-            ) : apiKeys.length === 0 ? (
-              <p className="muted" style={{ margin: 0 }}>
-                هنوز کلیدی ساخته نشده
-              </p>
-            ) : (
-              <div className="groups-list">
-                {apiKeys.map((k) => (
-                  <article key={k.id} className="groups-row">
-                    <div className="groups-row-main">
-                      <div className="groups-row-title">
-                        <b>{k.name}</b>
-                        {k.note ? <span className="groups-row-desc">{k.note}</span> : null}
-                      </div>
-                      <div className="groups-row-meta">
-                        <span className="badge muted" dir="ltr">
-                          {k.key_prefix}…
-                        </span>
-                        <span className={`badge ${k.is_active ? "ok" : "err"}`}>
-                          {k.is_active ? "فعال" : "غیرفعال"}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="groups-row-actions">
-                      <button
-                        type="button"
-                        className="btn danger sm"
-                        onClick={() => setConfirmKey(k)}
-                      >
-                        <Trash2 size={14} />
-                        حذف
-                      </button>
-                    </div>
-                  </article>
-                ))}
-              </div>
-            )}
+            <Link className="btn ghost" to="/api-keys">
+              باز کردن کلیدهای API
+            </Link>
           </div>
 
           <div className="settings-card">
@@ -1043,112 +936,6 @@ export default function SettingsPage() {
             </button>
           </footer>
         </form>
-      )}
-
-      {keyOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => !createKey.isPending && setKeyOpen(false)}
-        >
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <header className="modal-head">
-              <div>
-                <h3>ساخت کلید API</h3>
-                <p className="modal-sub">کلید فقط یک‌بار بعد از ساخت نشان داده می‌شود</p>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setKeyOpen(false)}
-                aria-label="بستن"
-              >
-                ×
-              </button>
-            </header>
-            <form
-              onSubmit={(e: FormEvent) => {
-                e.preventDefault();
-                createKey.mutate();
-              }}
-            >
-              <div className="field">
-                <label>نام</label>
-                <input
-                  required
-                  minLength={2}
-                  value={keyName}
-                  onChange={(e) => setKeyName(e.target.value)}
-                  placeholder="مثلاً ربات تلگرام"
-                />
-              </div>
-              <div className="field">
-                <label>یادداشت (اختیاری)</label>
-                <input value={keyNote} onChange={(e) => setKeyNote(e.target.value)} />
-              </div>
-              {createKey.isError && (
-                <p className="error">{(createKey.error as Error).message}</p>
-              )}
-              <footer className="modal-foot">
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={createKey.isPending}
-                  onClick={() => setKeyOpen(false)}
-                >
-                  انصراف
-                </button>
-                <button className="btn" disabled={createKey.isPending || keyName.trim().length < 2}>
-                  {createKey.isPending ? "…" : "ساخت"}
-                </button>
-              </footer>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {confirmKey && (
-        <div
-          className="modal-backdrop"
-          onClick={() => !removeKey.isPending && setConfirmKey(null)}
-        >
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <header className="modal-head">
-              <div>
-                <h3>حذف کلید</h3>
-                <p className="modal-sub">«{confirmKey.name}» دیگر کار نمی‌کند</p>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setConfirmKey(null)}
-                aria-label="بستن"
-              >
-                ×
-              </button>
-            </header>
-            {removeKey.isError && (
-              <p className="error">{(removeKey.error as Error).message}</p>
-            )}
-            <footer className="modal-foot">
-              <button
-                type="button"
-                className="btn ghost"
-                disabled={removeKey.isPending}
-                onClick={() => setConfirmKey(null)}
-              >
-                انصراف
-              </button>
-              <button
-                type="button"
-                className="btn danger"
-                disabled={removeKey.isPending}
-                onClick={() => removeKey.mutate(confirmKey.id)}
-              >
-                {removeKey.isPending ? "…" : "حذف"}
-              </button>
-            </footer>
-          </div>
-        </div>
       )}
 
     </div>

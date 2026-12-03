@@ -23,6 +23,7 @@ import {
   DEFAULT_CYCLE_MS,
   normalizeCycleMs,
 } from '../utils/cycleInterval';
+import { isAbortError } from '../utils/abortSafe';
 import {
   latencySampleCount,
   latencyTimeoutMs,

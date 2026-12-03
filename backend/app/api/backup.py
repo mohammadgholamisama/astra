@@ -365,8 +365,8 @@ async def restore_backup(
                 detail={
                     "code": "INVALID_FILE",
                     "message": "فقط فایل ZIP / بخش‌های .part خروجی بک‌آپ را آپلود کنید",
-                },
-            )
+            },
+        )
 
     async with _lock:
         with tempfile.TemporaryDirectory(prefix="astra-restore-") as tmp:
@@ -378,16 +378,16 @@ async def restore_backup(
                     safe_name = Path(up.filename or f"part-{idx}.zip").name
                     dest = work / f"in-{idx:02d}-{safe_name}"
                     with dest.open("wb") as out:
-                        while True:
+                    while True:
                             chunk = await up.read(1024 * 1024)
-                            if not chunk:
-                                break
+                        if not chunk:
+                            break
                             total_written += len(chunk)
                             if total_written > bak.MAX_UPLOAD_BYTES:
-                                raise bak.BackupError(
+                            raise bak.BackupError(
                                     "حجم فایل بک‌آپ بیش از حد مجاز است (حداکثر ۲ گیگابایت)"
-                                )
-                            out.write(chunk)
+                            )
+                        out.write(chunk)
                     part_paths.append(dest)
             finally:
                 for up in uploads:

@@ -1,5 +1,6 @@
 import { cancelAllPings, measureSpeed } from '../native/XrayPing';
 import type { LocalPingResult, ParsedConfig } from '../types';
+import { abortedError, isAbortError as isAbort } from './abortSafe';
 
 export interface SpeedQueueOptions {
   /** Parallel SOCKS cores — keep low (bandwidth contention). */
@@ -15,17 +16,6 @@ export interface SpeedQueueOptions {
   scope?: 'alive' | 'all';
   onProgress?: (done: number, total: number, latest: LocalPingResult) => void;
   signal?: AbortSignal;
-}
-
-function abortedError() {
-  return new DOMException('Aborted', 'AbortError');
-}
-
-function isAbort(e: unknown): boolean {
-  return (
-    (e instanceof DOMException && e.name === 'AbortError') ||
-    (e instanceof Error && /abort/i.test(e.message))
-  );
 }
 
 async function measureWithRetry(

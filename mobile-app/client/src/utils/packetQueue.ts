@@ -1,5 +1,6 @@
 import { cancelAllPings, measurePacketLoss } from '../native/XrayPing';
 import type { LocalPingResult, ParsedConfig } from '../types';
+import { abortedError, isAbortError as isAbort } from './abortSafe';
 
 export interface PacketQueueOptions {
   concurrency?: number;
@@ -9,17 +10,6 @@ export interface PacketQueueOptions {
   scope?: 'alive' | 'all';
   onProgress?: (done: number, total: number, latest: LocalPingResult) => void;
   signal?: AbortSignal;
-}
-
-function abortedError() {
-  return new DOMException('Aborted', 'AbortError');
-}
-
-function isAbort(e: unknown): boolean {
-  return (
-    (e instanceof DOMException && e.name === 'AbortError') ||
-    (e instanceof Error && /abort/i.test(e.message))
-  );
 }
 
 /**

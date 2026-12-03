@@ -6,6 +6,7 @@ import {
   type FingerprintRankPayload,
 } from './client';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { isAbortError } from '../utils/abortSafe';
 
 const SETTINGS_KEY = 'v2ray_ping_settings_v1';
 const DEVICE_KEY = 'v2ray_ping_device_id';

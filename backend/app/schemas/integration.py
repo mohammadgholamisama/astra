@@ -205,6 +205,64 @@ class IntegrationGroupOut(BaseModel):
         description="زمان ساخت (ISO-8601 UTC). string datetime|null.",
     )
 
+
+class IntegrationCategoryGroupItem(BaseModel):
+    """گروه داخل درخت دسته — سبک، برای نمایش فروشگاه."""
+
+    id: int = Field(..., description="شناسه گروه. integer.")
+    name: str = Field(..., description="نام گروه. string.")
+    description: str | None = Field(default=None, description="توضیح. string|null.")
+    is_disabled: bool = Field(default=False, description="اگر true در فروشگاه مخفی کنید.")
+    config_tag: str = Field(default="", description="برچسب. string.")
+    usage_cost: float | None = Field(default=None, description="هزینه/ضریب مصرف. number|null.")
+    order_kind: str = Field(default="other", description="direct|tunnel|gaming|other.")
+    notices: list[str] = Field(default_factory=list, description="اعلان‌ها.")
+    sort_order: int = Field(default=0, description="ترتیب داخل دسته.")
+    panels_count: int = Field(default=0, description="تعداد پنل وصل‌شده.")
+
+
+class IntegrationGroupCategoryOut(BaseModel):
+    """یک دسته فروش + لیست گروه‌های داخلش."""
+
+    id: int | None = Field(
+        default=None,
+        description="شناسه دسته. integer؛ برای «بدون دسته» برابر null است.",
+    )
+    name: str = Field(..., description="نام دسته. string.")
+    sort_order: int = Field(default=0, description="ترتیب نمایش دسته‌ها.")
+    groups_count: int = Field(default=0, description="تعداد گروه داخل این دسته.")
+    groups: list[IntegrationCategoryGroupItem] = Field(
+        default_factory=list,
+        description="گروه‌های همین دسته، مرتب‌شده.",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "id": 2,
+                    "name": "ویژه",
+                    "sort_order": 1,
+                    "groups_count": 1,
+                    "groups": [
+                        {
+                            "id": 7,
+                            "name": "gold-30day",
+                            "description": "پلن ۳۰ روزه",
+                            "is_disabled": False,
+                            "config_tag": "",
+                            "usage_cost": 100,
+                            "order_kind": "direct",
+                            "notices": ["حجم مشترک"],
+                            "sort_order": 10,
+                            "panels_count": 3,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+
     model_config = {
         "json_schema_extra": {
             "examples": [

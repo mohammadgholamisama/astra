@@ -145,7 +145,9 @@ class SubFetchEvent(Base):
     client_app: Mapped[str] = mapped_column(String(64), default="")
     user_agent: Mapped[str] = mapped_column(String(400), default="")
     country: Mapped[str | None] = mapped_column(String(8), nullable=True)
-    # Best-effort: irancell|mci|rightel|other
+    # Best-effort: irancell|mci|rightel|shatel|tci|other
     operator: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Best-effort OEM / OS brand from UA
     device_brand: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    device_model: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    client_os: Mapped[str | None] = mapped_column(String(64), nullable=True)

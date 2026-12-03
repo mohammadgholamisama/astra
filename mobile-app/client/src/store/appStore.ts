@@ -25,6 +25,7 @@ import { uploadCyclePings } from '../api/uploadPings';
 import { pushPanelOrderNow } from '../api/syncPanel';
 import { buildFingerprintRanksFromPage } from '../utils/fingerprintRank';
 import { cancelAllPings } from '../native/XrayPing';
+import { isAbortError } from '../utils/abortSafe';
 import {
   DEFAULT_CYCLE_MS,
   normalizeCycleMs,

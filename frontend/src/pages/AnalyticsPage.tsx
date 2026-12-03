@@ -171,7 +171,7 @@ export default function AnalyticsPage() {
   const focusUser = (params.get("u") || "").trim();
   const [q, setQ] = useState(focusUser);
   const [suggestOpen, setSuggestOpen] = useState(false);
-  const [freshKey, setFreshKey] = useState(0);
+  const wantLiveRef = useRef(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [range, setRange] = useState<OverviewRange>("day");
   const [hodHover, setHodHover] = useState<{ i: number; bytes: number } | null>(
@@ -200,24 +200,31 @@ export default function AnalyticsPage() {
     queryKey: ["analytics-overview", tz],
     queryFn: () =>
       api<Overview>(`/api/analytics/overview?tz_offset=${tz}`, {
-        timeoutMs: 45_000,
+        timeoutMs: 25_000,
       }),
     refetchInterval: 60_000,
     retry: 1,
-    staleTime: 15_000,
+    staleTime: 20_000,
     placeholderData: (prev) => prev,
   });
 
+  // Default: fast DB read (workers already keep meters). Live remote pull
+  // only when admin clicks «تازه‌سازی».
   const userQ = useQuery({
-    queryKey: ["analytics-user", focusUser, freshKey, tz],
-    queryFn: () =>
-      api<UserAnalytics>(
-        `/api/analytics/user/${encodeURIComponent(focusUser)}?refresh=1&tz_offset=${tz}`,
-        { timeoutMs: 90_000 }
-      ),
+    queryKey: ["analytics-user", focusUser, tz],
+    queryFn: () => {
+      const live = wantLiveRef.current;
+      wantLiveRef.current = false;
+      return api<UserAnalytics>(
+        `/api/analytics/user/${encodeURIComponent(focusUser)}?refresh=${
+          live ? 1 : 0
+        }&tz_offset=${tz}`,
+        { timeoutMs: live ? 20_000 : 12_000 }
+      );
+    },
     enabled: Boolean(focusUser),
     refetchInterval: focusUser ? 60_000 : false,
-    staleTime: 0,
+    staleTime: 15_000,
   });
 
   const suggestQ = useQuery({
@@ -278,7 +285,6 @@ export default function AnalyticsPage() {
     if (!u) return;
     setSuggestOpen(false);
     setQ(u);
-    setFreshKey((k) => k + 1);
     setParams({ u });
   }
 
@@ -454,13 +460,17 @@ export default function AnalyticsPage() {
                 type="button"
                 className="btn sm"
                 disabled={refreshing}
-                onClick={() => setFreshKey((k) => k + 1)}
+                title="خواندن زنده از پنل/ورکر — معمولاً لازم نیست"
+                onClick={() => {
+                  wantLiveRef.current = true;
+                  void userQ.refetch();
+                }}
               >
                 <RefreshCw
                   size={14}
                   className={refreshing ? "configs-spin" : undefined}
                 />
-                تازه‌سازی
+                تازه‌سازی زنده
               </button>
               <button
                 type="button"
@@ -496,17 +506,20 @@ export default function AnalyticsPage() {
             <div className="an-fresh-loading">
               <Loader2 size={22} className="configs-spin" />
               <div>
-                <b>در حال خواندن مصرف زنده…</b>
-                <p>ترافیک تازه از پنل‌ها گرفته می‌شود</p>
+                <b>در حال خواندن آمار…</b>
+                <p>از دیتابیس ورکر — بدون درخواست زنده به پنل</p>
               </div>
             </div>
           ) : userQ.isError ? (
             <div className="admin-empty">
-              <p>کاربر پیدا نشد یا خطا در دریافت</p>
+              <p>
+                {(userQ.error as { message?: string } | null)?.message ||
+                  "کاربر پیدا نشد یا خطا در دریافت"}
+              </p>
               <button
                 type="button"
                 className="btn sm"
-                onClick={() => setFreshKey((k) => k + 1)}
+                onClick={() => void userQ.refetch()}
               >
                 تلاش مجدد
               </button>
@@ -520,12 +533,12 @@ export default function AnalyticsPage() {
                 </article>
                 <article className="an-stat">
                   <span>
-                    <Zap size={13} /> مصرف فعلی
+                    <Zap size={13} /> کل مصرف
                   </span>
                   <strong>
                     {formatTraffic(Number(ua.raw_totals?.current_raw || 0))}
                   </strong>
-                  <small>خام · بدون ضریب</small>
+                  <small>از ساخت اکانت · خام</small>
                 </article>
                 <article className="an-stat">
                   <span>
@@ -544,6 +557,10 @@ export default function AnalyticsPage() {
               <div className="an-grid-2">
                 <section className="an-block">
                   <h3>مقایسه مصرف خام</h3>
+                  <p className="muted" style={{ marginTop: 0, fontSize: "0.82rem" }}>
+                    «کل مصرف» جمع عمر اکانت است. اگر اکانت تازه باشد، تقریباً همه‌اش
+                    در ماه/هفتهٔ قبل می‌نشیند و این ماه فقط رشد جدید را می‌بینید.
+                  </p>
                   {(["hour", "day", "week", "month"] as const).map((k) => {
                     const row = ua.compare[k];
                     const title =

@@ -1,5 +1,6 @@
 import { NativeModules, Platform } from 'react-native';
 import type { ParsedConfig, Protocol } from '../types';
+import { abortedError } from './abortSafe';
 
 const encoder = new TextEncoder();
 
@@ -385,7 +386,7 @@ export async function fetchSubscription(
 ): Promise<string> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (signal?.aborted) throw abortedError();
     try {
       const body = await fetchOnce(url, timeoutMs, signal);
       if (!body || !body.trim()) {

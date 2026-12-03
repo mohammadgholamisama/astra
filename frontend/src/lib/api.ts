@@ -385,6 +385,7 @@ export interface TopUserStat {
   username: string;
   display_name: string | null;
   used_traffic: number;
+  raw_used_traffic?: number;
   data_limit: number;
   status: string;
   expire: number;
@@ -451,12 +452,14 @@ export interface SystemStats {
   users_active: number;
   users_expired?: number;
   users_limited?: number;
+  users_on_hold?: number;
   users_with_errors?: number;
   panels_total: number;
   panels_active: number;
   groups_total: number;
   sync_errors: number;
   total_used_traffic: number;
+  total_used_traffic_raw?: number;
   top_users?: TopUserStat[];
   update_supported?: boolean;
   background_ops?: BackgroundOps;
@@ -528,6 +531,9 @@ export interface ApiKey {
   is_active: boolean;
   expires_at: string | null;
   created_at: string;
+  allowed_routes?: string[] | null;
+  scope_count?: number;
+  scope_mode?: "custom" | "defaults" | "inherit_docs" | "empty";
   key?: string;
 }
 

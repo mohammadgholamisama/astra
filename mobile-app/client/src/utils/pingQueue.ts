@@ -1,5 +1,6 @@
 import { cancelAllPings, pingRealDelay } from '../native/XrayPing';
 import type { LocalPingResult, ParsedConfig } from '../types';
+import { abortedError, isAbortError as isAbort } from './abortSafe';
 import { computeLatencyStats } from './latencyStats';
 
 export interface PingQueueOptions {
@@ -24,17 +25,6 @@ export interface PingQueueOptions {
   onStart?: (config: ParsedConfig) => void;
   onProgress?: (done: number, total: number, latest: LocalPingResult) => void;
   signal?: AbortSignal;
-}
-
-function abortedError() {
-  return new DOMException('Aborted', 'AbortError');
-}
-
-function isAbort(e: unknown): boolean {
-  return (
-    (e instanceof DOMException && e.name === 'AbortError') ||
-    (e instanceof Error && /abort/i.test(e.message))
-  );
 }
 
 /** Cap hung native calls without rejecting the worker. */

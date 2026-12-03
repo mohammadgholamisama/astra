@@ -363,6 +363,13 @@ def _account_lookup_keys(
     return out
 
 
+# After a real remote reset we store last_remote_raw≈0. Stale worker
+# meter_cache / cache-sync can still POST the pre-reset peak and revive it.
+# Reject multi-hundred-MB jumps up from a confirmed low watermark.
+_STALE_REVIVE_FLOOR = 50 * 1024 * 1024
+_STALE_REVIVE_JUMP = 200 * 1024 * 1024
+
+
 def _apply_got_to_account(
     acc: PanelAccount,
     got: int,
@@ -381,6 +388,21 @@ def _apply_got_to_account(
     from app.services.orchestrator import _norm_coeff, account_weighted_usage
 
     got_i = max(0, int(got or 0))
+    before_raw = int(acc.used_traffic or 0)
+    last_raw = getattr(acc, "last_remote_raw", None)
+    last_i = int(last_raw) if last_raw is not None else None
+    # Stale revive guard: we already synced a low watermark, then a cached
+    # pre-reset peak arrives (worker sqlite / cache-sync). Keep the low value.
+    # First-ever sync (last_sync_at is None) still accepts any live reading.
+    if (
+        getattr(acc, "last_sync_at", None) is not None
+        and last_i is not None
+        and last_i <= _STALE_REVIVE_FLOOR
+        and got_i >= last_i + _STALE_REVIVE_JUMP
+        and got_i > before_raw
+    ):
+        acc.last_sync_at = now
+        return 0
     c = _norm_coeff(
         getattr(acc, "applied_coefficient", None)
         if getattr(acc, "applied_coefficient", None) is not None

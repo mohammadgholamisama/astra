@@ -14,10 +14,12 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import get_current_admin
 from app.core.database import get_db
-from app.models.group import Group, GroupPanel
+from app.models.group import Group, GroupCategory, GroupPanel
 from app.models.panel import PanelType
 from app.schemas.group import GroupCreate, GroupOut, GroupPanelLink, GroupUpdate
 from app.schemas.integration import (
+    IntegrationCategoryGroupItem,
+    IntegrationGroupCategoryOut,
     IntegrationGroupCreate,
     IntegrationGroupOut,
     IntegrationGroupPanelOut,
@@ -95,6 +97,98 @@ def _group_to_integration(g: GroupOut) -> IntegrationGroupOut:
         ],
         created_at=g.created_at,
     )
+
+
+def _group_to_category_item(g: Group) -> IntegrationCategoryGroupItem:
+    notices = g.notices if isinstance(g.notices, list) else []
+    return IntegrationCategoryGroupItem(
+        id=int(g.id),
+        name=g.name,
+        description=g.description,
+        is_disabled=bool(g.is_disabled),
+        config_tag=g.config_tag or "",
+        usage_cost=g.usage_cost,
+        order_kind=g.order_kind or "other",
+        notices=[str(x) for x in notices],
+        sort_order=int(g.sort_order or 0),
+        panels_count=len(g.panel_links or []),
+    )
+
+
+@router.get(
+    "/api/v1/group-categories",
+    response_model=list[IntegrationGroupCategoryOut],
+    summary="دسته‌بندی گروه‌ها با لیست گروه داخل هر دسته",
+    description=(
+        "برای فروشگاه/سایت بیرونی: هر آیتم یک دسته است و داخلش `groups[]` دارد.\n\n"
+        "- گروه‌های بدون دسته در انتهای لیست با `id: null` و نام «بدون دسته» می‌آیند "
+        "(با `include_uncategorized=false` حذف می‌شوند).\n"
+        "- با `include_disabled=false` گروه‌های غیرفعال حذف می‌شوند.\n\n"
+        "**هدر:** `X-Api-Key: pg_key_…` یا Bearer JWT"
+    ),
+)
+async def v1_list_group_categories(
+    include_disabled: bool = Query(
+        True, description="اگر false باشد گروه‌های is_disabled از پاسخ حذف می‌شوند"
+    ),
+    include_uncategorized: bool = Query(
+        True, description="اگر true باشد سطل «بدون دسته» هم برگردانده می‌شود"
+    ),
+    include_empty: bool = Query(
+        True, description="اگر false باشد دسته‌های بدون گروه حذف می‌شوند"
+    ),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    cats = (
+        await db.execute(
+            select(GroupCategory).order_by(
+                GroupCategory.sort_order.asc(), GroupCategory.id.asc()
+            )
+        )
+    ).scalars().all()
+    groups = (
+        await db.execute(
+            select(Group)
+            .options(selectinload(Group.panel_links))
+            .order_by(Group.sort_order.asc(), Group.id.asc())
+        )
+    ).scalars().all()
+
+    by_cat: dict[int | None, list[Group]] = {}
+    for g in groups:
+        if not include_disabled and bool(g.is_disabled):
+            continue
+        by_cat.setdefault(g.category_id, []).append(g)
+
+    out: list[IntegrationGroupCategoryOut] = []
+    for c in cats:
+        items = [_group_to_category_item(g) for g in by_cat.get(c.id, [])]
+        if not include_empty and not items:
+            continue
+        out.append(
+            IntegrationGroupCategoryOut(
+                id=int(c.id),
+                name=c.name,
+                sort_order=int(c.sort_order or 0),
+                groups_count=len(items),
+                groups=items,
+            )
+        )
+
+    if include_uncategorized:
+        loose = [_group_to_category_item(g) for g in by_cat.get(None, [])]
+        if include_empty or loose:
+            out.append(
+                IntegrationGroupCategoryOut(
+                    id=None,
+                    name="بدون دسته",
+                    sort_order=10_000,
+                    groups_count=len(loose),
+                    groups=loose,
+                )
+            )
+    return out
 
 
 @router.get(

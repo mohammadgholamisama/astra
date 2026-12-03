@@ -394,7 +394,7 @@ export default function WorkersPage() {
       try {
         return await api<WorkerProbeResult>(`/api/admin/workers/${id}/probe`, {
           method: "POST",
-          timeoutMs: 25_000,
+          timeoutMs: 12_000,
         });
       } finally {
         setProbingWorkerId(null);
@@ -629,12 +629,13 @@ export default function WorkersPage() {
     const next: Record<number, WorkerProbeResult> = {};
     let okN = 0;
     let failN = 0;
-    for (const w of workers) {
-      setProbingWorkerId(w.id);
+    // Parallel probes (cap 4) — sequential was very slow for many workers.
+    const queue = [...workers];
+    async function runOne(w: (typeof workers)[number]) {
       try {
         const res = await api<WorkerProbeResult>(
           `/api/admin/workers/${w.id}/probe`,
-          { method: "POST", timeoutMs: 45_000 }
+          { method: "POST", timeoutMs: 12_000 }
         );
         next[w.id] = res;
         if (res.ok && res.agent_ok) okN += 1;
@@ -679,6 +680,21 @@ export default function WorkersPage() {
         };
       }
     }
+    const concurrency = Math.min(4, queue.length);
+    const runners: Promise<void>[] = [];
+    for (let i = 0; i < concurrency; i += 1) {
+      runners.push(
+        (async () => {
+          while (queue.length) {
+            const w = queue.shift();
+            if (!w) break;
+            setProbingWorkerId(w.id);
+            await runOne(w);
+          }
+        })()
+      );
+    }
+    await Promise.all(runners);
     setProbingWorkerId(null);
     setProbeResults((prev) => ({ ...prev, ...next }));
     void qc.invalidateQueries({ queryKey: ["workers"] });

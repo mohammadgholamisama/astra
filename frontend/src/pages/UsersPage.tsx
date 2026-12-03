@@ -79,7 +79,77 @@ function isSoftTimeoutAccountError(msg?: string | null) {
     m.includes("waiting for panel response") ||
     m.includes("طول کشید") ||
     m.includes("تایم")
+    || m.includes("sanaei request failed")
+    || m.includes("جواب نداد")
+    || m.includes("کند/شلوغ")
+    || m.includes("قطع لحظه‌ای")
+    || m.includes("worker unreachable")
+    || m.includes("greenlet_spawn")
+    || m.includes("await_only")
+    || m.includes("missinggreenlet")
+    || m.includes("خطای داخلی همگام")
   );
+}
+
+/** Turn raw/empty panel errors into a Persian explanation admins can act on. */
+function humanizeStoredPanelError(raw: string): string {
+  const t = raw.trim();
+  if (!t) return "پیام خطایی ثبت نشده";
+  if (t.includes("خلاصه:") || t.includes("علت:")) return t;
+
+  const low = t.toLowerCase();
+  const blankSanaei =
+    /^sanaei request failed:\s*$/i.test(t) ||
+    low === "sanaei request failed" ||
+    low === "sanaei request failed:" ||
+    low === "timeout/unreachable" ||
+    low === "ایجاد در پنل ناموفق";
+
+  if (blankSanaei || (low.includes("sanaei request failed") && !low.includes("خلاصه"))) {
+    return [
+      "خلاصه: پنل سنایی موقع ساخت/آپدیت کاربر جواب نداد (کند، شلوغ، یا قطع لحظه‌ای).",
+      "مهم: مشکل از نام کاربر یا پسوند _p… نیست — آن فقط نام یکتای همین پنل است.",
+      "چکار کنید: اگر تست اتصال پنل سبز است «تلاش مجدد» بزنید؛ اگر قرمز است پنل/تونل را چک کنید.",
+      `جزئیات فنی: ${t}`,
+    ].join("\n");
+  }
+
+  if (
+    low.includes("greenlet_spawn") ||
+    low.includes("await_only") ||
+    low.includes("missinggreenlet") ||
+    low.includes("detachedinstance") ||
+    low.includes("not bound to a session") ||
+    t.includes("خطای داخلی همگام")
+  ) {
+    return [
+      "خلاصه: خطای داخلی همگام‌سازی Astra (نه قطعی پنل).",
+      "چکار کنید: «تلاش مجدد» بزنید — درخواست دوباره به پنل می‌رود.",
+      `جزئیات فنی: ${t}`,
+    ].join("\n");
+  }
+
+  if (
+    low.includes("timeout") ||
+    low.includes("timed out") ||
+    low.includes("worker unreachable")
+  ) {
+    return [
+      "خلاصه: درخواست به پنل طول کشید یا مسیر ورکر قطع بود.",
+      "چکار کنید: تست اتصال پنل، بعد «تلاش مجدد».",
+      `جزئیات فنی: ${t}`,
+    ].join("\n");
+  }
+
+  if (low.includes("user limit reached") || (t.includes("ظرفیت") && t.includes("پر"))) {
+    return [
+      "خلاصه: ظرفیت گروه روی پنل پر است.",
+      "چکار کنید: جا خالی کنید یا گروه پنل را عوض کنید.",
+      `جزئیات فنی: ${t}`,
+    ].join("\n");
+  }
+
+  return t;
 }
 
 function isDbBusyAccountError(msg?: string | null) {
@@ -173,7 +243,7 @@ function uniquePanelStats(u: User): { ok: number; total: number; errorPanels: nu
     if (accountHasShareLink(a)) okPanels.add(a.panel_id);
     if (isActionableAccountError(a, u.group_ids)) {
       errored.add(a.panel_id);
-    }
+  }
   }
   return { ok: okPanels.size, total: all.size, errorPanels: errored.size };
 }
@@ -183,25 +253,25 @@ function formatPanelErrorDetail(
   astraUsername?: string
 ): string {
   const lines: string[] = [];
-  if (a.error_message?.trim()) {
-    lines.push(a.error_message.trim());
-  } else {
-    lines.push("پیام خطایی ثبت نشده");
-  }
+  lines.push(humanizeStoredPanelError(a.error_message || ""));
+
+  // Context block — never look like «the error is the _p35 username».
+  const ctx: string[] = [];
   if (a.remote_username) {
-    const alias =
-      astraUsername && a.remote_username !== astraUsername
-        ? ` (نام یکتای این پنل برای کاربر Astra «${astraUsername}»)`
-        : "";
-    lines.push(`یوزرنیم ریموت: ${a.remote_username}${alias}`);
+    ctx.push(`نام روی این پنل: ${a.remote_username}`);
+    if (astraUsername && a.remote_username !== astraUsername) {
+      ctx.push(`نام کاربر در Astra: ${astraUsername}`);
+      ctx.push("پسوند _p… فقط برای یکتا بودن روی همین پنل است و خودش خطا نیست.");
+    }
   }
-  if (a.panel_base_url) {
-    lines.push(`آدرس پنل: ${a.panel_base_url}`);
-  }
+  if (a.panel_base_url) ctx.push(`آدرس پنل: ${a.panel_base_url}`);
   const n = a.configs_count ?? (a.links || []).filter(Boolean).length;
-  lines.push(`کانفیگ ذخیره‌شده: ${n}`);
-  if (a.last_sync_at) {
-    lines.push(`آخرین همگام‌سازی: ${a.last_sync_at}`);
+  ctx.push(`کانفیگ ذخیره‌شده: ${n}`);
+  if (a.last_sync_at) ctx.push(`آخرین همگام‌سازی: ${a.last_sync_at}`);
+  if (ctx.length) {
+    lines.push("");
+    lines.push("— اطلاعات اکانت —");
+    lines.push(...ctx);
   }
   return lines.join("\n");
 }
@@ -767,12 +837,12 @@ export default function UsersPage() {
   }, [searchDebounced, filterGroupId, filter]);
 
   type UsersListCounts = {
-    all: number;
-    active: number;
-    error: number;
-    expired: number;
+      all: number;
+      active: number;
+      error: number;
+      expired: number;
     limited: number;
-  };
+    };
 
   type UsersListPayload = {
     users: User[];
@@ -987,21 +1057,21 @@ export default function UsersPage() {
       };
       try {
         return await api<User>("/api/user", {
-          method: "POST",
+        method: "POST",
           // Local commit + sub URL only; panels finish in background.
           timeoutMs: 8_000,
-          body: JSON.stringify({
+        body: JSON.stringify({
             username: uname,
-            display_name: dn || null,
-            data_limit: gb > 0 ? gbToBytes(gb) : 0,
-            expire,
-            status: hold ? "on_hold" : "active",
-            on_hold_expire_duration: hold ? Math.floor(dayN * 86400) : 0,
+          display_name: dn || null,
+          data_limit: gb > 0 ? gbToBytes(gb) : 0,
+          expire,
+          status: hold ? "on_hold" : "active",
+          on_hold_expire_duration: hold ? Math.floor(dayN * 86400) : 0,
             include_promo_first: includePromoFirst,
-            group_ids: groupIds,
+          group_ids: groupIds,
             category_id: createBoundCategoryId,
-          }),
-        });
+        }),
+      });
       } catch (err) {
         // Timeout / 5xx after commit → user is often already in Astra.
         const soft =
@@ -1552,10 +1622,10 @@ export default function UsersPage() {
       }
       try {
         return await api<User>(`/api/user/${encodeURIComponent(uname)}`, {
-          method: "PUT",
+        method: "PUT",
           timeoutMs: 20_000,
-          body: JSON.stringify(body),
-        });
+        body: JSON.stringify(body),
+      });
       } catch (err) {
         const soft =
           err instanceof ApiError &&
@@ -2514,35 +2584,35 @@ export default function UsersPage() {
               })()}
             </div>
             <div className="users-pagination-bar">
-              <button
-                type="button"
-                className="users-page-btn"
+            <button
+              type="button"
+              className="users-page-btn"
                 disabled={page <= 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                aria-label="صفحه قبلی"
-              >
-                <ChevronRight size={15} strokeWidth={2.25} aria-hidden />
-                <span>قبلی</span>
-              </button>
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              aria-label="صفحه قبلی"
+            >
+              <ChevronRight size={15} strokeWidth={2.25} aria-hidden />
+              <span>قبلی</span>
+            </button>
               <span className="users-pagination-range">
                 صفحه {toFaDigits(page + 1)} از {toFaDigits(totalPages)}
                 <em>
                   · {toFaDigits(page * PAGE_SIZE + 1)}–
-                  {toFaDigits(Math.min((page + 1) * PAGE_SIZE, totalUsers))} از{" "}
+                {toFaDigits(Math.min((page + 1) * PAGE_SIZE, totalUsers))} از{" "}
                   {toFaDigits(totalUsers)}
                   {isFetching ? " · …" : ""}
                 </em>
               </span>
-              <button
-                type="button"
-                className="users-page-btn"
+            <button
+              type="button"
+              className="users-page-btn"
                 disabled={page + 1 >= totalPages}
-                onClick={() => setPage((p) => p + 1)}
-                aria-label="صفحه بعدی"
-              >
-                <span>بعدی</span>
-                <ChevronLeft size={15} strokeWidth={2.25} aria-hidden />
-              </button>
+              onClick={() => setPage((p) => p + 1)}
+              aria-label="صفحه بعدی"
+            >
+              <span>بعدی</span>
+              <ChevronLeft size={15} strokeWidth={2.25} aria-hidden />
+            </button>
             </div>
           </nav>
         )}
@@ -3283,10 +3353,10 @@ export default function UsersPage() {
                       onClick={() =>
                         setBulkGroupIds((cur) => {
                           const next = [
-                            ...new Set([
-                              ...cur,
-                              ...filteredBulkGroups.map((g) => g.id),
-                            ]),
+                          ...new Set([
+                            ...cur,
+                            ...filteredBulkGroups.map((g) => g.id),
+                          ]),
                           ];
                           if (typeof bulkCatTab === "number") {
                             setBulkBoundCategoryId(
@@ -3646,7 +3716,7 @@ export default function UsersPage() {
             </div>
           </div>,
           document.body
-        )}
+      )}
 
       {bulkResult &&
         createPortal(
@@ -4305,12 +4375,12 @@ export default function UsersPage() {
                             ) : row.banked ? (
                               <span>ریمو شده · مصرف در سقف می‌ماند</span>
                             ) : (
-                              <span>
-                                روی پنل:{" "}
-                                {row.remoteLimit > 0
-                                  ? formatTraffic(row.remoteLimit, { empty: "۰" })
-                                  : "نامحدود"}
-                              </span>
+                            <span>
+                              روی پنل:{" "}
+                              {row.remoteLimit > 0
+                                ? formatTraffic(row.remoteLimit, { empty: "۰" })
+                                : "نامحدود"}
+                            </span>
                             )}
                             {!row.residual ? (
                               <span>
@@ -4403,10 +4473,10 @@ export default function UsersPage() {
                           <div className="usage-panel-meta">
                             <span>خام: {formatTraffic(row.raw, { empty: "۰" })}</span>
                             {!row.residual ? (
-                              <span>ضریب ×{toFaDigits(coeffLabel)}</span>
+                            <span>ضریب ×{toFaDigits(coeffLabel)}</span>
                             ) : null}
                             {!row.residual ? (
-                              <span>{toFaDigits(row.panels)} پنل</span>
+                            <span>{toFaDigits(row.panels)} پنل</span>
                             ) : null}
                             <span>
                               {row.residual

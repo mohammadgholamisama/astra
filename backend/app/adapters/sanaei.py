@@ -44,6 +44,19 @@ def _clean_token(raw: str | None) -> str:
     return t
 
 
+def _exc_text(exc: BaseException) -> str:
+    """httpx ConnectError/Timeout often stringify to '' — never return empty."""
+    parts: list[str] = []
+    s = str(exc).strip()
+    parts.append(s if s else type(exc).__name__)
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and cause is not exc:
+        cs = str(cause).strip() or type(cause).__name__
+        if cs and cs not in parts[0]:
+            parts.append(cs)
+    return ": ".join(parts)[:400]
+
+
 class SanaeiAdapter(BasePanelAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -65,30 +78,48 @@ class SanaeiAdapter(BasePanelAdapter):
 
     async def _get_client(self):
         if self._client is None or getattr(self._client, "is_closed", False):
-            # Shared pool; heavy inbound payloads need a long read window
+            # Shared pool; heavy inbound payloads need a long read window.
+            # Flaky tunnel panels need >2s connect (default make_client floor).
             self._client = await acquire_shared_client(
                 self.base_url,
                 self.meta.get("verify_ssl", False),
                 timeout=180.0,
                 xhr=True,
             )
+            try:
+                # Bump connect budget on the shared client for this panel.
+                self._client.timeout = httpx.Timeout(180.0, connect=8.0)
+            except Exception:  # noqa: BLE001
+                pass
         return self._client
 
-    async def _curl_json(self, path: str, *, max_time: int = 120) -> tuple[bool, Any, int]:
+    async def _curl_json(
+        self,
+        path: str,
+        *,
+        max_time: int = 120,
+        method: str = "GET",
+        json_body: dict[str, Any] | list[Any] | None = None,
+    ) -> tuple[bool, Any, int]:
         """
-        Fallback fetch via curl — on some VPS/Cloudflare paths httpx ReadTimeouts
-        while curl completes fine for the same URL.
+        Fallback via curl — httpx often SSL/connect-timeouts on flaky 3x-ui
+        tunnels while curl -4 -k still completes.
         """
         token = self._token()
         if not token:
             return False, {"msg": "API Token لازم است"}, 0
         url = f"{self.base_url.rstrip('/')}/{path.lstrip('/')}"
+        method_u = (method or "GET").upper()
         cmd = [
             "curl",
+            "-4",
+            "-k",
             "-sS",
             "-L",
+            "--connect-timeout",
+            "8",
             "--max-time",
-            str(max_time),
+            str(max(5, int(max_time))),
             "-H",
             f"Authorization: Bearer {token}",
             "-H",
@@ -97,8 +128,19 @@ class SanaeiAdapter(BasePanelAdapter):
             "Accept: application/json",
             "-w",
             "\n__HTTP_STATUS__:%{http_code}",
-            url,
         ]
+        if method_u != "GET":
+            cmd.extend(["-X", method_u])
+        if json_body is not None:
+            cmd.extend(
+                [
+                    "-H",
+                    "Content-Type: application/json",
+                    "--data-binary",
+                    json.dumps(json_body, ensure_ascii=False),
+                ]
+            )
+        cmd.append(url)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -210,7 +252,7 @@ class SanaeiAdapter(BasePanelAdapter):
             try:
                 resp = await client.request(method, path, headers=headers, cookies=cookies, **kwargs)
             except Exception as exc:  # noqa: BLE001 — SSL/reset on flaky 3x-ui
-                raise RuntimeError(f"sanaei request failed: {exc}") from exc
+                raise RuntimeError(f"sanaei request failed: {_exc_text(exc)}") from exc
             if resp.status_code in (200, 201) or (
                 resp.status_code < 400 and resp.headers.get("content-type", "").startswith("application/json")
             ):
@@ -230,7 +272,7 @@ class SanaeiAdapter(BasePanelAdapter):
                         method, path, headers=headers, cookies=self._cookies, **kwargs
                     )
                 except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError(f"sanaei request failed: {exc}") from exc
+                    raise RuntimeError(f"sanaei request failed: {_exc_text(exc)}") from exc
             return resp
 
         # Token-less: session only
@@ -238,12 +280,12 @@ class SanaeiAdapter(BasePanelAdapter):
             try:
                 await self._cookie_login()
             except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"sanaei login failed: {exc}") from exc
+                raise RuntimeError(f"sanaei login failed: {_exc_text(exc)}") from exc
         headers = self._auth_headers(with_bearer=False)
         try:
             return await client.request(method, path, headers=headers, cookies=self._cookies, **kwargs)
         except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"sanaei request failed: {exc}") from exc
+            raise RuntimeError(f"sanaei request failed: {_exc_text(exc)}") from exc
 
     def _client_payload(self, payload: UserPayload) -> dict[str, Any]:
         email = payload.username
@@ -496,16 +538,74 @@ class SanaeiAdapter(BasePanelAdapter):
     async def create_user(self, payload: UserPayload) -> AdapterResult:
         try:
             client_obj = self._client_payload(payload)
-            inbound_ids = payload.config.get("inbound_ids") or await self._list_inbound_ids()
+            # Prefer panel.meta / payload inbound_ids — listing all inbounds on a
+            # hot 3x-ui can take longer than the create POST itself.
+            inbound_ids = (
+                payload.config.get("inbound_ids")
+                or (self.meta or {}).get("inbound_ids")
+                or await self._list_inbound_ids()
+            )
             if not inbound_ids:
                 return AdapterResult(success=False, error="هیچ inbound فعالی در سنایی پیدا نشد")
 
-            resp = await self._request(
-                "POST",
-                "panel/api/clients/add",
-                json={"client": client_obj, "inboundIds": inbound_ids},
-            )
-            ok, data = ok_json(resp)
+            # Bound the heavy add — default client timeout (180s) starved provision.
+            add_body = {"client": client_obj, "inboundIds": inbound_ids}
+            add_to = httpx.Timeout(35.0, connect=8.0)
+            resp = None
+            ok = False
+            data: Any = {}
+            last_transport = ""
+            transport_failed = False
+            for attempt in range(2):
+                try:
+                    resp = await self._request(
+                        "POST",
+                        "panel/api/clients/add",
+                        json=add_body,
+                        timeout=add_to,
+                    )
+                    ok, data = ok_json(resp)
+                    transport_failed = False
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_transport = _exc_text(exc)
+                    transport_failed = True
+                    await self._reset_client()
+                    if attempt == 0:
+                        await asyncio.sleep(0.4)
+            if transport_failed or resp is None:
+                # httpx often fails TLS to flaky 3x-ui while curl -4 works.
+                cok, cdata, _cst = await self._curl_json(
+                    "panel/api/clients/add",
+                    max_time=40,
+                    method="POST",
+                    json_body=add_body,
+                )
+                if cok:
+                    links = await self._fetch_links(
+                        client_obj["email"], client_obj["subId"]
+                    )
+                    return AdapterResult(
+                        success=True,
+                        remote_username=client_obj["email"],
+                        remote_id=client_obj["email"],
+                        uuid=client_obj["id"],
+                        links=links,
+                        raw=cdata,
+                    )
+                cmsg = ""
+                if isinstance(cdata, dict):
+                    cmsg = str(
+                        cdata.get("msg") or cdata.get("error") or ""
+                    ).strip()
+                return AdapterResult(
+                    success=False,
+                    error=(
+                        cmsg
+                        or last_transport
+                        or "sanaei unreachable: اتصال به پنل برقرار نشد"
+                    ),
+                )
             if ok:
                 links = await self._fetch_links(client_obj["email"], client_obj["subId"])
                 return AdapterResult(
@@ -606,7 +706,7 @@ class SanaeiAdapter(BasePanelAdapter):
                 )
             return AdapterResult(success=False, error=err_msg(mdata, last_err))
         except Exception as e:
-            return AdapterResult(success=False, error=str(e))
+            return AdapterResult(success=False, error=_exc_text(e))
 
     async def modify_user(self, payload: UserPayload) -> AdapterResult:
         try:

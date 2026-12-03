@@ -21,6 +21,7 @@ from app.api import (
     config_locations,
     config_lookup,
     config_orders,
+    docs_access as docs_access_api,
     group_configs,
     groups,
     integration as integration_api,
@@ -1106,6 +1107,14 @@ async def lifespan(_app: FastAPI):
         await refresh_config_hides(db)
         await refresh_config_orders(db)
         try:
+            from app.services.docs_access import load_routes as load_docs_routes
+
+            await load_docs_routes(db)
+        except Exception:  # noqa: BLE001
+            logging.getLogger("astra.docs_access").warning(
+                "docs allowlist load failed", exc_info=True
+            )
+        try:
             from app.services.worker_ops import (
                 bootstrap_worker_routes,
                 ensure_usage_report_worker,
@@ -1408,6 +1417,7 @@ app.include_router(astra_outbounds.router)
 app.include_router(templates.router)
 app.include_router(api_keys.router)
 app.include_router(settings_api.router)
+app.include_router(docs_access_api.router)
 app.include_router(workers_api.router)
 app.include_router(config_locations.router)
 app.include_router(config_orders.router)
@@ -1429,6 +1439,14 @@ def _openapi_with_fa():
         return _openapi_schema_fa
     app.openapi_schema = None
     schema = customize_openapi(_orig_openapi())
+    try:
+        from app.services.docs_access import filter_openapi_schema
+
+        schema = filter_openapi_schema(schema)
+    except Exception:  # noqa: BLE001
+        logging.getLogger("astra.docs_access").warning(
+            "openapi filter failed — serving unfiltered", exc_info=True
+        )
     _openapi_schema_fa = schema
     app.openapi_schema = schema
     return schema

@@ -100,6 +100,23 @@ function usageShare(used: number, maxUsed: number): number {
   return Math.min(100, Math.round((used / maxUsed) * 100));
 }
 
+function statusFa(status: string): string {
+  switch ((status || "").toLowerCase()) {
+    case "active":
+      return "فعال";
+    case "limited":
+      return "اتمام حجم";
+    case "expired":
+      return "منقضی";
+    case "on_hold":
+      return "در انتظار";
+    case "disabled":
+      return "غیرفعال";
+    default:
+      return status || "";
+  }
+}
+
 function TopUserRow({
   user,
   rank,
@@ -112,6 +129,7 @@ function TopUserRow({
   const pctBar = usageShare(user.used_traffic, maxUsed);
   const limitPct = usagePercent(user.used_traffic, user.data_limit);
   const name = (user.display_name || "").trim() || user.username;
+  const st = statusFa(user.status);
 
   return (
     <Link
@@ -131,6 +149,7 @@ function TopUserRow({
               {user.username}
             </span>
           ) : null}
+          {st ? <span className={`board-top-status s-${(user.status || "").toLowerCase()}`}>{st}</span> : null}
         </div>
         <div className="board-top-bar" aria-hidden>
           <span style={{ width: `${pctBar}%` }} />
@@ -139,8 +158,8 @@ function TopUserRow({
       <div className="board-top-stats">
         <em dir="ltr">{formatTraffic(user.used_traffic, { unit: "en" })}</em>
         <small>
-          {limitPct != null
-            ? `${toFaDigits(limitPct)}٪ از سهم`
+          {user.data_limit > 0
+            ? `${toFaDigits(limitPct ?? 0)}٪ از ${formatTraffic(user.data_limit, { unit: "en" })}`
             : "بدون سقف"}
         </small>
       </div>
@@ -329,7 +348,7 @@ export default function DashboardPage() {
             ) : (
               "—"
             ),
-          hint: "جمع مصرف همه کاربران",
+          hint: "جمع مصرف مؤثر (سقف‌دار) همه کاربران",
           icon: <Activity size={18} strokeWidth={2.1} />,
           tone: "accent",
         },
@@ -342,7 +361,7 @@ export default function DashboardPage() {
               <small>/{toFaDigits(data.users_total)}</small>
             </>
           ),
-          hint: `${toFaDigits(activeRatio)}٪ از کل کاربران`,
+          hint: `${toFaDigits(activeRatio)}٪ فعال و تاریخ‌دار`,
           to: "/users",
           icon: <Users size={18} strokeWidth={2.1} />,
         },
@@ -870,7 +889,7 @@ export default function DashboardPage() {
                     <Flame size={16} aria-hidden />
                     پرمصرف‌ترین کاربران
                   </h2>
-                  <p>بر اساس مصرف فعلی — کلیک کنید تا در کاربران پیدا شود</p>
+                  <p>بر اساس مصرف مؤثر فعلی (حداکثر تا سقف حجم) — کلیک برای باز کردن</p>
                 </div>
                 <Link to="/users" className="board-top-all">
                   همه کاربران

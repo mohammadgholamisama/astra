@@ -174,15 +174,26 @@ async def analytics_users_search(
 
 
 async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
-    """Pull live remote usage then advance analytics cursors for this user."""
+    """Optional live pull for one user (button), then advance analytics cursors.
+
+    Workers already keep meters fresh — this must stay short. Never fleet-scan
+    all panels here (that made the user-detail page hang for tens of seconds).
+    """
+    import asyncio
+
     from app.services.orchestrator import refresh_usage
 
     try:
-        await refresh_usage(db, user, force=True, quick=True)
+        await asyncio.wait_for(
+            refresh_usage(db, user, force=True, quick=True),
+            timeout=8.0,
+        )
         await db.flush()
     except Exception:  # noqa: BLE001
         logger.warning(
-            "analytics fresh refresh failed user=%s", user.username, exc_info=True
+            "analytics fresh refresh failed/timed out user=%s",
+            user.username,
+            exc_info=True,
         )
         try:
             await db.rollback()
@@ -193,7 +204,7 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
             await db.execute(select(User).where(User.id == int(user.id)))
         ).scalar_one_or_none() or user
 
-    # Sum raw per panel for sampling (user + panel cursors)
+    # Sum raw per panel for sampling (user cursors only — no fleet live_panel_totals)
     acc_rows = (
         await db.execute(
             select(
@@ -205,36 +216,17 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
         )
     ).all()
     total = 0
-    panel_online: dict[int, int] = {}
     for pid, raw in acc_rows:
         raw_i = int(raw or 0)
         total += raw_i
         try:
-            is_on = await panel_analytics_svc.apply_panel_user_sample(
+            await panel_analytics_svc.apply_panel_user_sample(
                 db, int(user.id), int(pid), raw_i
             )
-            if is_on:
-                panel_online[int(pid)] = 1
         except Exception:  # noqa: BLE001
             logger.debug(
                 "panel user sample failed u=%s p=%s", user.id, pid, exc_info=True
             )
-    # Also advance each affected panel's raw cursor from live totals
-    try:
-        live_by_panel = await panel_analytics_svc.live_panel_totals(db)
-        for pid, _raw in acc_rows:
-            pid_i = int(pid)
-            try:
-                await panel_analytics_svc.apply_panel_raw_sample(
-                    db,
-                    pid_i,
-                    int(live_by_panel.get(pid_i, 0)),
-                    online_n=int(panel_online.get(pid_i, 0)),
-                )
-            except Exception:  # noqa: BLE001
-                logger.debug("panel raw sample failed p=%s", pid_i, exc_info=True)
-    except Exception:  # noqa: BLE001
-        logger.debug("panel live totals after user refresh failed", exc_info=True)
     try:
         await analytics_svc.apply_raw_sample(db, int(user.id), total)
         await db.commit()
@@ -263,8 +255,8 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
 async def analytics_user(
     username: str,
     refresh: bool = Query(
-        True,
-        description="Pull live usage + sample analytics before returning",
+        False,
+        description="If true, pull live usage first (slow). Default reads DB/workers.",
     ),
     tz_offset: int = Query(0, ge=-840, le=840),
     db: AsyncSession = Depends(get_db),
@@ -275,11 +267,22 @@ async def analytics_user(
     ).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
-    if refresh:
-        user = await _fresh_sample_user(db, user)
-    return await analytics_svc.build_user_analytics(
-        db, user, tz_offset_min=tz_offset
-    )
+    try:
+        if refresh:
+            user = await _fresh_sample_user(db, user)
+        return await analytics_svc.build_user_analytics(
+            db, user, tz_offset_min=tz_offset
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "analytics user failed username=%s refresh=%s", username, refresh
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"خطا در ساخت آمار کاربر: {type(exc).__name__}",
+        ) from exc
 
 
 @router.get("/api/analytics/panels")

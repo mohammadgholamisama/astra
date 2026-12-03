@@ -1017,14 +1017,14 @@ export default function OutboundsPage() {
                     spellCheck={false}
                   />
                 ) : (
-                  <textarea
-                    className="ob-textarea"
-                    rows={3}
-                    dir="ltr"
-                    placeholder="vless://uuid@host:443?encryption=none&security=reality&pbk=...&sid=...&sni=...#Out-DE"
-                    value={text}
-                    onChange={(e) => setText(e.target.value)}
-                  />
+                <textarea
+                  className="ob-textarea"
+                  rows={3}
+                  dir="ltr"
+                  placeholder="vless://uuid@host:443?encryption=none&security=reality&pbk=...&sid=...&sni=...#Out-DE"
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                />
                 )}
                 <div className="ob-compose-foot">
                   <p>

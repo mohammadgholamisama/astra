@@ -1,7 +1,7 @@
-"""Best-effort Iranian mobile operator detection from client IP.
+"""Best-effort Iranian ISP / mobile operator detection from client IP.
 
-Not ASN-perfect (no MaxMind) — covers major published Irancell / MCI / Rightel
-prefixes so panel analytics can break down online users by اپراتور.
+Not ASN-perfect (no MaxMind) — covers major published Irancell / MCI / Rightel /
+Shatel / TCI (مخابرات) prefixes so sub-fetch analytics can label «اینترنت».
 """
 
 from __future__ import annotations
@@ -13,12 +13,15 @@ OPERATOR_LABELS = {
     "irancell": "ایرانسل",
     "mci": "همراه اول",
     "rightel": "رایتل",
+    "shatel": "شاتل",
+    "tci": "مخابرات",
     "other": "سایر / نامشخص",
 }
 
-# Compact public-ish mobile prefixes (IPv4). Updated opportunistically.
+# Compact public-ish mobile / ISP prefixes (IPv4). Updated opportunistically.
 _IRANCELL_CIDRS = [
-    "11.0.0.0/8",  # placeholder removed below — real blocks:
+    "2.144.0.0/14",
+    "5.112.0.0/12",
     "5.120.0.0/13",
     "5.232.0.0/13",
     "31.14.144.0/20",
@@ -43,11 +46,12 @@ _IRANCELL_CIDRS = [
 ]
 
 _MCI_CIDRS = [
-    "2.176.0.0/12",
-    "2.188.0.0/14",
+    "5.22.0.0/17",
     "5.52.0.0/16",
+    "5.106.0.0/17",
     "5.201.128.0/17",
-    "5.232.0.0/14",  # overlap risk — prefer more specific first in matcher
+    "5.208.0.0/17",
+    "5.232.0.0/14",
     "31.2.128.0/17",
     "31.56.0.0/14",
     "37.254.0.0/16",
@@ -66,10 +70,14 @@ _MCI_CIDRS = [
 ]
 
 _RIGHTEL_CIDRS = [
+    "5.62.192.0/19",
     "5.73.0.0/16",
     "5.74.0.0/16",
+    "5.134.160.0/22",
+    "5.200.96.0/19",
     "5.201.0.0/17",
     "31.130.176.0/20",
+    "37.137.0.0/19",
     "37.254.192.0/18",
     "46.224.0.0/16",
     "89.198.0.0/16",
@@ -82,12 +90,34 @@ _RIGHTEL_CIDRS = [
     "188.208.32.0/19",
 ]
 
+# Aria Shatel (AS31549) — home/ADSL/fiber common on Update
+_SHATEL_CIDRS = [
+    "37.202.224.0/20",
+    "84.241.0.0/18",
+    "85.15.0.0/18",
+    "94.182.0.0/16",
+    "94.183.0.0/17",
+    "151.232.0.0/14",
+    "151.238.0.0/15",
+    "151.239.0.0/16",
+]
+
+# TCI / مخابرات ایران (AS58224) — provincial fixed-line
+_TCI_CIDRS = [
+    "2.176.0.0/12",
+    "2.188.0.0/14",
+    "5.53.32.0/19",
+    "5.62.160.0/19",
+    "5.74.0.0/16",
+    "5.75.0.0/17",
+    "5.104.208.0/21",
+    "5.190.0.0/16",
+]
+
 
 def _nets(cidrs: list[str]) -> list[ipaddress.IPv4Network]:
     out: list[ipaddress.IPv4Network] = []
     for c in cidrs:
-        if c.startswith("11."):
-            continue
         try:
             out.append(ipaddress.IPv4Network(c, strict=False))
         except ValueError:
@@ -97,19 +127,22 @@ def _nets(cidrs: list[str]) -> list[ipaddress.IPv4Network]:
     return out
 
 
+# More-specific / ISP-first so Shatel wins over broad Irancell overlaps where needed.
 _NETS: list[tuple[str, list[ipaddress.IPv4Network]]] = [
     ("rightel", _nets(_RIGHTEL_CIDRS)),
+    ("shatel", _nets(_SHATEL_CIDRS)),
     ("irancell", _nets(_IRANCELL_CIDRS)),
     ("mci", _nets(_MCI_CIDRS)),
+    ("tci", _nets(_TCI_CIDRS)),
 ]
 
 
 def classify_operator(ip: str | None) -> str:
-    """Return irancell|mci|rightel|other."""
+    """Return irancell|mci|rightel|shatel|tci|other."""
     raw = (ip or "").strip().split(",")[0].strip()
     if not raw or raw in ("unknown", "127.0.0.1", "::1"):
         return "other"
-    # IPv6: rarely used for Iranian mobile sub fetches — leave other
+    # IPv6: no reliable public prefix map here — keep other (UI labels IPv6)
     if ":" in raw:
         return "other"
     if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", raw):
@@ -127,3 +160,36 @@ def classify_operator(ip: str | None) -> str:
 
 def operator_label(code: str) -> str:
     return OPERATOR_LABELS.get(code, OPERATOR_LABELS["other"])
+
+
+def is_known_operator(code: str | None) -> bool:
+    c = (code or "").strip().lower()
+    return c in OPERATOR_LABELS and c != "other"
+
+
+_GENERIC_ISP_LABELS = {
+    "",
+    "isp",
+    "other",
+    "unknown",
+    "n/a",
+    "na",
+    "نامشخص",
+    "سایر",
+    "سایر / نامشخص",
+    "اینترنت",
+    "شبکه",
+}
+
+
+def looks_like_generic_isp_label(label: str | None) -> bool:
+    """True when stored label is a useless placeholder (not a real ISP/op name)."""
+    raw = (label or "").strip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if low in _GENERIC_ISP_LABELS:
+        return True
+    if raw in _GENERIC_ISP_LABELS:
+        return True
+    return False

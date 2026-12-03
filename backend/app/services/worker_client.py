@@ -215,39 +215,47 @@ async def ping_worker(
     token: str,
     timeout: float = 4.0,
     tries: int = 3,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, int | None]:
     """Health-check a worker agent with short retries.
 
-    Transient ConnectError / dead keepalives used to flip Settings «تست» to
-    false قطع. Retry quickly; on connect failures use a fresh one-shot client
-    so a poisoned shared pool cannot sticky-fail the probe.
+    Returns ``(ok, error, rtt_ms)``. ``rtt_ms`` is only the successful HTTP
+    round-trip (not retries/sleeps) so UI probe latency stays honest.
+    On connect failures use a fresh one-shot client so a poisoned shared pool
+    cannot sticky-fail the probe.
     """
     url = normalize_panel_base_url(base_url).rstrip("/") + "/health"
     headers = {"Authorization": f"Bearer {token}"}
     last_err = "agent unreachable"
     n = max(1, int(tries))
     for attempt in range(n):
-        use_fresh = attempt > 0
+        # Always prefer a dedicated client for UI-accurate RTT (no pool wait).
+        use_fresh = True
         client: httpx.AsyncClient | None = None
         owned = False
         try:
             if use_fresh:
                 client = httpx.AsyncClient(
-                    timeout=httpx.Timeout(float(timeout), connect=min(3.5, float(timeout))),
+                    timeout=httpx.Timeout(
+                        float(timeout), connect=min(2.0, float(timeout))
+                    ),
                     verify=False,
-                    limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+                    limits=httpx.Limits(
+                        max_connections=2, max_keepalive_connections=0
+                    ),
                     http2=False,
                 )
                 owned = True
             else:
                 client = await _shared_http()
+            t0 = time.monotonic()
             res = await client.get(url, headers=headers, timeout=float(timeout))
+            rtt_ms = int((time.monotonic() - t0) * 1000)
             if res.status_code == 200:
-                return True, ""
+                return True, "", max(0, rtt_ms)
             last_err = f"HTTP {res.status_code}"
             # 401/403 won't heal on retry — stop early.
             if res.status_code in (401, 403):
-                return False, last_err
+                return False, last_err, None
         except Exception as exc:  # noqa: BLE001
             last_err = str(exc).strip() or exc.__class__.__name__
             # Shared pool may be wedged — drop it so the next attempt is clean.
@@ -274,8 +282,8 @@ async def ping_worker(
                 except Exception:  # noqa: BLE001
                     pass
         if attempt + 1 < n:
-            await asyncio.sleep(0.15 + 0.2 * attempt)
-    return False, last_err[:300]
+            await asyncio.sleep(0.08 + 0.1 * attempt)
+    return False, last_err[:300], None
 
 
 async def exec_on_worker(
@@ -348,6 +356,40 @@ async def push_assignments(
         return False, f"HTTP {res.status_code}: {(res.text or '')[:200]}"
     except Exception as exc:  # noqa: BLE001
         return False, str(exc)[:300]
+
+
+def _is_transient_worker_err(err: str | None) -> bool:
+    """True when worker/panel path looks like timeout/transport — safe to retry local.
+
+    Empty errors (httpx ConnectError with blank str) count as transient: Sanaei
+    often surfaces as ``sanaei request failed: `` with no detail.
+    """
+    e = (err or "").strip().lower()
+    if not e:
+        return True
+    markers = (
+        "timeout",
+        "timed out",
+        "timeouterror",
+        "cancelled",
+        "canceled",
+        "worker unreachable",
+        "connecterror",
+        "connect ",
+        "connection",
+        "reset by peer",
+        "broken pipe",
+        "network",
+        "temporarily unavailable",
+        "sanaei request failed",
+        "ssl",
+        "eof occurred",
+        "readerror",
+        "writeerror",
+        "pool timeout",
+        "server disconnected",
+    )
+    return any(m in e for m in markers)
 
 
 class WorkerRoutedAdapter:
@@ -460,32 +502,78 @@ class WorkerRoutedAdapter:
             return local
         return got if got is not None else local
 
-    async def create_user(self, payload: UserPayload) -> AdapterResult:
-        got = await self._via_worker(
-            "create_user", {"payload": _payload_dict(payload)}
-        )
-        if got is not None:
+    async def _mutate_failover(
+        self,
+        op: str,
+        args: dict[str, Any],
+        local_coro,
+        *,
+        worker_budget: float = 16.0,
+    ) -> AdapterResult:
+        """Try worker briefly; on miss/timeout fall back to master→panel.
+
+        Panel Test already failovers (light status). Create/modify used to keep
+        the worker's failure when the tunnel path timed out even though the
+        same panel answers from Astra in ~25s — false «خطا» after green Test.
+        Cap the worker hop so provision budgets still leave room for local.
+        """
+        prev_to = self._op_timeout
+        self._op_timeout = min(prev_to, float(worker_budget))
+        try:
+            got = await self._via_worker(op, args)
+        finally:
+            self._op_timeout = prev_to
+        if got is not None and got.success:
             return got
-        return await self._local.create_user(payload)
+        if got is not None and not _is_transient_worker_err(got.error):
+            # Definite panel rejection (auth, validation, already exists…) —
+            # do not double-create from master.
+            return got
+        try:
+            local = await local_coro()
+        except Exception as exc:  # noqa: BLE001
+            if got is not None:
+                return got
+            return AdapterResult(
+                success=False,
+                error=str(exc).strip() or exc.__class__.__name__,
+            )
+        if local.success:
+            if got is not None and (got.error or "").strip():
+                logger.info(
+                    "worker mutate failover→local worker=%s op=%s was=%s",
+                    self._worker_id,
+                    op,
+                    (got.error or "")[:120],
+                )
+            return local
+        return got if got is not None else local
+
+    async def create_user(self, payload: UserPayload) -> AdapterResult:
+        return await self._mutate_failover(
+            "create_user",
+            {"payload": _payload_dict(payload)},
+            lambda: self._local.create_user(payload),
+            worker_budget=16.0,
+        )
 
     async def modify_user(self, payload: UserPayload) -> AdapterResult:
-        got = await self._via_worker(
-            "modify_user", {"payload": _payload_dict(payload)}
+        return await self._mutate_failover(
+            "modify_user",
+            {"payload": _payload_dict(payload)},
+            lambda: self._local.modify_user(payload),
+            worker_budget=16.0,
         )
-        if got is not None:
-            return got
-        return await self._local.modify_user(payload)
 
     async def delete_user(
         self, username: str, remote_id: str | None = None
     ) -> AdapterResult:
-        got = await self._via_worker(
+        return await self._mutate_failover(
             "delete_user",
             {"username": username, "remote_id": remote_id},
+            lambda: self._local.delete_user(username, remote_id),
+            worker_budget=12.0,
         )
-        if got is not None:
-            return got
-        return await self._local.delete_user(username, remote_id)
 
     async def get_usage(
         self,

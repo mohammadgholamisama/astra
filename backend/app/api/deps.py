@@ -80,6 +80,89 @@ async def get_current_admin(
         admin = await db.get(Admin, record.admin_id)
         if not admin or not admin.is_active:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Admin inactive")
+        # X-Api-Key: (1) hard-deny (2) curated eligible only (3) docs ceiling
+        # (4) per-key allowed_routes. Panel JWT keeps full access.
+        try:
+            from app.services.docs_access import (
+                api_key_path_hard_denied,
+                is_api_key_route_eligible,
+                is_route_allowed,
+                is_route_allowed_for_key,
+            )
+
+            method = (request.method or "GET").upper()
+            path = request.url.path or "/"
+            api_label = f"{method} {path}"
+            if api_key_path_hard_denied(path):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "API_KEY_ROUTE_DENIED",
+                        "message": (
+                            f"با این توکن به این API دسترسی ندارید: {api_label}. "
+                            "این مسیر برای کلید API همیشه مسدود است."
+                        ),
+                        "method": method,
+                        "path": path,
+                        "api": api_label,
+                    },
+                )
+            if not is_api_key_route_eligible(method, path):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "API_KEY_ROUTE_DENIED",
+                        "message": (
+                            f"با این توکن به این API دسترسی ندارید: {api_label}. "
+                            "این endpoint در لیست قابل‌اعطای کلید API نیست."
+                        ),
+                        "method": method,
+                        "path": path,
+                        "api": api_label,
+                    },
+                )
+            if not is_route_allowed(method, path):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "API_KEY_ROUTE_DENIED",
+                        "message": (
+                            f"با این توکن به این API دسترسی ندارید: {api_label}. "
+                            "این endpoint در «دسترسی مستندات API» روشن نیست."
+                        ),
+                        "method": method,
+                        "path": path,
+                        "api": api_label,
+                    },
+                )
+            key_scopes = getattr(record, "allowed_routes", None)
+            if not is_route_allowed_for_key(key_scopes, method, path):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "API_KEY_SCOPE_DENIED",
+                        "message": (
+                            f"با این توکن به این API دسترسی ندارید: {api_label}. "
+                            "برای این کلید در پنل → کلیدهای API این دسترسی را فعال کنید."
+                        ),
+                        "method": method,
+                        "path": path,
+                        "api": api_label,
+                        "key_id": int(record.id),
+                        "key_prefix": str(getattr(record, "key_prefix", "") or ""),
+                    },
+                )
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            # Fail closed for API keys if allowlist cannot be evaluated.
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "API_KEY_ROUTE_DENIED",
+                    "message": "با این توکن دسترسی بررسی نشد؛ درخواست رد شد",
+                },
+            )
         return admin
 
     # 2) Bearer JWT

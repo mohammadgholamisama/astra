@@ -737,6 +737,33 @@ def _schedule_bg_maintain(user_id: int, *, force: bool = False) -> None:
         pass
 
 
+def _schedule_record_sub_fetch(
+    request: Request,
+    user_id: int,
+    *,
+    is_probe: bool = False,
+) -> None:
+    """Log device + ISP on every real Update/open (including cache hits)."""
+    if is_probe or not user_id:
+        return
+    try:
+        from app.services.user_analytics import record_sub_fetch
+
+        hdrs = {k: v for k, v in request.headers.items()}
+        client_host = request.client.host if request.client else None
+        asyncio.create_task(
+            record_sub_fetch(
+                user_id=int(user_id),
+                headers=hdrs,
+                client_host=client_host,
+                is_probe=False,
+            ),
+            name=f"astra-sub-fetch-{int(user_id)}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _schedule_bg_usage(user_id: int) -> None:
     """Debounced live usage pull after each real client sub refresh."""
     from app.services.orchestrator import mark_live_usage_priority
@@ -2205,6 +2232,9 @@ async def get_subscription(token: str, request: Request):
                     if proxy.id:
                         mark_live_usage_priority(int(proxy.id))
                         _schedule_bg_usage(int(proxy.id))
+                        _schedule_record_sub_fetch(
+                            request, int(proxy.id), is_probe=is_probe
+                        )
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -2325,6 +2355,7 @@ async def _serve_subscription_db(
             except Exception:  # noqa: BLE001
                 pass
             _schedule_bg_usage(uid_safe)
+            _schedule_record_sub_fetch(request, uid_safe, is_probe=is_probe)
             # Maintain only on debounce — not every Update tap.
             _schedule_bg_maintain(uid_safe)
             # Emergency/raw cache → keep upgrading to group config_tag names
@@ -2437,24 +2468,7 @@ async def _serve_subscription_db(
                     _schedule_bg_usage(uid_safe)
                 except Exception:  # noqa: BLE001
                     pass
-                try:
-                    from app.services.user_analytics import record_sub_fetch
-
-                    hdrs = {k: v for k, v in request.headers.items()}
-                    client_host = (
-                        request.client.host if request.client else None
-                    )
-                    asyncio.create_task(
-                        record_sub_fetch(
-                            user_id=uid_safe,
-                            headers=hdrs,
-                            client_host=client_host,
-                            is_probe=False,
-                        ),
-                        name=f"astra-sub-fetch-{uid_safe}",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                _schedule_record_sub_fetch(request, uid_safe, is_probe=False)
 
                 def _headers_ordered(b: bytes) -> dict[str, str]:
                     digest = hashlib.sha256(b or b"").hexdigest()[:12]
@@ -2511,24 +2525,7 @@ async def _serve_subscription_db(
                     _schedule_bg_usage(uid_safe)
                 except Exception:  # noqa: BLE001
                     pass
-                try:
-                    from app.services.user_analytics import record_sub_fetch
-
-                    hdrs = {k: v for k, v in request.headers.items()}
-                    client_host = (
-                        request.client.host if request.client else None
-                    )
-                    asyncio.create_task(
-                        record_sub_fetch(
-                            user_id=uid_safe,
-                            headers=hdrs,
-                            client_host=client_host,
-                            is_probe=False,
-                        ),
-                        name=f"astra-sub-fetch-{uid_safe}",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+                _schedule_record_sub_fetch(request, uid_safe, is_probe=False)
 
                 def _headers_fast(b: bytes) -> dict[str, str]:
                     digest = hashlib.sha256(b or b"").hexdigest()[:12]
@@ -2561,23 +2558,8 @@ async def _serve_subscription_db(
         return PlainTextResponse("Temporarily unavailable", status_code=503)
 
     # Analytics: log sub opens (HTML + feed) so quota-watch prioritizes them
-    try:
-        if not is_probe:
-            from app.services.user_analytics import record_sub_fetch
-
-            hdrs = {k: v for k, v in request.headers.items()}
-            client_host = request.client.host if request.client else None
-            asyncio.create_task(
-                record_sub_fetch(
-                    user_id=int(user.id),
-                    headers=hdrs,
-                    client_host=client_host,
-                    is_probe=False,
-                ),
-                name=f"astra-sub-fetch-{int(user.id)}",
-            )
-    except Exception:  # noqa: BLE001
-        pass
+    if not is_probe:
+        _schedule_record_sub_fetch(request, int(user.id), is_probe=False)
 
     # Live usage MUST NOT block the VPN feed. Waiting on remotes here made
     # Cloudflare/edge return 503 and apps showed «آپدیت نشد» while browser HTML
@@ -3169,6 +3151,7 @@ async def subscription_page(
         return HTMLResponse(_fallback_sub_html(), status_code=200)
     if not user:
         return _sub_not_found_response(request, force_html=True)
+    _schedule_record_sub_fetch(request, int(user.id), is_probe=False)
     return await _render_info_page(
         db,
         token,

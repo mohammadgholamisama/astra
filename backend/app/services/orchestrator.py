@@ -5,7 +5,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -123,8 +123,67 @@ def _is_not_found_err(err: str | None) -> bool:
     )
 
 
+def _is_orm_session_err(err: str | None) -> bool:
+    """Internal SQLAlchemy async misuse — never a real panel/user fault."""
+    low = (err or "").lower()
+    return any(
+        x in low
+        for x in (
+            "greenlet_spawn",
+            "await_only",
+            "missinggreenlet",
+            "detachedinstance",
+            "not bound to a session",
+            "missinggreenlet",
+            "/e/20/xd2s",
+            "خطای داخلی همگام",
+        )
+    )
+
+
+def _is_blank_transport_err(err: str | None) -> bool:
+    """Empty / detail-less transport failures (classic Sanaei ``request failed: ``)."""
+    if _is_orm_session_err(err):
+        return True
+    raw = (err or "").strip()
+    if not raw:
+        return True
+    low = raw.lower().rstrip(":").strip()
+    if low in {
+        "sanaei request failed",
+        "request failed",
+        "خطای نامشخص",
+        "خطای پنل",
+        "ایجاد در پنل ناموفق",
+        "timeout/unreachable",
+        "connecterror",
+        "timeouterror",
+        "readerror",
+        "writeerror",
+        "all connection attempts failed",
+    }:
+        return True
+    if "all connection attempts failed" in low or "ssl connection timeout" in low:
+        return True
+    # ``sanaei request failed: `` / ``…failed: ConnectError`` with no useful body
+    if "request failed" in low:
+        after = raw.split(":", 1)[1].strip() if ":" in raw else ""
+        if not after or after.lower() in {
+            "connecterror",
+            "timeouterror",
+            "readerror",
+            "writeerror",
+            "cancellederror",
+            "cancelederror",
+        }:
+            return True
+    return False
+
+
 def _is_timeout_err(err: str | None) -> bool:
     """Operation timed out — panel may still be up (slow / busy)."""
+    if _is_blank_transport_err(err) or _is_orm_session_err(err):
+        return True
     low = (err or "").lower()
     return any(
         x in low
@@ -139,13 +198,14 @@ def _is_timeout_err(err: str | None) -> bool:
             "تایم‌اوت",
             "تایم اوت",
             "تایم‌اوت شد",
+            "sanaei request failed",
         )
     )
 
 
 def _is_unreachable_err(err: str | None) -> bool:
     """Network / timeout / DNS — remote may be slow or briefly unreachable."""
-    if _is_timeout_err(err):
+    if _is_timeout_err(err) or _is_blank_transport_err(err):
         return True
     low = (err or "").lower()
     return any(
@@ -169,6 +229,9 @@ def _is_unreachable_err(err: str | None) -> bool:
             "504",
             "قطع",
             "در دسترس",
+            "worker unreachable",
+            "broken pipe",
+            "server disconnected",
         )
     )
 
@@ -469,63 +532,78 @@ def _format_remote_error(
     err: str | None,
     username: str | None = None,
 ) -> str:
-    """Human-readable panel error for admin UI (Persian + original detail)."""
-    pname = (panel.name if panel else None) or "پنل"
+    """Human-readable panel error for admin UI (Persian first, then tech detail)."""
+    pname = "پنل"
     ptype = ""
-    if panel is not None:
-        raw = getattr(panel, "type", None)
-        ptype = raw.value if hasattr(raw, "value") else (str(raw) if raw else "")
     base = ""
     if panel is not None:
-        base = str(getattr(panel, "base_url", "") or "").rstrip("/")
+        try:
+            pname = (getattr(panel, "name", None) or "پنل")
+            raw = getattr(panel, "type", None)
+            ptype = raw.value if hasattr(raw, "value") else (str(raw) if raw else "")
+            base = str(getattr(panel, "base_url", "") or "").rstrip("/")
+        except Exception:  # noqa: BLE001 — DetachedInstanceError / MissingGreenlet
+            pname = "پنل"
     detail = (err or "").strip() or "خطای نامشخص"
-    parts = [f"عملیات: {action}", f"پنل: {pname}"]
+    # Never surface raw SQLAlchemy session errors as the "panel response"
+    orm_hit = _is_orm_session_err(detail)
+    if orm_hit:
+        detail = (
+            "خطای داخلی همگام‌سازی (Session) — دوباره تلاش کنید؛ "
+            "این خطای پنل نیست و با تلاش مجدد باید برطرف شود"
+        )
+
+    # Lead with what the admin must understand — not raw English / empty failures.
+    if orm_hit:
+        summary = "خطای داخلی Astra موقع همگام‌سازی (نه قطعی پنل)"
+        how = "«تلاش مجدد» بزنید؛ درخواست دوباره به پنل ارسال می‌شود."
+    elif _is_auth_err(detail):
+        summary = "یوزر/رمز ورود این پنل در Astra اشتباه است"
+        how = "در تنظیمات پنل یوزر و پسورد (یا توکن) را درست کنید؛ تا آن وقت تلاش مجدد بی‌فایده است."
+    elif _is_capacity_err(detail):
+        summary = "ظرفیت گروه روی پنل پر است (سقف کاربر)"
+        how = "جا خالی کنید یا group_ids را عوض کنید؛ این قطع اتصال نیست."
+    elif _is_username_taken_err(detail):
+        summary = "این نام روی پنل قبلاً گرفته شده"
+        how = "Astra معمولاً با پسوند یکتا مثل name_p35 دوباره می‌سازد؛ اگر ماند، روی پنل همان نام را چک کنید."
+    elif _is_not_found_err(detail):
+        summary = "کاربر روی این پنل پیدا نشد"
+        how = "هنوز ساخته نشده یا از پنل پاک شده — «تلاش مجدد» دوباره می‌سازد."
+    elif _is_blank_transport_err(detail) or _is_timeout_err(detail):
+        summary = (
+            "پنل موقع ساخت/آپدیت جواب نداد (کند، شلوغ، یا قطع لحظه‌ای) "
+            "— مشکل از نام کاربر یا پسوند _p… نیست"
+        )
+        how = (
+            "اگر «تست اتصال» پنل سبز است، «تلاش مجدد» بزنید. "
+            "اگر تست هم قرمز است، پنل/تونل را بررسی کنید."
+        )
+    elif _is_unreachable_err(detail):
+        summary = "ارتباط شبکه با پنل برقرار نشد"
+        how = (
+            "ممکن است فقط از سرور Astra نرسد؛ تست اتصال را بزنید و بعد تلاش مجدد."
+        )
+    else:
+        summary = "عملیات روی این پنل ناموفق بود"
+        how = "متن «جزئیات فنی» را ببینید؛ معمولاً با تلاش مجدد یا اصلاح تنظیمات پنل رفع می‌شود."
+
+    parts = [
+        f"خلاصه: {summary}",
+        f"چکار کنید: {how}",
+        f"عملیات: {action}",
+        f"پنل: {pname}",
+    ]
     if ptype:
         parts.append(f"نوع: {ptype}")
     if username:
-        parts.append(f"یوزرنیم ریموت: {username}")
+        uname_line = f"نام روی پنل: {username}"
+        if "_p" in str(username):
+            uname_line += " (پسوند _p… فقط برای یکتا بودن است؛ خودش خطا نیست)"
+        parts.append(uname_line)
     if base:
         parts.append(f"آدرس: {base}")
-    if _is_auth_err(detail):
-        parts.append(
-            "علت: نام کاربری یا رمز ورود این پنل در Astra اشتباه است. "
-            "تا در تنظیمات پنل درست نشود، خطاهای این پنل با تلاش مجدد رفع نمی‌شوند."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    elif _is_capacity_err(detail):
-        parts.append(
-            "علت: پنل وصل است ولی ظرفیت گروه ریموت پر است "
-            "(مثلاً سقف ۳۰۰۰ کاربر). این خطای قطع اتصال نیست — "
-            "تا جا خالی شود یا group_ids عوض شود ساخت ممکن نیست."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    elif _is_username_taken_err(detail):
-        parts.append(
-            "علت: یوزرنیم روی این پنل تکراری/رزرو است "
-            "(احتمالاً ادمین دیگر). Astra باید با نام یکتا مثل name_p{panel} بسازد."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    elif _is_not_found_err(detail):
-        parts.append(
-            "علت: کاربر روی این پنل وجود ندارد "
-            "(هنوز ساخته نشده یا از پنل حذف شده)."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    elif _is_timeout_err(detail):
-        parts.append(
-            "علت: این درخواست طول کشید و تایم‌اوت شد — لزوماً یعنی پنل قطع نیست "
-            "(ممکن است کند/شلوغ باشد). تلاش مجدد خودکار دوباره می‌سازد."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    elif _is_unreachable_err(detail):
-        parts.append(
-            "علت: ارتباط با پنل برقرار نشد (شبکه). "
-            "اگر پنل از جای دیگر باز می‌شود، ممکن است فقط از سرور Astra موقتاً نرسد؛ "
-            "تلاش مجدد خودکار ادامه می‌دهد."
-        )
-        parts.append(f"پاسخ پنل: {detail}")
-    else:
-        parts.append(f"پاسخ پنل: {detail}")
+    tech = detail if detail and detail != "خطای نامشخص" else "(پنل جزئیات بیشتری برنگرداند)"
+    parts.append(f"جزئیات فنی: {tech}")
     return "\n".join(parts)
 
 
@@ -1253,7 +1331,8 @@ async def provision_user_on_panels(
         if panel.type == PanelType.astra:
             panel_timeout = max(float(create_timeout), 35.0)
         elif panel.type == PanelType.sanaei:
-            panel_timeout = max(float(create_timeout), 42.0)
+            # Worker hop (~16s) + local create on hot 3x-ui (~26–35s).
+            panel_timeout = max(float(create_timeout), 55.0)
         else:
             panel_timeout = float(create_timeout)
         try:
@@ -1782,9 +1861,20 @@ async def provision_users_batch(
                     await sdb.commit()
                     return "pend"
                 acc.status = PanelAccountStatus.error
-                acc.error_message = (
-                    result.error or "ایجاد در پنل ناموفق"
-                )[:400]
+                # Resolve panel for readable error (may be detached from outer scope).
+                panel_row = None
+                try:
+                    from app.models.panel import Panel as _Panel
+
+                    panel_row = await sdb.get(_Panel, int(panel_id))
+                except Exception:  # noqa: BLE001
+                    panel_row = None
+                acc.error_message = _format_remote_error(
+                    panel_row,
+                    action="ساخت کاربر",
+                    err=result.error or "ایجاد در پنل ناموفق",
+                    username=preferred,
+                )
                 await sdb.commit()
                 return "err"
         except Exception:  # noqa: BLE001
@@ -1910,8 +2000,20 @@ async def _finish_leftover_provision(
                         acc.status = PanelAccountStatus.pending
                         acc.error_message = None
                     else:
+                        panel_row = None
+                        try:
+                            from app.models.panel import Panel as _Panel
+
+                            panel_row = await db.get(_Panel, int(acc.panel_id))
+                        except Exception:  # noqa: BLE001
+                            panel_row = None
                         acc.status = PanelAccountStatus.error
-                        acc.error_message = msg
+                        acc.error_message = _format_remote_error(
+                            panel_row,
+                            action="ساخت کاربر",
+                            err=msg or "خطای پنل",
+                            username=acc.remote_username,
+                        )
                 else:
                     result = (
                         raw if isinstance(raw, AdapterResult) else _fail_result("خطای پنل")
@@ -1937,8 +2039,20 @@ async def _finish_leftover_provision(
                         acc.status = PanelAccountStatus.pending
                         acc.error_message = None
                     else:
+                        panel_row = None
+                        try:
+                            from app.models.panel import Panel as _Panel
+
+                            panel_row = await db.get(_Panel, int(acc.panel_id))
+                        except Exception:  # noqa: BLE001
+                            panel_row = None
                         acc.status = PanelAccountStatus.error
-                        acc.error_message = (result.error or "ایجاد در پنل ناموفق")[:400]
+                        acc.error_message = _format_remote_error(
+                            panel_row,
+                            action="ساخت کاربر",
+                            err=result.error or "ایجاد در پنل ناموفق",
+                            username=acc.remote_username or result.remote_username,
+                        )
                 await db.commit()
                 try:
                     invalidate_user_feed_cache(uid)
@@ -2173,11 +2287,12 @@ async def _provision_account_now(account_id: int) -> bool:
                     remote_username=preferred,
                     active_panel_count=active_panel_n,
                 )
-                _touch_panel_for_detach(panel)
+                # Freeze before commit/session-close — rollback-on-return would
+                # otherwise DetachedInstanceError on get_adapter(panel).
                 job = {
                     "account_id": int(acc.id),
                     "user_id": uid,
-                    "panel": panel,
+                    "panel": _freeze_panel_for_bg(panel),
                     "payload": payload,
                     "astra_username": str(user.username or ""),
                     "remote_id": (acc.remote_id or "").strip() or None,
@@ -2212,8 +2327,8 @@ async def _provision_account_now(account_id: int) -> bool:
             if ptype == PanelType.astra:
                 panel_timeout = 22.0
             elif ptype == PanelType.sanaei:
-                # Overloaded 3x-UI panels (CPU~100%) often need 35–45s to create.
-                panel_timeout = 42.0
+                # Worker miss + local create on overloaded 3x-UI often needs 50s+.
+                panel_timeout = 55.0
             else:
                 panel_timeout = 22.0
             try:
@@ -5307,14 +5422,27 @@ async def sync_modify_user(
             if res.links:
                 account.links = res.links
             if res.used_traffic is not None and int(res.used_traffic) >= 0:
-                prev = int(account.used_traffic or 0)
+                # Trust a successful remote fetch — including real resets to 0.
+                # Failed fetches never reach here (res.success). The old
+                # max(prev, got==0) made Pasarguard/Marzban resets look like
+                # no-ops and kept pre-reset volume on the sub.
                 got = int(res.used_traffic or 0)
-                if panel and panel.type == PanelType.astra:
+                before = int(account.used_traffic or 0)
+                last = getattr(account, "last_remote_raw", None)
+                last_i = int(last) if last is not None else None
+                # Worker meter_cache can still return a pre-reset peak after we
+                # already stored a low watermark — do not revive it.
+                stale_revive = (
+                    account.last_sync_at is not None
+                    and last_i is not None
+                    and last_i <= 50 * 1024 * 1024
+                    and got >= last_i + 200 * 1024 * 1024
+                    and got > before
+                )
+                if not stale_revive:
                     account.used_traffic = got
-                else:
-                    account.used_traffic = (
-                        max(prev, got) if prev > 0 and got == 0 else got
-                    )
+                    if hasattr(account, "last_remote_raw"):
+                        account.last_remote_raw = got
             account.error_message = QUOTA_FROZEN_MARK if blocked else None
             account.last_sync_at = now
             # Never dirty panels.last_ok_at during freeze: long HTTP leaves the
@@ -6726,6 +6854,13 @@ async def sweep_stale_panel_errors(db: AsyncSession) -> dict[str, int]:
                      OR pa.error_message ILIKE '%Too many open files%'
                      OR pa.error_message ILIKE '%queuepool%'
                      OR pa.error_message ILIKE '%remaining connection slots%'
+                     OR pa.error_message ILIKE '%greenlet_spawn%'
+                     OR pa.error_message ILIKE '%await_only%'
+                     OR pa.error_message ILIKE '%MissingGreenlet%'
+                     OR pa.error_message ILIKE '%DetachedInstance%'
+                     OR pa.error_message ILIKE '%not bound to a Session%'
+                     OR pa.error_message ILIKE '%خطای داخلی همگام%'
+                     OR pa.error_message ILIKE '%sanaei request failed%'
                   )
                   AND pa.error_message NOT ILIKE '%401%'
                   AND pa.error_message NOT ILIKE '%unauthorized%'
@@ -6852,13 +6987,44 @@ async def _retry_all_failed_accounts_inner(
 ) -> dict:
     t0 = time.monotonic()
     stats = _empty_retry_all_stats()
+    # Never ORM-load the whole 50k pending backlog — that held the DB session
+    # open through remote I/O and aborted with «connection is closed».
+    lim = int(limit_accounts) if limit_accounts and int(limit_accounts) > 0 else 1200
+    lim = max(40, min(lim, 2500))
+    candidate_cap = min(8000, max(lim * 4, lim))
+    prio = case(
+        (PanelAccount.status == PanelAccountStatus.error, 0),
+        (
+            and_(
+                PanelAccount.status == PanelAccountStatus.pending,
+                func.coalesce(PanelAccount.error_message, "") != "",
+            ),
+            1,
+        ),
+        else_=2,
+    )
+    id_rows = (
+        await db.execute(
+            select(PanelAccount.id)
+            .join(Panel, Panel.id == PanelAccount.panel_id)
+            .join(User, User.id == PanelAccount.user_id)
+            .where(
+                PanelAccount.status.in_(
+                    (PanelAccountStatus.error, PanelAccountStatus.pending)
+                ),
+                Panel.is_active.is_(True),
+                User.status == UserStatus.active,
+            )
+            .order_by(prio.asc(), PanelAccount.id.asc())
+            .limit(candidate_cap)
+        )
+    ).all()
+    cand_ids = [int(r[0]) for r in id_rows if r and r[0]]
+    if not cand_ids:
+        return stats
     result = await db.execute(
         select(PanelAccount)
-        .where(
-            PanelAccount.status.in_(
-                (PanelAccountStatus.error, PanelAccountStatus.pending)
-            )
-        )
+        .where(PanelAccount.id.in_(cand_ids))
         .options(
             selectinload(PanelAccount.panel),
             selectinload(PanelAccount.user),
@@ -6869,6 +7035,11 @@ async def _retry_all_failed_accounts_inner(
     if not failed:
         return stats
     start_error_users = {int(a.user_id) for a in failed}
+    logger.info(
+        "retry-all candidates=%s lim=%s (error-first; skip empty-pending flood)",
+        len(failed),
+        lim,
+    )
 
     live: list[PanelAccount] = []
     dropped = 0
@@ -7056,8 +7227,7 @@ async def _retry_all_failed_accounts_inner(
     # Healthy first, then soft — fair across panels; limit AFTER probe so a
     # broken fat panel (wrong password) cannot eat the whole batch.
     reachable = _fair_round_robin(ok_accounts) + _fair_round_robin(soft_accounts)
-    if limit_accounts is not None and limit_accounts > 0:
-        reachable = reachable[: int(limit_accounts)]
+    reachable = reachable[:lim]
 
     stats["skipped_unreachable"] = skipped
     stats["panels_ok"] = panels_ok_names
@@ -7160,17 +7330,20 @@ async def _retry_all_failed_accounts_inner(
     for _a, panel, _u, _p in jobs:
         pid = int(panel.id)
         if pid not in adapters:
-            adapters[pid] = get_adapter(panel)
+            # Plain copy — commit + long remote I/O must not touch ORM Panel.
+            adapters[pid] = get_adapter(_freeze_panel_for_bg(panel))
 
     sem = asyncio.Semaphore(max(4, min(int(concurrency), 32)))
     create_timeout = float(per_remote_timeout)
     verify_timeout = min(8.0, max(4.0, create_timeout * 0.35))
 
-    async def _remote(
-        account: PanelAccount, panel: Panel, payload: UserPayload
-    ) -> AdapterResult:
-        adapter = adapters[int(panel.id)]
-        prefer_modify = bool((account.remote_username or "").strip())
+    async def _remote(job: dict) -> AdapterResult:
+        """Pure remote I/O — never touch ORM (post-commit MissingGreenlet)."""
+        adapter = adapters[int(job["panel_id"])]
+        payload: UserPayload = job["payload"]
+        remote_id = job.get("remote_id")
+        prefer_modify = bool(job.get("prefer_modify"))
+        astra_username = str(job.get("astra_username") or payload.username or "")
         try:
             async with sem:
                 if prefer_modify:
@@ -7191,7 +7364,7 @@ async def _retry_all_failed_accounts_inner(
                         verified = await _verify_remote_user_exists(
                             adapter,
                             payload.username,
-                            account.remote_id,
+                            remote_id,
                             timeout=verify_timeout,
                         )
                         if verified:
@@ -7207,7 +7380,7 @@ async def _retry_all_failed_accounts_inner(
                         verified = await _verify_remote_user_exists(
                             adapter,
                             payload.username,
-                            account.remote_id,
+                            remote_id,
                             timeout=verify_timeout,
                         )
                         if verified:
@@ -7219,7 +7392,7 @@ async def _retry_all_failed_accounts_inner(
                 verified = await _verify_remote_user_exists(
                     adapter,
                     payload.username,
-                    account.remote_id,
+                    remote_id,
                     timeout=verify_timeout,
                 )
                 if verified:
@@ -7229,10 +7402,8 @@ async def _retry_all_failed_accounts_inner(
                 return await create_user_with_collision_alias(
                     adapter,
                     payload,
-                    astra_username=account.user.username
-                    if account.user
-                    else payload.username,
-                    panel_id=panel.id,
+                    astra_username=astra_username or payload.username,
+                    panel_id=int(job["panel_id"]),
                     timeout=create_timeout,
                     max_alias_attempts=1,
                     probe_timeout=min(6.0, verify_timeout),
@@ -7245,7 +7416,7 @@ async def _retry_all_failed_accounts_inner(
                 verified = await _verify_remote_user_exists(
                     adapter,
                     payload.username,
-                    account.remote_id,
+                    remote_id,
                     timeout=verify_timeout,
                 )
                 if verified:
@@ -7261,10 +7432,35 @@ async def _retry_all_failed_accounts_inner(
         max(float(overall_timeout), 20.0 + waves * float(per_remote_timeout)),
     )
 
-    tasks = [
-        asyncio.create_task(_remote(account, panel, payload))
-        for account, panel, _user, payload in jobs
+    # Snapshot every field needed for remote I/O BEFORE commit/rollback.
+    # Touching account.user after release → greenlet_spawn / await_only (xd2s).
+    job_meta = [
+        {
+            "account_id": int(account.id),
+            "panel_id": int(panel.id),
+            "user_name": str(
+                (user.username if user is not None else None) or payload.username or ""
+            ),
+            "astra_username": str(
+                (user.username if user is not None else None) or payload.username or ""
+            ),
+            "payload": payload,
+            "remote_id": (account.remote_id or "").strip() or None,
+            "prefer_modify": bool((account.remote_username or "").strip()),
+        }
+        for account, panel, user, payload in jobs
     ]
+
+    # Release DB connection before long remote I/O (idle pool kills otherwise).
+    try:
+        await db.commit()
+    except Exception:  # noqa: BLE001
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    tasks = [asyncio.create_task(_remote(meta)) for meta in job_meta]
     _done, pending = await asyncio.wait(tasks, timeout=budget)
     for t in pending:
         t.cancel()
@@ -7277,14 +7473,14 @@ async def _retry_all_failed_accounts_inner(
     async def _apply_success(
         account: PanelAccount,
         panel: Panel,
-        user: User,
         payload: UserPayload,
         remote: AdapterResult,
+        user_name: str,
     ) -> None:
         nonlocal recovered
         account.status = PanelAccountStatus.active
         account.remote_username = (
-            remote.remote_username or payload.username or user.username
+            remote.remote_username or payload.username or user_name
         )
         account.remote_id = remote.remote_id or account.remote_id
         account.uuid = remote.uuid or account.uuid
@@ -7295,22 +7491,28 @@ async def _retry_all_failed_accounts_inner(
         panel.last_ok_at = now
         recovered += 1
 
-    for (account, panel, user, payload), task in zip(jobs, tasks):
+    for meta, task in zip(job_meta, tasks):
+        account = await db.get(PanelAccount, int(meta["account_id"]))
+        panel = await db.get(Panel, int(meta["panel_id"]))
+        payload = meta["payload"]
+        user_name = str(meta["user_name"] or payload.username or "")
+        if account is None:
+            continue
+        if panel is None:
+            panel = account.panel
         if task in pending or task.cancelled():
-            # Budget cut — verify existence before leaving a sticky error
-            adapter = adapters.get(int(panel.id))
+            adapter = adapters.get(int(meta["panel_id"]))
             verified = None
             if adapter is not None:
                 verified = await _verify_remote_user_exists(
                     adapter,
                     payload.username,
-                    account.remote_id,
+                    meta.get("remote_id") or account.remote_id,
                     timeout=verify_timeout,
                 )
-            if verified and verified.success:
-                await _apply_success(account, panel, user, payload, verified)
+            if verified and verified.success and panel is not None:
+                await _apply_success(account, panel, payload, verified, user_name)
             else:
-                # Soft pending: heal loop will finish; don't keep fake hard error
                 account.status = PanelAccountStatus.pending
                 account.error_message = None
             continue
@@ -7323,8 +7525,8 @@ async def _retry_all_failed_accounts_inner(
         except Exception as exc:  # noqa: BLE001
             remote = _fail_result(_exc_msg(exc) or "خطای پنل")
 
-        if remote.success:
-            await _apply_success(account, panel, user, payload, remote)
+        if remote.success and panel is not None:
+            await _apply_success(account, panel, payload, remote, user_name)
         elif _is_hard_down_err(remote.error):
             account.status = PanelAccountStatus.error
             account.error_message = _format_remote_error(
@@ -7334,7 +7536,6 @@ async def _retry_all_failed_accounts_inner(
                 username=payload.username,
             )
         elif _is_unreachable_err(remote.error):
-            # Soft / transient — pending for heal, not sticky banner error
             account.status = PanelAccountStatus.pending
             account.error_message = None
         else:
@@ -7362,16 +7563,29 @@ async def _retry_all_failed_accounts_inner(
         except Exception:  # noqa: BLE001
             pass
 
-    # Banner counts only actionable hard errors (not capacity-full / pending)
-    still_error_rows = [
-        a
-        for a in failed
-        if a.status == PanelAccountStatus.error
-        and not _is_capacity_err(a.error_message)
-    ]
-    end_error_users = {int(a.user_id) for a in still_error_rows}
+    # Banner counts: re-query (ORM rows above may be detached after commit).
+    try:
+        rem_rows = (
+            await db.execute(
+                select(PanelAccount.user_id)
+                .join(Panel, Panel.id == PanelAccount.panel_id)
+                .where(
+                    PanelAccount.status == PanelAccountStatus.error,
+                    Panel.is_active.is_(True),
+                )
+            )
+        ).all()
+        end_error_users = {
+            int(r[0])
+            for r in rem_rows
+            if r and r[0] is not None
+        }
+        remaining_n = len(rem_rows)
+    except Exception:  # noqa: BLE001
+        end_error_users = set()
+        remaining_n = 0
     stats["recovered"] = recovered
-    stats["remaining"] = len(still_error_rows)
+    stats["remaining"] = remaining_n
     stats["users_remaining"] = len(end_error_users)
     stats["users_recovered"] = len(start_error_users - end_error_users)
     if "skipped_capacity" not in stats:
@@ -9213,14 +9427,13 @@ async def hydrate_share_links_pool_safe(
             panel = account.panel
             if panel is None:
                 continue
-            _touch_panel_for_detach(panel)
             stored = [
                 str(x).strip() for x in (account.links or []) if x and str(x).strip()
             ]
             jobs.append(
                 {
                     "account_id": int(account.id),
-                    "panel": panel,
+                    "panel": _freeze_panel_for_bg(panel),
                     "stored": stored,
                     "uname": (account.remote_username or username or "").strip(),
                     "rid": account.remote_id
@@ -13102,7 +13315,7 @@ async def _bg_cut_remote_accounts(account_ids: list[int]) -> None:
                             ok_n += 1
                         bump_job(job_id, ok=True)
                         return
-                    panel = _touch_panel_for_detach(acc.panel)
+                    panel = _freeze_panel_for_bg(acc.panel)
                     rid = acc.remote_id or acc.remote_username
                     uuid_val = acc.uuid
                 # Session closed before remote HTTP.

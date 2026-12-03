@@ -1,9 +1,10 @@
 import asyncio
+import re
 import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, load_only, selectinload
@@ -2049,9 +2050,20 @@ async def retry_all_errors(
                 )
             except Exception:  # noqa: BLE001
                 log.debug("retry-errors bg coverage soft-fail", exc_info=True)
-            # Drain leftover pending via high-concurrency provision queue.
+            # Drain actionable rows first (errors + pending-with-message),
+            # then a capped empty-pending wave — never stampede 50k at once.
             try:
+                from sqlalchemy import case, func
+
                 async with AsyncSessionLocal() as sdb:
+                    prio = case(
+                        (PanelAccount.status == PanelAccountStatus.error, 0),
+                        (
+                            func.coalesce(PanelAccount.error_message, "") != "",
+                            1,
+                        ),
+                        else_=2,
+                    )
                     rows = await sdb.execute(
                         select(PanelAccount.id)
                         .where(
@@ -2062,13 +2074,16 @@ async def retry_all_errors(
                                 )
                             )
                         )
-                        .order_by(PanelAccount.id.asc())
-                        .limit(4000)
+                        .order_by(prio.asc(), PanelAccount.id.asc())
+                        .limit(2500)
                     )
                     ids = [int(r[0]) for r in rows.all() if r[0]]
                     await sdb.rollback()
                 if ids:
-                    orchestrator.start_account_provisions(ids)
+                    # Chunk so event loop stays responsive
+                    for i in range(0, len(ids), 400):
+                        orchestrator.start_account_provisions(ids[i : i + 400])
+                        await asyncio.sleep(0.05)
             except Exception:  # noqa: BLE001
                 log.debug("retry-errors bg enqueue soft-fail", exc_info=True)
             # Second wave if backlog remains.
@@ -2137,20 +2152,41 @@ def _like_escape(term: str) -> str:
 
 
 def _username_search_filter(search: str):
-    """Typeahead search: username prefix + display_name contains.
+    """Find users by ordered substring(s) — not prefix-only.
 
-    Previously any clean 2+ char term forced *exact* username equality, so
-    typing ``Fa`` → ``Fas`` → ``Fast`` emptied the list until the full name
-    was entered. Prefix match restores progressive search and stays index-friendly.
+    ``user270`` matches ``Fastt_user270_6``. Space-separated tokens must appear
+    in order (``fastt 270`` → ``%fastt%270%``). Also checks display_name, note,
+    and non-deleted remote_username. Read-only filter — never deletes accounts.
     """
     term = (search or "").strip()
     if not term:
         return User.id.is_not(None)
-    esc = _like_escape(term)
-    clauses = [User.username.ilike(f"{esc}%", escape="\\")]
-    # Also match display name once the query is meaningful.
+    tokens = [t for t in re.split(r"\s+", term) if t]
+    if not tokens:
+        return User.id.is_not(None)
+    # Single character: prefix only — full ``%x%`` is too wide / expensive.
+    if len(tokens) == 1 and len(tokens[0]) == 1:
+        esc = _like_escape(tokens[0])
+        return User.username.ilike(f"{esc}%", escape="\\")
+
+    pattern = "%" + "%".join(_like_escape(t) for t in tokens) + "%"
+    clauses = [
+        User.username.ilike(pattern, escape="\\"),
+        User.display_name.ilike(pattern, escape="\\"),
+    ]
     if len(term) >= 2:
-        clauses.append(User.display_name.ilike(f"%{esc}%", escape="\\"))
+        clauses.append(User.note.ilike(f"%{_like_escape(term)}%", escape="\\"))
+        clauses.append(
+            exists(
+                select(PanelAccount.id)
+                .where(
+                    PanelAccount.user_id == User.id,
+                    PanelAccount.status != PanelAccountStatus.deleted,
+                    PanelAccount.remote_username.ilike(pattern, escape="\\"),
+                )
+                .limit(1)
+            )
+        )
     return or_(*clauses)
 
 
@@ -2662,11 +2698,28 @@ async def _list_users_impl(
         q = q.where(*base_filters)
     if status_extra is not None:
         q = q.where(status_extra)
-    result = await db.execute(
-        q.order_by(User.id.desc()).offset(offset).limit(limit)
-    )
+    # Search: exact → prefix → other contains; board stays newest-first.
+    if is_search:
+        raw_term = (search or "").strip()
+        esc_term = _like_escape(raw_term)
+        rank = case(
+            (func.lower(User.username) == raw_term.lower(), 0),
+            (
+                User.username.ilike(f"{esc_term}%", escape="\\"),
+                1,
+            ),
+            else_=2,
+        )
+        result = await db.execute(
+            q.order_by(rank.asc(), User.id.desc()).offset(offset).limit(limit)
+        )
+    else:
+        result = await db.execute(
+            q.order_by(User.id.desc()).offset(offset).limit(limit)
+        )
     users = list(result.scalars().unique().all())
-    if want_details:
+    # Never heal/mutate on search — list must stay read-only for typeahead.
+    if want_details and not is_search:
         missing = [
             u
             for u in users

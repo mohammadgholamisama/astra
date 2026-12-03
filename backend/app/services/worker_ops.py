@@ -1436,14 +1436,13 @@ async def probe_one_worker(
             str(snap["token"]),
             active=True,
         )
-        t0 = time.monotonic()
-        agent_ok, raw_err = await wc.ping_worker(
+        # Fast UI probe: 1–2 short tries; RTT is only the successful GET.
+        agent_ok, raw_err, latency_ms = await wc.ping_worker(
             base_url=str(snap["base_url"]),
             token=str(snap["token"]),
-            timeout=5.0,
-            tries=3,
+            timeout=2.2,
+            tries=2,
         )
-        latency_ms = int((time.monotonic() - t0) * 1000)
         if not agent_ok:
             agent_err = (raw_err or "agent unreachable")[:400]
         wc.mark_worker_health(wid, agent_ok, agent_err or "")
@@ -1452,11 +1451,17 @@ async def probe_one_worker(
     ssh_ok: bool | None = None
     ssh_err: str | None = None
     host = snap["ssh_host"]
-    if host:
+    # Skip slow SSH checks when agent is healthy — UI «تست» is about agent RTT.
+    # Still probe SSH TCP when agent is down (helps diagnose install issues),
+    # or when an explicit password was provided for full SSH auth test.
+    want_ssh = bool(host) and (
+        (ssh_password or "").strip() or not agent_ok
+    )
+    if want_ssh and host:
         try:
             port = int(ssh_port or 22)
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(str(host), port), timeout=4.0
+                asyncio.open_connection(str(host), port), timeout=2.0
             )
             writer.close()
             try:
@@ -1574,8 +1579,8 @@ async def probe_all_workers(db: AsyncSession | None = None) -> dict[str, int]:
             results.append((int(w["id"]), "unknown", "missing token"))
             offline += 1
             continue
-        ok, err = await wc.ping_worker(
-            base_url=str(w["base_url"]), token=token
+        ok, err, _rtt = await wc.ping_worker(
+            base_url=str(w["base_url"]), token=token, timeout=2.5, tries=2
         )
         wc.mark_worker_health(int(w["id"]), ok, err)
         if ok:

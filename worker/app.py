@@ -17,7 +17,7 @@ logger = logging.getLogger("astra.worker.agent")
 MASTER_URL = (os.environ.get("ASTRA_MASTER_URL") or "").rstrip("/")
 WORKER_TOKEN = (os.environ.get("ASTRA_WORKER_TOKEN") or "").strip()
 WORKER_NAME = os.environ.get("ASTRA_WORKER_NAME") or "astra-worker"
-WORKER_VERSION = "1.0.37"
+WORKER_VERSION = "1.0.38"
 
 # Assigned panels for background usage collection (exact lease from Master)
 _ASSIGNED: list[dict[str, Any]] = []
@@ -547,13 +547,16 @@ async def exec_op(body: ExecBody, _auth: None = Depends(_require_token)):
                     _circuit_fail(pid)
                 elif pid:
                     _circuit_ok(pid)
-                    # Keep in-memory map fresh for subsequent cache hits.
+                    # Keep in-memory + sqlite map fresh (incl. real resets to 0)
+                    # so cache-sync cannot revive a pre-reset peak on master.
                     try:
                         used_i = max(0, int(getattr(res, "used_traffic", 0) or 0))
+                        key = uname.strip().lower()
                         umap = dict(_LAST_MAP.get(pid) or {})
-                        umap[uname.strip().lower()] = used_i
+                        umap[key] = used_i
                         _LAST_MAP[pid] = umap
                         _LAST_MAP_TS[pid] = time.monotonic()
+                        _persist_meters(pid, {key: used_i}, replace=False)
                     except Exception:  # noqa: BLE001
                         pass
         elif op == "get_subscription_links":
@@ -564,6 +567,20 @@ async def exec_op(body: ExecBody, _auth: None = Depends(_require_token)):
             res = await adapter.reset_usage(
                 str(args.get("username") or ""), args.get("remote_id")
             )
+            # Zero local meter_cache immediately — otherwise cache-sync POSTs
+            # the pre-reset peak back to master and undoes the reset.
+            try:
+                if getattr(res, "success", False):
+                    pid = int((body.panel or {}).get("id") or 0)
+                    uname = str(args.get("username") or "").strip().lower()
+                    if pid and uname:
+                        umap = dict(_LAST_MAP.get(pid) or {})
+                        umap[uname] = 0
+                        _LAST_MAP[pid] = umap
+                        _LAST_MAP_TS[pid] = time.monotonic()
+                        _persist_meters(pid, {uname: 0}, replace=False)
+            except Exception:  # noqa: BLE001
+                pass
         elif op == "list_users":
             # Optional bulk — adapters expose differently; best-effort via marzban
             list_fn = getattr(adapter, "list_users", None)

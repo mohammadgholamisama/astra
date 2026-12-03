@@ -1375,7 +1375,7 @@ async def upsert_client(
         row.data_limit = data_limit_i
         row.expire = expire_i
         row.limit_ip = limit_ip_i
-        await db.flush()
+    await db.flush()
     if rebuild and needs_xray:
         # Debounce: dozens of modify_user in a wave must not each rewrite xray.
         schedule_rebuild_xray(
@@ -1881,10 +1881,10 @@ _XRAY_CTL_LOCK = asyncio.Lock()
 
 async def _run_ctl(cmd: list[str], *, timeout: float = 8.0) -> tuple[int, bytes, bytes]:
     """Run systemctl/helper with hard kill on timeout — never leave hung children."""
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
     try:
@@ -1969,16 +1969,16 @@ async def _reload_xray(panel: Panel, xdir: Path, cfg_path: Path) -> None:
                         _xray_process_up(pid)
                         or node_health(panel).get("listen_open")
                     ):
-                        logger.info("xray reload ok via %s", " ".join(cmd))
-                        return
+                    logger.info("xray reload ok via %s", " ".join(cmd))
+                    return
                     logger.debug(
-                        "xray reload %s → rc=%s %s",
-                        cmd,
+                    "xray reload %s → rc=%s %s",
+                    cmd,
                         rc,
                         ((err or out)[-160:]).decode("utf-8", "replace"),
-                    )
-                except FileNotFoundError:
-                    continue
+                )
+            except FileNotFoundError:
+                continue
                 except asyncio.TimeoutError:
                     logger.warning(
                         "xray reload timed out (killed) panel=%s cmd=%s",
@@ -1987,8 +1987,8 @@ async def _reload_xray(panel: Panel, xdir: Path, cfg_path: Path) -> None:
                     )
                     dbus_ok = False
                     break
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("xray reload failed: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("xray reload failed: %s", exc)
             dbus_ok = False
 
         # Fast path when systemd is wedged or start did not stick.
@@ -2615,16 +2615,16 @@ async def cleanup_panel_node(panel_id: int, meta: dict | None = None) -> None:
         except Exception:  # noqa: BLE001
             continue
     # Ensure process gone even if systemctl hung/failed.
-    try:
-        proc = await asyncio.create_subprocess_exec(
+        try:
+            proc = await asyncio.create_subprocess_exec(
             "pkill",
             "-f",
             f"panel_{pid}/config.json",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
         await asyncio.wait_for(proc.wait(), timeout=3)
-    except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
         pass
 
     # Prefer path from meta; fall back to default layout

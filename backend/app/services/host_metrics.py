@@ -264,8 +264,8 @@ def _list_xray_units(cmds: list[str]) -> list[dict[str, str]]:
                 continue
             # Skip empty dirs with no config (never started)
             if not (p / "config.json").is_file():
-                continue
-            unit = f"astra-xray@{pid}"
+                    continue
+                unit = f"astra-xray@{pid}"
             out.append({"name": unit, "state": _service_active(unit, cmds)})
             if len(out) >= 80:
                 break
@@ -313,8 +313,8 @@ def _collect_with_psutil() -> dict[str, Any]:
                         **_bytes_dict(d.total, d.used, d.free, d.percent),
                     }
                 )
-    except Exception:  # noqa: BLE001
-        pass
+        except Exception:  # noqa: BLE001
+            pass
 
     la1, la5, la15 = _load_avg()
     try:
@@ -540,7 +540,7 @@ def collect_host_metrics(*, force: bool = False) -> dict[str, Any]:
                 logger.debug("psutil still unavailable after install: %s", exc2)
                 core = _collect_fallback()
         else:
-            core = _collect_fallback()
+        core = _collect_fallback()
 
     hostname = socket.gethostname()
     try:
