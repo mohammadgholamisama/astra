@@ -1,13 +1,28 @@
 ---
-description: Push every live VERSION deploy to GitHub origin/main
+description: Every update must be committed and pushed to GitHub with VERSION
 alwaysApply: true
 ---
 
-# GitHub upload on every live version
+# GitHub must always have full update history
 
-Whenever a new panel `VERSION` is deployed to the live server (`/opt/astra` / `systemctl restart astra`):
+Michial requires **every** shipped change on GitHub. Never leave live/local work unpushed.
 
-1. Commit the app changes that shipped (including `VERSION`) — not one-off `scripts/_deploy_*` / `_diag_*` helpers, secrets, or `*.broken_local` files unless the user asks.
-2. Push to `origin` on the current branch (normally `main`) in the same turn as the successful deploy.
-3. Commit message should name the version and the why (e.g. `Ship 1.9.387: fast user delete with background remote purge.`).
-4. If push fails (auth/network), tell the user and retry once when possible; do not leave a live version unpushed without saying so.
+## When this applies
+
+Any of these in the same turn as the work finishes:
+
+1. Live deploy to `/opt/astra` / `systemctl restart astra` / frontend `npm run build` on server
+2. Bumping or shipping a new `VERSION`
+3. Meaningful app changes (backend, frontend, deploy configs) that the user expects kept
+
+## Required steps (same turn)
+
+1. Include `VERSION` in the commit when anything was shipped/live-updated (bump if not already bumped).
+2. Commit the app changes that shipped — **not** one-off `scripts/_ship_*` / `_tmp_*` / `_diag_*` helpers, secrets, or `*.broken_local` unless the user asks.
+3. **Push to `origin`** on the current branch (normally `main`) immediately after a successful commit.
+4. Commit message names the version and why (e.g. `Ship 1.9.635: add user sub-updates API with app and ISP.`).
+5. If push fails (auth/network), tell the user and retry once when possible — **do not** leave a shipped update unpushed without saying so.
+
+## Frontend
+
+If live frontend is rebuilt/synced, that change must also be in git and pushed (source under `frontend/`), not only on the server.
