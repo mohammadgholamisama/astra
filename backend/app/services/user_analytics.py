@@ -916,6 +916,14 @@ async def apply_raw_sample(
         state.last_raw_total = raw
     state.last_sample_at = now
 
+    # Align hour watermark to the UTC grid (same as UI ``grid_hour``).
+    # Do NOT touch day marks here — day boundaries are tz-sensitive and the
+    # UI (-210) would fight a UTC sampler mark every page load.
+    chart_h = _hour_ts(now)
+    if int(getattr(state, "period_hour_ts", 0) or 0) != chart_h:
+        state.period_hour_ts = chart_h
+        state.period_hour_raw = raw - credited if credited > 0 else raw
+
 
 _weighted_rebase_done = False
 
@@ -1535,14 +1543,18 @@ def _period_from_live_mark(
     mark_ts: int | None,
     mark_raw: int | None,
     period_ts: int,
+    bucket: int = 0,
 ) -> tuple[int, int, int]:
+    """Bytes in period = live − watermark. On rollover keep flushed ``bucket``."""
     live_i = max(0, int(live or 0))
+    bucket_i = max(0, min(live_i, int(bucket or 0)))
     period_i = int(period_ts)
     prev_ts = int(mark_ts or 0)
     prev_raw = max(0, int(mark_raw or 0))
     if prev_ts != period_i or live_i < prev_raw:
-        return 0, period_i, live_i
-    return live_i - prev_raw, period_i, prev_raw
+        new_raw = max(0, live_i - bucket_i)
+        return bucket_i, period_i, new_raw
+    return max(0, live_i - prev_raw), period_i, prev_raw
 
 
 def apply_live_period_marks(
@@ -1551,18 +1563,22 @@ def apply_live_period_marks(
     *,
     hour_ts: int,
     day_ts: int,
+    hour_bucket: int = 0,
+    day_bucket: int = 0,
 ) -> tuple[int, int]:
     h, state.period_hour_ts, state.period_hour_raw = _period_from_live_mark(
         live,
         mark_ts=int(getattr(state, "period_hour_ts", 0) or 0),
         mark_raw=int(getattr(state, "period_hour_raw", 0) or 0),
         period_ts=hour_ts,
+        bucket=hour_bucket,
     )
     d, state.period_day_ts, state.period_day_raw = _period_from_live_mark(
         live,
         mark_ts=int(getattr(state, "period_day_ts", 0) or 0),
         mark_raw=int(getattr(state, "period_day_raw", 0) or 0),
         period_ts=day_ts,
+        bucket=day_bucket,
     )
     if d < h:
         d = h
@@ -1798,18 +1814,6 @@ async def build_user_analytics(
                 pass
     pending = _pending_bytes(live=live_raw, cursor=cursor, seeded=seeded)
 
-    # Authoritative hour/day from live watermarks
-    cur_hour, cur_day = apply_live_period_marks(
-        state, live_raw, hour_ts=hour, day_ts=day
-    )
-    try:
-        await db.commit()
-    except Exception:  # noqa: BLE001
-        logger.debug("user period mark commit failed", exc_info=True)
-        try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
     # One bucket pull covers month compare + 14d heatmap + 48h series
     series_start = grid_hour - 47 * 3600
     heat_start = grid_hour - 14 * 86400
@@ -1833,50 +1837,37 @@ async def build_user_analytics(
 
     bucket_hour = _sum_from_map(by_h_raw, hour, hour_end)
     bucket_day = _sum_from_map(by_h_raw, day, day_end)
-    # Session growth is ground truth while online — period marks go stale when
-    # the cursor runs ahead of live and sampling pauses.
-    session_grown = 0
-    online_since_dt = _as_utc(state.online_since) if state else None
-    if online_since_dt is not None:
-        session_grown = max(
-            0, live_raw - int(getattr(state, "online_raw_at_start", 0) or 0)
-        )
-    session_before_day = 0
-    session_before_hour = 0
-    if session_grown and online_since_dt is not None:
-        os_ts = int(online_since_dt.timestamp())
-        if os_ts < day:
-            session_before_day = _sum_from_map(
-                by_h_raw, _align_down_hour(os_ts), day
-            )
-        if os_ts < hour:
-            session_before_hour = _sum_from_map(
-                by_h_raw, _align_down_hour(os_ts), hour
-            )
-    session_day = (
-        max(0, session_grown - session_before_day) if session_grown else 0
-    )
-    session_hour = (
-        max(0, session_grown - session_before_hour) if session_grown else 0
-    )
-    # Best-of: watermark, hour buckets, unsampled pending, live session slice
-    cur_hour = min(
-        max(int(cur_hour), int(bucket_hour), int(pending), int(session_hour)),
+
+    # Authoritative hour/day = live − watermark (same model as panel overview).
+    # Pass flushed buckets on rollover so we keep already-sampled bytes.
+    cur_hour, cur_day = apply_live_period_marks(
+        state,
         live_raw,
+        hour_ts=hour,
+        day_ts=day,
+        hour_bucket=bucket_hour,
+        day_bucket=bucket_day,
     )
-    cur_day = min(
-        max(int(cur_day), int(bucket_day), int(pending), int(session_day)),
-        live_raw,
-    )
+    try:
+        await db.commit()
+    except Exception:  # noqa: BLE001
+        logger.debug("user period mark commit failed", exc_info=True)
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Watermark (+ flushed bucket on rollover) is authoritative.
+    # Do NOT fold raw ``pending`` into hour/day — a stalled sampler made
+    # pending = multi-hour backlog and inflated every user dossier.
+    cur_hour = min(max(int(cur_hour), int(bucket_hour)), live_raw)
+    cur_day = min(max(int(cur_day), int(bucket_day), int(cur_hour)), live_raw)
 
     prev_hour = min(_sum_from_map(by_h_raw, hour - 3600, hour), live_raw)
     prev_day = min(_sum_from_map(by_h_raw, day - 86400, day), live_raw)
-    # Week/month: current = buckets in window + pending/session today residual
+    # Week/month from flushed buckets; floor by today watermark
     cur_week = min(
-        max(
-            _sum_from_map(by_h_raw, week, week_end) + pending,
-            int(cur_day),
-        ),
+        max(_sum_from_map(by_h_raw, week, week_end), int(cur_day)),
         live_raw,
     )
     prev_week = min(
@@ -1884,10 +1875,7 @@ async def build_user_analytics(
         max(0, live_raw - cur_week),
     )
     cur_month = min(
-        max(
-            _sum_from_map(by_h_raw, month, next_month_ts) + pending,
-            int(cur_day),
-        ),
+        max(_sum_from_map(by_h_raw, month, next_month_ts), int(cur_day)),
         live_raw,
     )
     prev_month_bytes = min(
@@ -1909,8 +1897,8 @@ async def build_user_analytics(
         b = by_h_obj.get(ts)
         raw = int(by_h_raw.get(ts, 0) or 0)
         if i == 47:
-            # Prefer live hour watermark / session slice when sampling lagged
-            raw = max(raw + pending, int(cur_hour or 0))
+            # Align current column with live hour watermark
+            raw = max(raw, int(cur_hour or 0))
         act = int(b.active_seconds or 0) if b else 0
         hourly.append(
             {
@@ -1926,8 +1914,11 @@ async def build_user_analytics(
         if ts < heat_start or ts >= grid_hour + 3600:
             continue
         by_hod[_hod_index(int(ts), tz_off)] += int(raw or 0)
-    if pending:
-        by_hod[_hod_index(grid_hour, tz_off)] += pending
+    # Current local hour column = watermark (not unsampled pending backlog)
+    if cur_hour:
+        by_hod[_hod_index(grid_hour, tz_off)] = max(
+            by_hod[_hod_index(grid_hour, tz_off)], int(cur_hour)
+        )
     peak_hod = max(range(24), key=lambda h: by_hod[h]) if any(by_hod) else None
 
     # Sessions + sub profiles / fetches (same session — sequential but fewer roundtrips overall)
@@ -2517,9 +2508,6 @@ async def build_overview(
         logger.debug("panel hour/day overlay failed", exc_info=True)
         panel_g24 = None
 
-    hour_from_panel = panel_hour_overlay > 0 and int(cur) == int(panel_hour_overlay)
-    day_from_panel = panel_day_overlay > 0 and int(today) == int(panel_day_overlay)
-
     # Global live = Σ User.used_traffic (weighted, same as users page)
     live_all = int(
         (
@@ -2544,13 +2532,8 @@ async def build_overview(
     max_pending = max(500 * 1024 * 1024, int(50_000_000 / 8 * 120))  # ~50MB/s × 2min
     if pending_all > max_pending:
         pending_all = 0
-    # Panel live-marks already include growth to now — don't stack user pending.
-    if not hour_from_panel:
-        cur += pending_all
-    if not day_from_panel:
-        today += pending_all
-    week_bytes += pending_all
-    month_bytes += pending_all
+    # Panel live-marks (or flushed buckets) already cover «این ساعت/امروز».
+    # Never stack fleet pending into period totals — that inflated the page.
 
     # یک جامعه برای همهٔ این اعداد: فقط status=active (بدون نمونه)
     # تا «صفرمصرف + آنلاین‌شده = کاربران فعال» دقیق دربیاید.
@@ -2706,8 +2689,6 @@ async def build_overview(
             by[_hod_index(tsi, tz_off)] += _overlap_bytes(
                 tsi, int(raw or 0), start_ts, end_ts
             )
-        if pending_all and end_ts > int(now.timestamp()) - 1:
-            by[_hod_index(grid_hour, tz_off)] += pending_all
         peak = max(range(24), key=lambda h: by[h]) if any(by) else None
         return by, peak, (by[peak] if peak is not None else 0)
 
@@ -2984,7 +2965,7 @@ async def build_overview(
         ts = g_start + i * 3600
         raw = int(g_map.get(ts, 0))
         if i == 23:
-            raw += int(pending_all or 0)
+            raw = max(raw, int(cur or 0))
         global_hourly.append(
             {
                 "hour_ts": ts,

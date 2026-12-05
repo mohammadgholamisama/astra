@@ -991,107 +991,162 @@ async def _telegram_backup_loop() -> None:
 
 
 async def _analytics_sample_loop() -> None:
-    """Cadenced analytics snapshot; live Astra sync stays light.
+    """Cadenced analytics snapshot — must never stall the cadence.
 
-    Live usage-report deltas already feed hour buckets via
-    ``user_analytics.record_usage_deltas``. This loop is a backup sampler +
-    panel refresh — keep it frequent but never hold ``background_db_sem``
-    across the whole user scan (that starved the pool for minutes).
-
-    Critical: never ``await sem.acquire()`` without a timeout — with
-    ``DB_BACKGROUND_SLOTS=1`` a hung fleet/heal holder froze this loop for
-    ~2 days and left analytics hour/day/charts empty.
+    Design rules (learned from a ~2-day freeze that zeroed hour/day/charts):
+    - Never wait on ``background_db_sem`` (fleet/heal can hold it forever).
+    - Panel sample + live refresh always run on a fixed cadence.
+    - User scan runs detached; a slow/hung scan must not block the next panel tick.
+    - Every awaited step has a hard ``wait_for`` timeout.
     """
-    from app.core.database import AsyncSessionLocal, background_db_sem
+    import time as _time
+
+    from app.core.database import AsyncSessionLocal
     from app.services import panel_analytics as panel_analytics_svc
     from app.services import user_analytics as analytics_svc
 
     await asyncio.sleep(15)
     cycle = 0
+    user_task: asyncio.Task | None = None
+    last_panel_ok = 0.0
+    last_user_ok = 0.0
+
+    async def _run_user_sample() -> dict:
+        return await asyncio.wait_for(
+            analytics_svc.sample_all_users_once(),
+            timeout=150.0,
+        )
+
     while True:
+        cycle_t0 = _time.monotonic()
+        panel_stats: dict = {}
+        stats: dict = {"detached": 1}
         try:
-            # Panel sample first — cheap and must not wait behind a hung user scan.
-            # A stuck user sampler previously froze panel hour buckets for ~18h.
+            # 1) Panel cursors — cheap, must keep moving every cycle.
             try:
                 panel_stats = await asyncio.wait_for(
                     panel_analytics_svc.sample_all_panels_once(),
-                    timeout=90.0,
+                    timeout=45.0,
                 )
+                last_panel_ok = _time.monotonic()
             except asyncio.TimeoutError:
                 panel_stats = {"timeout": 1}
                 logger.warning("analytics panel sample timed out")
-            try:
-                stats = await asyncio.wait_for(
-                    analytics_svc.sample_all_users_once(),
-                    timeout=180.0,
+            except Exception:  # noqa: BLE001
+                panel_stats = {"error": 1}
+                logger.exception("analytics panel sample failed")
+
+            # 2) User scan — fire-and-forget; never await a multi-minute hold here.
+            if user_task is not None and user_task.done():
+                try:
+                    stats = user_task.result() or {}
+                    last_user_ok = _time.monotonic()
+                except asyncio.TimeoutError:
+                    stats = {"timeout": 1}
+                    logger.warning("analytics user sample timed out")
+                except Exception as exc:  # noqa: BLE001
+                    stats = {"error": type(exc).__name__}
+                    logger.warning(
+                        "analytics user sample failed: %s", type(exc).__name__
+                    )
+                user_task = None
+            if user_task is None:
+                user_task = asyncio.create_task(
+                    _run_user_sample(), name="astra-analytics-user-sample"
                 )
-            except asyncio.TimeoutError:
-                stats = {"timeout": 1}
-                logger.warning("analytics user sample timed out")
-            # Keep /api/system online counts fresh for both analytics pages
+            else:
+                stats = {"busy": 1, "detached": 1}
+
+            # 3) Online counts from /api/system (workers/panels) — short cap.
             if cycle % 2 == 0:
                 try:
                     async with AsyncSessionLocal() as db:
-                        sys_stats = await panel_analytics_svc.refresh_panel_system_stats(
-                            db, force=False, max_age_sec=75.0, overall_timeout=14.0
+                        sys_stats = await asyncio.wait_for(
+                            panel_analytics_svc.refresh_panel_system_stats(
+                                db,
+                                force=False,
+                                max_age_sec=75.0,
+                                overall_timeout=12.0,
+                            ),
+                            timeout=16.0,
                         )
                     logger.info("analytics system online refresh: %s", sys_stats)
-                except Exception:  # noqa: BLE001
-                    logger.debug("analytics system online refresh failed", exc_info=True)
-            # Every ~2 minutes: live Xray sync so hour columns track consumption.
-            # Skip if the single bg slot is busy — do NOT block the sample cadence.
-            if cycle % 2 == 0:
-                sem = background_db_sem()
-                got_slot = False
-                try:
-                    await asyncio.wait_for(sem.acquire(), timeout=2.0)
-                    got_slot = True
                 except asyncio.TimeoutError:
-                    logger.warning(
-                        "analytics live refresh skipped — background_db_sem busy"
+                    logger.warning("analytics system online refresh timed out")
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "analytics system online refresh failed", exc_info=True
                     )
-                if got_slot:
-                    try:
-                        live = await asyncio.wait_for(
-                            panel_analytics_svc.refresh_panel_analytics_fast(
-                                tz_offset_min=0,
-                                budget_s=5.5,
-                            ),
-                            timeout=20.0,
-                        )
-                        live_stats = (live or {}).get("stats") or {}
-                        logger.info(
-                            "analytics live refresh: astra=%s bytes=+%s ms=%s err=%s",
-                            live_stats.get("astra_synced"),
-                            live_stats.get("bytes_added"),
-                            live_stats.get("ms"),
-                            live_stats.get("error"),
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning("analytics live refresh timed out")
-                    except Exception:  # noqa: BLE001
-                        logger.exception("analytics live refresh failed")
-                    finally:
-                        try:
-                            sem.release()
-                        except Exception:  # noqa: BLE001
-                            pass
+
+            # 4) Live Xray sync — own locks/timeouts; NEVER take background_db_sem.
+            if cycle % 2 == 0:
+                try:
+                    live = await asyncio.wait_for(
+                        panel_analytics_svc.refresh_panel_analytics_fast(
+                            tz_offset_min=0,
+                            budget_s=5.5,
+                        ),
+                        timeout=18.0,
+                    )
+                    live_stats = (live or {}).get("stats") or {}
+                    logger.info(
+                        "analytics live refresh: astra=%s bytes=+%s ms=%s err=%s",
+                        live_stats.get("astra_synced"),
+                        live_stats.get("bytes_added"),
+                        live_stats.get("ms"),
+                        live_stats.get("error"),
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("analytics live refresh timed out")
+                except Exception:  # noqa: BLE001
+                    logger.exception("analytics live refresh failed")
+
             cycle += 1
             if cycle == 1 or cycle % 10 == 0:
-                logger.info("analytics sample: users=%s panels=%s", stats, panel_stats)
+                panel_age = (
+                    int(_time.monotonic() - last_panel_ok) if last_panel_ok else -1
+                )
+                user_age = (
+                    int(_time.monotonic() - last_user_ok) if last_user_ok else -1
+                )
+                logger.info(
+                    "analytics sample: users=%s panels=%s panel_age_s=%s user_age_s=%s",
+                    stats,
+                    panel_stats,
+                    panel_age,
+                    user_age,
+                )
+            if last_panel_ok and (_time.monotonic() - last_panel_ok) > 300:
+                logger.error(
+                    "analytics panel sampler stale for %.0fs — check astra-bg",
+                    _time.monotonic() - last_panel_ok,
+                )
             if cycle % 60 == 0:
-                async with AsyncSessionLocal() as db:
-                    pruned = await analytics_svc.prune_analytics(db)
-                    ppruned = await panel_analytics_svc.prune_panel_analytics(db)
+                try:
+                    async with AsyncSessionLocal() as db:
+                        pruned = await asyncio.wait_for(
+                            analytics_svc.prune_analytics(db), timeout=60.0
+                        )
+                        ppruned = await asyncio.wait_for(
+                            panel_analytics_svc.prune_panel_analytics(db),
+                            timeout=60.0,
+                        )
                     if any(pruned.values()) or any(ppruned.values()):
                         logger.info(
                             "analytics prune: users=%s panels=%s", pruned, ppruned
                         )
+                except Exception:  # noqa: BLE001
+                    logger.warning("analytics prune failed", exc_info=True)
         except asyncio.CancelledError:
+            if user_task is not None and not user_task.done():
+                user_task.cancel()
             raise
         except Exception:  # noqa: BLE001
             logger.exception("analytics sample loop failed")
-        await asyncio.sleep(60)
+
+        # Fixed cadence: panel tick ~ every 45s regardless of how long work took.
+        elapsed = _time.monotonic() - cycle_t0
+        await asyncio.sleep(max(5.0, 45.0 - elapsed))
 
 
 def _resolve_frontend_dist() -> Path | None:

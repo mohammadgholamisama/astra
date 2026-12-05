@@ -204,7 +204,8 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
             await db.execute(select(User).where(User.id == int(user.id)))
         ).scalar_one_or_none() or user
 
-    # Sum raw per panel for sampling (user cursors only — no fleet live_panel_totals)
+    # Per-panel raw samples for online flags; user hour cursor uses weighted
+    # User.used_traffic (same counter as users page) — never Σ raw accounts.
     acc_rows = (
         await db.execute(
             select(
@@ -215,10 +216,8 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
             .group_by(PanelAccount.panel_id)
         )
     ).all()
-    total = 0
     for pid, raw in acc_rows:
         raw_i = int(raw or 0)
-        total += raw_i
         try:
             await panel_analytics_svc.apply_panel_user_sample(
                 db, int(user.id), int(pid), raw_i
@@ -228,7 +227,9 @@ async def _fresh_sample_user(db: AsyncSession, user: User) -> User:
                 "panel user sample failed u=%s p=%s", user.id, pid, exc_info=True
             )
     try:
-        await analytics_svc.apply_raw_sample(db, int(user.id), total)
+        await analytics_svc.apply_raw_sample(
+            db, int(user.id), int(getattr(user, "used_traffic", 0) or 0)
+        )
         await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning(
