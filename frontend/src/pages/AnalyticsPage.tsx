@@ -111,6 +111,7 @@ type UserAnalytics = {
     ip: string;
     network: string;
     app: string;
+    operator_label?: string;
   }[];
 };
 
@@ -735,7 +736,7 @@ export default function AnalyticsPage() {
                             </td>
                             <td>{f.app}</td>
                             <td dir="ltr">{f.ip}</td>
-                            <td dir="ltr">{f.network}</td>
+                            <td>{f.operator_label || f.network}</td>
                           </tr>
                         ))}
                       </tbody>

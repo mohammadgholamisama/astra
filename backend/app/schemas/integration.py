@@ -398,3 +398,110 @@ class PanelsSubStatusResponse(BaseModel):
             ]
         }
     }
+
+
+class UserSubUpdateItem(BaseModel):
+    """One subscription open/update event (same precision as user analytics)."""
+
+    updated_at: str | None = Field(
+        default=None,
+        description="زمان آپدیت ساب (ISO-8601 UTC). string|null.",
+        examples=["2026-12-05T06:21:44.120000+00:00"],
+    )
+    app: str = Field(
+        ...,
+        description="نام اپلیکیشن کلاینت (مثل V2Box / Streisand / Hiddify).",
+        examples=["V2Box"],
+    )
+    network: str = Field(
+        ...,
+        description="نام اینترنت/اپراتور فارسی (مثل ایرانسل، همراه اول).",
+        examples=["ایرانسل"],
+    )
+    operator: str = Field(
+        default="other",
+        description="کد اپراتور: irancell|mci|rightel|shatel|tci|other.",
+        examples=["irancell"],
+    )
+    ip: str | None = Field(
+        default=None,
+        description="IP عمومی کاربر هنگام آپدیت. string|null.",
+        examples=["5.112.10.20"],
+    )
+    device: str | None = Field(
+        default=None,
+        description="برچسب دستگاه. string|null.",
+        examples=["Samsung Galaxy S23"],
+    )
+    os: str | None = Field(
+        default=None,
+        description="سیستم‌عامل. string|null.",
+        examples=["Android 14"],
+    )
+    channel: str | None = Field(
+        default=None,
+        description="کانال: app|browser|…. string|null.",
+        examples=["app"],
+    )
+
+
+class UserSubUpdatesOut(BaseModel):
+    username: str = Field(..., description="یوزرنیم Astra. string.", examples=["shop_user_12"])
+    display_name: str | None = Field(
+        default=None,
+        description="نام نمایشی. string|null.",
+        examples=["علی"],
+    )
+    latest: UserSubUpdateItem | None = Field(
+        default=None,
+        description="آخرین آپدیت واقعی ساب (IP عمومی). object|null.",
+    )
+    updates: list[UserSubUpdateItem] = Field(
+        default_factory=list,
+        description="لیست آپدیت‌های اخیر (جدید→قدیم). array.",
+    )
+    count: int = Field(default=0, description="تعداد آیتم‌های updates. integer.")
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "username": "shop_user_12",
+                    "display_name": "علی",
+                    "latest": {
+                        "updated_at": "2026-12-05T06:21:44.120000+00:00",
+                        "app": "V2Box",
+                        "network": "ایرانسل",
+                        "operator": "irancell",
+                        "ip": "5.112.10.20",
+                        "device": "Samsung Galaxy S23",
+                        "os": "Android 14",
+                        "channel": "app",
+                    },
+                    "updates": [
+                        {
+                            "updated_at": "2026-12-05T06:21:44.120000+00:00",
+                            "app": "V2Box",
+                            "network": "ایرانسل",
+                            "operator": "irancell",
+                            "ip": "5.112.10.20",
+                            "device": "Samsung Galaxy S23",
+                            "os": "Android 14",
+                            "channel": "app",
+                        },
+                        {
+                            "updated_at": "2026-12-04T18:02:11.000000+00:00",
+                            "app": "Streisand",
+                            "network": "همراه اول",
+                            "operator": "mci",
+                            "ip": "91.99.10.3",
+                            "device": "iPhone 15",
+                            "os": "iOS 18",
+                            "channel": "app",
+                        },
+                    ],
+                    "count": 2,
+                }
+            ]
+        }
+    }

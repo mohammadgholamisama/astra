@@ -278,6 +278,75 @@ def _best_sub_client(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     return max(usable, key=sort_key)
 
 
+def _sub_update_item(row: dict[str, Any]) -> dict[str, Any]:
+    """Compact integration payload: time + app + ISP (same labels as analytics)."""
+    network = (
+        str(row.get("operator_label") or "").strip()
+        or str(row.get("network") or "").strip()
+        or "سایر / نامشخص"
+    )
+    return {
+        "updated_at": row.get("ts"),
+        "app": str(row.get("app") or "").strip() or "نامشخص",
+        "network": network,
+        "operator": str(row.get("operator") or "other").strip() or "other",
+        "ip": row.get("ip"),
+        "device": str(row.get("device_label") or "").strip() or None,
+        "os": str(row.get("os") or "").strip() or None,
+        "channel": str(row.get("channel") or "").strip() or None,
+    }
+
+
+async def build_user_sub_updates(
+    db: AsyncSession,
+    username: str,
+    *,
+    limit: int = 20,
+) -> dict[str, Any] | None:
+    """List of subscription update events for one user (API / shop / bot).
+
+    Same source as analytics «آخرین آپدیت‌های ساب»: ``SubFetchEvent`` + UA/IP
+    parse (app like V2Box, ISP like ایرانسل).
+    """
+    uname = (username or "").strip()
+    if not uname:
+        return None
+    user = (
+        await db.execute(select(User).where(User.username == uname))
+    ).scalar_one_or_none()
+    if user is None:
+        return None
+    lim = max(1, min(int(limit or 20), 100))
+    rows = list(
+        (
+            await db.execute(
+                select(SubFetchEvent)
+                .where(SubFetchEvent.user_id == int(user.id))
+                .order_by(SubFetchEvent.ts.desc())
+                .limit(lim)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    items = [_ser_sub_fetch(e) for e in rows]
+    # Prefer public-IP rows for the list; fall back to all if nothing usable
+    usable = [r for r in items if r.get("ip_ok")]
+    source = usable if usable else items
+    updates = [_sub_update_item(r) for r in source]
+    latest_row = _best_sub_client(items)
+    latest = _sub_update_item(latest_row) if latest_row else (
+        updates[0] if updates else None
+    )
+    return {
+        "username": str(user.username),
+        "display_name": user.display_name,
+        "latest": latest,
+        "updates": updates,
+        "count": len(updates),
+    }
+
+
 def _profile_is_local_junk(p: SubClientProfile) -> bool:
     key = (p.key or "").strip().lower()
     detail = (p.detail or "").strip().lower()

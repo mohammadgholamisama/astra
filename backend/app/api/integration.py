@@ -26,8 +26,10 @@ from app.schemas.integration import (
     IntegrationGroupUpdate,
     PanelsSubStatusResponse,
     PanelSubStatusOut,
+    UserSubUpdatesOut,
 )
 from app.services import panel_sub_status as sub_status_svc
+from app.services import user_analytics as user_analytics_svc
 
 router = APIRouter(tags=["Integration · API خارجی"])
 
@@ -373,3 +375,30 @@ async def v1_one_panel_sub_status(
     if not res.panels:
         raise HTTPException(status_code=404, detail="پنل پیدا نشد")
     return res.panels[0]
+
+
+@router.get(
+    "/api/v1/users/{username}/sub-updates",
+    response_model=UserSubUpdatesOut,
+    summary="لیست آپدیت‌های ساب کاربر",
+    description=(
+        "برای یک یوزرنیم، لیست آپدیت‌های لینک ساب را برمی‌گرداند — "
+        "همان منبع آمار کاربران:\n\n"
+        "- `updated_at`: زمان آپدیت\n"
+        "- `app`: نام اپ (مثل V2Box)\n"
+        "- `network`: اینترنت فارسی (مثل ایرانسل)\n\n"
+        "اختیاری: `?limit=20` (۱…۱۰۰)."
+    ),
+)
+async def v1_user_sub_updates(
+    username: str,
+    limit: int = Query(20, ge=1, le=100, description="حداکثر تعداد ردیف"),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    payload = await user_analytics_svc.build_user_sub_updates(
+        db, username, limit=limit
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return payload

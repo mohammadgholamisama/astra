@@ -83,6 +83,14 @@ API_KEY_SCOPE_META: tuple[tuple[str, str, str, str, str, bool], ...] = (
         True,
     ),
     (
+        "GET /api/v1/users/{username}/sub-updates",
+        "لیست آپدیت‌های ساب کاربر",
+        "زمان آخرین آپدیت ساب، نام اپ (مثل V2Box) و اینترنت کاربر (مثل ایرانسل) را مثل آمار کاربران برمی‌گرداند.",
+        "کاربران",
+        "read",
+        True,
+    ),
+    (
         "POST /api/user/{username}/retry",
         "تلاش مجدد پنل‌های خطا",
         "برای همان کاربر، ساخت/همگام‌سازی پنل‌هایی که خطا یا ناقص مانده‌اند را دوباره می‌زند.",
@@ -256,6 +264,19 @@ async def load_routes(db: AsyncSession) -> list[str]:
     except Exception:  # noqa: BLE001
         logger.warning("docs_api_routes corrupt — using defaults")
         routes = list(DEFAULT_ROUTES)
+    # Soft-merge newly shipped DEFAULT_ROUTES so shop keys keep working
+    # after upgrades without forcing admins to re-open docs access.
+    missing_defaults = [r for r in DEFAULT_ROUTES if r not in routes]
+    if missing_defaults:
+        routes = sorted({*routes, *missing_defaults})
+        try:
+            row.value = json.dumps(routes, ensure_ascii=False)
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
     _set_cache(routes)
     return routes
 
@@ -536,7 +557,11 @@ def _category_for(path: str) -> str:
         return "پنل‌ها و نودها"
     if p.startswith("/api/user_template"):
         return "قالب ساخت کاربر"
-    if p.startswith("/api/user") or p.startswith("/api/users"):
+    if (
+        p.startswith("/api/user")
+        or p.startswith("/api/users")
+        or p.startswith("/api/v1/users")
+    ):
         return "کاربران و اشتراک"
     if p.startswith("/api/v1/"):
         return "Integration خارجی"
