@@ -314,15 +314,15 @@ async def _distribute_panel_delta(
         return
     start = _as_utc(start) or end
     end = _as_utc(end) or start
-    if end <= start:
+    # Multi-hour idle gap → credit ONLY the current hour. Spreading invents
+    # flat fake bars across empty past hours (seen after a 2-day sampler stall).
+    gap_sec = max(0.0, (end - start).total_seconds())
+    if end <= start or gap_sec > 2 * 3600:
         await _bump_panel_hour(
             db, panel_id, _hour_ts(end), delta, 0, peak_bps, int(online_n)
         )
         return
-    total_sec = (end - start).total_seconds()
-    if total_sec > 48 * 3600:
-        start = end - timedelta(hours=48)
-        total_sec = (end - start).total_seconds()
+    total_sec = gap_sec
     segs: list[tuple[int, float]] = []
     t = start
     while t < end:
@@ -371,27 +371,32 @@ async def apply_panel_raw_sample(
     dt = max(1.0, (now - last_at).total_seconds())
     dt_rate = max(1.0, min(600.0, dt))
     delta = 0 if raw < prev else (raw - prev)
-    # Absurd jump vs elapsed time → adopt new baseline; never paint lifetime
-    # into hour buckets (that made «مصرف کل ۲۴س» flat multi-TB bars).
-    max_natural = max(30 * 1024 * 1024, int(dt * (500_000_000 / 8)))
+    # Cap natural growth vs a short window even after long stalls — a 2-day
+    # gap used to make max_natural enormous and paint flat fake 24h bars.
+    rate_window = min(dt, 2 * 3600.0)
+    max_natural = max(30 * 1024 * 1024, int(rate_window * (500_000_000 / 8)))
     chart_h = _hour_ts(now)
+    # Match bg refresh (tz_offset_min=0) day watermark used by live totals.
+    day_ts = int(_period_starts(now, 0)["day"])
     if delta > max_natural:
         state.last_raw_total = raw
         state.last_sample_at = now
-        # Always re-seed hour mark — a stale mark already on this hour
+        # Always re-seed hour/day marks — a stale mark already on this hour
         # would otherwise dump multi-TB into «این ساعت» via live − mark.
         state.period_hour_ts = chart_h
         state.period_hour_raw = raw
-        if int(getattr(state, "period_day_raw", 0) or 0) > raw > 0:
-            state.period_day_raw = raw
+        state.period_day_ts = day_ts
+        state.period_day_raw = raw
         return
+    # Long stall: credit catch-up into the *current* hour only (no past fill).
+    dist_start = last_at if dt <= 2 * 3600 else now
     rate_bps = (delta * 8.0) / dt_rate if delta > 0 else 0.0
     active = delta >= _ONLINE_MIN_BYTES
     await _distribute_panel_delta(
         db,
         panel_id,
         delta,
-        last_at,
+        dist_start,
         now,
         peak_bps=rate_bps,
         online_n=int(online_n),
@@ -410,6 +415,9 @@ async def apply_panel_raw_sample(
     elif delta > 0:
         # mark stays; implied hour bytes grow with live
         pass
+    if int(getattr(state, "period_day_ts", 0) or 0) != day_ts:
+        state.period_day_ts = day_ts
+        state.period_day_raw = raw - delta if delta > 0 else raw
 
 
 async def apply_panel_user_sample(

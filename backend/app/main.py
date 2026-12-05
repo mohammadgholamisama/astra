@@ -997,6 +997,10 @@ async def _analytics_sample_loop() -> None:
     ``user_analytics.record_usage_deltas``. This loop is a backup sampler +
     panel refresh — keep it frequent but never hold ``background_db_sem``
     across the whole user scan (that starved the pool for minutes).
+
+    Critical: never ``await sem.acquire()`` without a timeout — with
+    ``DB_BACKGROUND_SLOTS=1`` a hung fleet/heal holder froze this loop for
+    ~2 days and left analytics hour/day/charts empty.
     """
     from app.core.database import AsyncSessionLocal, background_db_sem
     from app.services import panel_analytics as panel_analytics_svc
@@ -1034,25 +1038,44 @@ async def _analytics_sample_loop() -> None:
                     logger.info("analytics system online refresh: %s", sys_stats)
                 except Exception:  # noqa: BLE001
                     logger.debug("analytics system online refresh failed", exc_info=True)
-            # Every ~2 minutes: live Xray sync so hour columns track consumption
+            # Every ~2 minutes: live Xray sync so hour columns track consumption.
+            # Skip if the single bg slot is busy — do NOT block the sample cadence.
             if cycle % 2 == 0:
                 sem = background_db_sem()
-                await sem.acquire()
+                got_slot = False
                 try:
-                    live = await panel_analytics_svc.refresh_panel_analytics_fast(
-                        tz_offset_min=0,
-                        budget_s=5.5,
+                    await asyncio.wait_for(sem.acquire(), timeout=2.0)
+                    got_slot = True
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "analytics live refresh skipped — background_db_sem busy"
                     )
-                    live_stats = (live or {}).get("stats") or {}
-                    logger.info(
-                        "analytics live refresh: astra=%s bytes=+%s ms=%s err=%s",
-                        live_stats.get("astra_synced"),
-                        live_stats.get("bytes_added"),
-                        live_stats.get("ms"),
-                        live_stats.get("error"),
-                    )
-                finally:
-                    sem.release()
+                if got_slot:
+                    try:
+                        live = await asyncio.wait_for(
+                            panel_analytics_svc.refresh_panel_analytics_fast(
+                                tz_offset_min=0,
+                                budget_s=5.5,
+                            ),
+                            timeout=20.0,
+                        )
+                        live_stats = (live or {}).get("stats") or {}
+                        logger.info(
+                            "analytics live refresh: astra=%s bytes=+%s ms=%s err=%s",
+                            live_stats.get("astra_synced"),
+                            live_stats.get("bytes_added"),
+                            live_stats.get("ms"),
+                            live_stats.get("error"),
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning("analytics live refresh timed out")
+                    except Exception:  # noqa: BLE001
+                        logger.exception("analytics live refresh failed")
+                    finally:
+                        try:
+                            sem.release()
+                        except Exception:  # noqa: BLE001
+                            pass
             cycle += 1
             if cycle == 1 or cycle % 10 == 0:
                 logger.info("analytics sample: users=%s panels=%s", stats, panel_stats)

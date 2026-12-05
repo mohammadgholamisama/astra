@@ -693,19 +693,20 @@ async def _distribute_delta_hours(
     peak_bps: float = 0.0,
     active: bool = False,
 ) -> None:
-    """Split ``delta`` across UTC hour buckets by elapsed-time proportion."""
+    """Split ``delta`` across UTC hour buckets by elapsed-time proportion.
+
+    Gaps longer than 2h credit the *current* hour only — spreading a multi-day
+    sampler stall invents flat fake bars across empty past hours.
+    """
     if delta <= 0:
         return
     start = _as_utc(start) or end
     end = _as_utc(end) or start
-    if end <= start:
+    gap_sec = max(0.0, (end - start).total_seconds())
+    if end <= start or gap_sec > 2 * 3600:
         await _bump_hour(db, user_id, _hour_ts(end), delta, 0, peak_bps)
         return
-    total_sec = (end - start).total_seconds()
-    # Cap absurd gaps — still attribute, but only across last 48h
-    if total_sec > 48 * 3600:
-        start = end - timedelta(hours=48)
-        total_sec = (end - start).total_seconds()
+    total_sec = gap_sec
     segs: list[tuple[int, float]] = []  # hour_ts, seconds
     t = start
     while t < end:
@@ -853,22 +854,23 @@ async def apply_raw_sample(
 
     delta = raw - prev
 
-    # Cap ≈ 80Mbps sustained over the gap. Huge jumps used to rebase-and-drop
-    # the whole delta (left usage_hour_buckets frozen for days). Now we credit
-    # up to max_natural each sample and advance the cursor partially so the
-    # next cycles catch up instead of permanently losing traffic.
-    max_natural = max(80 * 1024 * 1024, int(dt * (80_000_000 / 8)))
+    # Cap ≈ 80Mbps over at most 2h — a multi-day stall must not credit TB into
+    # past hours (or one giant current-hour dump). Remainder stays on cursor
+    # so the next cycles catch up cleanly.
+    rate_window = min(dt, 2 * 3600.0)
+    max_natural = max(80 * 1024 * 1024, int(rate_window * (80_000_000 / 8)))
     credited = int(delta)
     if credited > max_natural:
         credited = int(max_natural)
 
     rate_bps = (credited * 8.0) / dt_rate if credited > 0 else 0.0
     active = credited >= _ONLINE_MIN_BYTES
+    dist_start = last_at if dt <= 2 * 3600 else now
     await _distribute_delta_hours(
         db,
         user_id,
         credited,
-        last_at,
+        dist_start,
         now,
         peak_bps=rate_bps,
         active=active,
@@ -2481,17 +2483,20 @@ async def build_overview(
     try:
         from app.services import panel_analytics as panel_analytics_svc
 
+        # Persist marks so a stalled sampler cannot leave hour/day at 0 forever.
         live_periods = await panel_analytics_svc.live_usage_period_totals(
-            db, tz_offset_min=tz_offset_min, persist=False
+            db, tz_offset_min=tz_offset_min, persist=True
         ) or {}
         panel_hour_overlay = int(live_periods.get("raw_hour") or 0)
         panel_day_overlay = int(live_periods.get("raw_day") or 0)
         panel_hour_weighted = int(
             live_periods.get("weighted_hour") or panel_hour_overlay
         )
-        if panel_hour_overlay > cur:
+        # Panel live−mark is authoritative for «این ساعت» / «امروز».
+        # User hour buckets can inflate after a sampler stall catch-up.
+        if panel_hour_overlay > 0:
             cur = panel_hour_overlay
-        if panel_day_overlay > today:
+        if panel_day_overlay > 0:
             today = panel_day_overlay
 
         panel_g24 = await panel_analytics_svc.build_global_hourly_24h(
