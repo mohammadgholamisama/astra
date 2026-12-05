@@ -21,7 +21,8 @@ from app.adapters.http_utils import (
 )
 
 _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
-_TOKEN_TTL = 240.0
+# Match Marzban-family: avoid password-login storms (was 240s).
+_TOKEN_TTL = 20 * 3600.0
 
 
 class GuardAdapter(BasePanelAdapter):

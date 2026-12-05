@@ -35,7 +35,9 @@ KNOWN_PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks")
 # Shared across adapter instances (batch refresh / multi-user ops)
 _TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 _INBOUNDS_CACHE: dict[str, tuple[dict[str, list[str]], float]] = {}
-_TOKEN_TTL = 240.0  # seconds
+# Marzban/PasarGuard JWT defaults to 24h — keep well under that; old 240s
+# caused hundreds of password logins/hour across panels + workers.
+_TOKEN_TTL = 20 * 3600.0  # seconds (~20h)
 _INBOUNDS_TTL = 120.0
 
 
@@ -237,7 +239,27 @@ class MarzbanAdapter(BasePanelAdapter):
                 )
             raise RuntimeError(detail)
         self._token = data["access_token"]
-        _TOKEN_CACHE[cache_key] = (self._token, time.monotonic() + _TOKEN_TTL)
+        ttl = _TOKEN_TTL
+        # Prefer JWT exp when present so we never re-login while token is valid.
+        try:
+            import base64
+            import json as _json
+
+            parts = str(self._token).split(".")
+            if len(parts) >= 2:
+                pad = "=" * (-len(parts[1]) % 4)
+                payload = _json.loads(
+                    base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8")
+                )
+                exp = int(payload.get("exp") or 0)
+                if exp > 0:
+                    # Refresh 5 minutes before real expiry; floor 10 minutes.
+                    remain = float(exp) - time.time() - 300.0
+                    if remain > 600.0:
+                        ttl = min(_TOKEN_TTL, remain)
+        except Exception:  # noqa: BLE001
+            pass
+        _TOKEN_CACHE[cache_key] = (self._token, time.monotonic() + ttl)
         return self._token
 
     async def _headers(self) -> dict[str, str]:

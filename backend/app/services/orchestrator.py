@@ -453,13 +453,47 @@ def remote_belongs_to_astra_user(astra_username: str, remote: str | None) -> boo
 
 
 def owned_remote_or_none(astra_username: str, remote: str | None) -> str | None:
-    """Return sanitized remote only when it belongs to this Astra user."""
+    """Return the exact remote when it belongs to this Astra user.
+
+    Keep panel casing — Marzban/PasarGuard usernames are case-sensitive.
+    """
     rem = (remote or "").strip()
     if not rem:
         return None
     if remote_belongs_to_astra_user(astra_username, rem):
-        return sanitize_remote_username(rem)
+        return rem
     return None
+
+
+def resolve_remote_lookup_username(
+    astra_username: str | None,
+    remote_username: str | None,
+) -> str:
+    """Primary panel username for GET/PUT (preserve stored casing)."""
+    stored = (remote_username or "").strip()
+    if stored:
+        return stored
+    return sanitize_remote_username(astra_username or "")
+
+
+def remote_lookup_username_fallbacks(
+    astra_username: str | None,
+    remote_username: str | None,
+) -> list[str]:
+    """Try exact stored name, then lowercase twin once — never spray case variants."""
+    primary = resolve_remote_lookup_username(astra_username, remote_username)
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in (
+        primary,
+        sanitize_remote_username(remote_username or astra_username or ""),
+    ):
+        s = (name or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out or [sanitize_remote_username(astra_username or "") or "usr"]
 
 
 def preferred_remote_username(
@@ -482,7 +516,8 @@ def preferred_remote_username(
     gid = int(group_id) if group_id else 0
     if shared_panel and gid > 0:
         return make_group_remote_username(user.username, gid)
-    return (user.username or "").strip()
+    # New remotes are always lowercase Marzban-safe — never probe mixed-case twins.
+    return sanitize_remote_username(user.username or "")
 
 
 def make_remote_username_alias(
@@ -3268,6 +3303,8 @@ async def drain_pending_panel_accounts(
                       AND u.status IN ('active', 'on_hold')
                       AND p.is_active IS TRUE
                       AND coalesce(pa.error_message, '') NOT LIKE 'ASTRA_QUOTA_FROZEN%'
+                      AND coalesce(pa.error_message, '') NOT ILIKE '%user not found%'
+                      AND coalesce(pa.error_message, '') NOT ILIKE '%پیدا نشد%'
                       AND u.created_at IS NOT NULL
                       AND u.created_at > NOW() - INTERVAL '2 hours'
                     ORDER BY u.created_at DESC, {order_sql}
@@ -3296,6 +3333,8 @@ async def drain_pending_panel_accounts(
                       AND u.status IN ('active', 'on_hold')
                       AND p.is_active IS TRUE
                       AND coalesce(pa.error_message, '') NOT LIKE 'ASTRA_QUOTA_FROZEN%'
+                      AND coalesce(pa.error_message, '') NOT ILIKE '%user not found%'
+                      AND coalesce(pa.error_message, '') NOT ILIKE '%پیدا نشد%'
                       AND NOT EXISTS (
                         SELECT 1 FROM panel_accounts a2
                         WHERE a2.user_id = pa.user_id
@@ -3328,6 +3367,8 @@ async def drain_pending_panel_accounts(
                           AND u.status IN ('active', 'on_hold')
                           AND p.is_active IS TRUE
                           AND coalesce(pa.error_message, '') NOT LIKE 'ASTRA_QUOTA_FROZEN%'
+                          AND coalesce(pa.error_message, '') NOT ILIKE '%user not found%'
+                          AND coalesce(pa.error_message, '') NOT ILIKE '%پیدا نشد%'
                           AND EXISTS (
                             SELECT 1 FROM panel_accounts a2
                             WHERE a2.user_id = pa.user_id
@@ -3362,6 +3403,8 @@ async def drain_pending_panel_accounts(
                           AND u.status IN ('active', 'on_hold')
                           AND p.is_active IS TRUE
                           AND coalesce(pa.error_message, '') NOT LIKE 'ASTRA_QUOTA_FROZEN%'
+                          AND coalesce(pa.error_message, '') NOT ILIKE '%user not found%'
+                          AND coalesce(pa.error_message, '') NOT ILIKE '%پیدا نشد%'
                         ORDER BY {order_sql}
                         LIMIT :lim
                         """
@@ -5697,19 +5740,31 @@ def _remote_username_candidates(
     panel_id: int,
     group_id: int | None,
 ) -> list[str]:
-    """All remote names an edited user might still have on a panel."""
+    """Remote names to try — exact stored first, then lowercase / aliases.
+
+    Case variants of the same name are NOT both probed (panels are
+    case-sensitive; spraying ``Fastt_x`` + ``fastt_x`` caused mass 404 noise).
+    """
     out: list[str] = []
     seen: set[str] = set()
+    seen_fold: set[str] = set()
 
-    def add(val: str | None) -> None:
+    def add(val: str | None, *, exact: bool = False) -> None:
         s = (val or "").strip()
-        if not s or s in seen:
+        if not s:
+            return
+        if not exact:
+            s = sanitize_remote_username(s)
+        fold = s.casefold()
+        if s in seen or fold in seen_fold:
             return
         seen.add(s)
+        seen_fold.add(fold)
         out.append(s)
 
-    add(remote_username)
-    add(astra_username)
+    # Exact DB/panel casing first (legacy mixed-case remotes).
+    add(remote_username, exact=True)
+    add(sanitize_remote_username(remote_username or astra_username))
     add(sanitize_remote_username(astra_username))
     if group_id is not None:
         try:
@@ -5723,8 +5778,11 @@ def _remote_username_candidates(
     rid = (remote_id or "").strip()
     # Username-like / uuid remote_id — not bare PasarGuard numeric id as username
     if rid and not rid.isdigit():
+        add(rid, exact=True)
         add(rid)
-    add(uuid)
+    if uuid:
+        add(uuid, exact=True)
+        add(uuid)
     return out
 
 
@@ -10892,38 +10950,50 @@ async def refresh_usage(
             account: PanelAccount,
         ) -> tuple[PanelAccount, AdapterResult | None]:
             async with panel_sem:
-                uname = (account.remote_username or user.username or "").strip()
-                rid = account.remote_id or account.remote_username or uname or None
+                names = remote_lookup_username_fallbacks(
+                    user.username, account.remote_username
+                )
+                rid = (
+                    account.remote_id
+                    or account.remote_username
+                    or (names[0] if names else None)
+                )
                 last: AdapterResult | None = None
                 for attempt in range(tries):
-                    adapter = get_adapter(account.panel)
-                    try:
+                    for uname in names:
+                        adapter = get_adapter(account.panel)
                         try:
-                            coro = adapter.get_usage(
-                                uname, rid, expand_links=False
-                            )  # type: ignore[call-arg]
-                        except TypeError:
-                            coro = adapter.get_usage(uname, rid)
-                        res = await asyncio.wait_for(coro, timeout=per_try)
-                        last = res
-                        if res and res.success:
-                            return account, res
-                    except Exception as exc:  # noqa: BLE001
-                        # Debug only — WARNING×panels×users flooded journald/CPU.
-                        logger.debug(
-                            "get_usage exception user=%s panel=%s try=%s: %s",
-                            user.username,
-                            account.panel_id,
-                            attempt + 1,
-                            _exc_msg(exc),
-                        )
-                    finally:
-                        close = getattr(adapter, "close", None)
-                        if callable(close):
                             try:
-                                await close()
-                            except Exception:  # noqa: BLE001
-                                pass
+                                coro = adapter.get_usage(
+                                    uname, rid, expand_links=False
+                                )  # type: ignore[call-arg]
+                            except TypeError:
+                                coro = adapter.get_usage(uname, rid)
+                            res = await asyncio.wait_for(coro, timeout=per_try)
+                            last = res
+                            if res and res.success:
+                                # Stick to the casing that actually exists on panel.
+                                if (account.remote_username or "") != uname:
+                                    account.remote_username = uname
+                                return account, res
+                            if res and not _is_not_found_err(res.error):
+                                break  # non-404 — don't case-fallback
+                        except Exception as exc:  # noqa: BLE001
+                            # Debug only — WARNING×panels×users flooded journald/CPU.
+                            logger.debug(
+                                "get_usage exception user=%s panel=%s try=%s: %s",
+                                user.username,
+                                account.panel_id,
+                                attempt + 1,
+                                _exc_msg(exc),
+                            )
+                        finally:
+                            close = getattr(adapter, "close", None)
+                            if callable(close):
+                                try:
+                                    await close()
+                                except Exception:  # noqa: BLE001
+                                    pass
                     if attempt + 1 < tries:
                         await asyncio.sleep(0.12)
                 return account, last
