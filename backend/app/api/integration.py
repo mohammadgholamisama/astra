@@ -26,6 +26,7 @@ from app.schemas.integration import (
     IntegrationGroupUpdate,
     PanelsSubStatusResponse,
     PanelSubStatusOut,
+    UserClientHistoryOut,
     UserSubUpdatesOut,
 )
 from app.services import panel_sub_status as sub_status_svc
@@ -382,7 +383,7 @@ async def v1_one_panel_sub_status(
     response_model=UserSubUpdatesOut,
     summary="لیست آپدیت‌های ساب کاربر",
     description=(
-        "برای یک یوزرنیم، لیست آپدیت‌های لینک ساب را برمی‌گرداند — "
+        "برای یک یوزرنیم سرویس، لیست آپدیت‌های لینک ساب را برمی‌گرداند — "
         "همان منبع آمار کاربران:\n\n"
         "- `updated_at`: زمان آپدیت\n"
         "- `app`: نام اپ (مثل V2Box)\n"
@@ -397,7 +398,113 @@ async def v1_user_sub_updates(
     _admin=Depends(get_current_admin),
 ):
     payload = await user_analytics_svc.build_user_sub_updates(
-        db, username, limit=limit
+        db, username=username, limit=limit
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return payload
+
+
+@router.get(
+    "/api/v1/sub/{sub_token}/sub-updates",
+    response_model=UserSubUpdatesOut,
+    summary="آپدیت‌های ساب با توکن ساب",
+    description=(
+        "همان `/api/v1/users/{username}/sub-updates` ولی با توکن ساب "
+        "(یا لینک کامل `/sub/TOKEN`). برای پنل فروش/ربات وقتی فقط ساب دارید."
+    ),
+)
+async def v1_sub_token_sub_updates(
+    sub_token: str,
+    limit: int = Query(20, ge=1, le=100, description="حداکثر تعداد ردیف"),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    payload = await user_analytics_svc.build_user_sub_updates(
+        db, sub_token=sub_token, limit=limit
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return payload
+
+
+@router.get(
+    "/api/v1/users/{username}/client-history",
+    response_model=UserClientHistoryOut,
+    summary="پرسشنامه پشتیبانی: دستگاه / برنامه / اینترنت",
+    description=(
+        "بسته کامل تاریخچه کلاینت یک سرویس برای نمایش در پشتیبانی/پیوی:\n\n"
+        "- `devices`: دستگاه‌های دیده‌شده\n"
+        "- `apps`: برنامه‌های کلاینت (V2Box و …)\n"
+        "- `networks` / `operators`: اینترنت‌ها و اپراتورها\n"
+        "- `history`: تایم‌لاین دقیق هر آپدیت ساب\n\n"
+        "Lookup با یوزرنیم سرویس. اختیاری: `?limit=50` (۱…۲۰۰)."
+    ),
+)
+async def v1_user_client_history(
+    username: str,
+    limit: int = Query(50, ge=1, le=200, description="حداکثر ردیف تایم‌لاین"),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    payload = await user_analytics_svc.build_user_client_history(
+        db, username=username, limit=limit
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return payload
+
+
+@router.get(
+    "/api/v1/sub/{sub_token}/client-history",
+    response_model=UserClientHistoryOut,
+    summary="پرسشنامه پشتیبانی با توکن ساب",
+    description=(
+        "همان `/api/v1/users/{username}/client-history` ولی با توکن ساب "
+        "یا لینک کامل ساب. برای پنل دیگر وقتی سرویس را با ساب می‌شناسید."
+    ),
+)
+async def v1_sub_token_client_history(
+    sub_token: str,
+    limit: int = Query(50, ge=1, le=200, description="حداکثر ردیف تایم‌لاین"),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    payload = await user_analytics_svc.build_user_client_history(
+        db, sub_token=sub_token, limit=limit
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return payload
+
+
+@router.get(
+    "/api/v1/client-history",
+    response_model=UserClientHistoryOut,
+    summary="پرسشنامه پشتیبانی با سرویس یا ساب",
+    description=(
+        "Lookup انعطاف‌پذیر: یکی یا هر دو را بدهید.\n\n"
+        "- `username` = یوزرنیم سرویس Astra\n"
+        "- `sub_token` = توکن ساب یا لینک کامل `/sub/…`\n\n"
+        "اگر هر دو داده شود باید به همان کاربر برسند، وگرنه ۴۰۴."
+    ),
+)
+async def v1_client_history_lookup(
+    username: str | None = Query(None, description="یوزرنیم سرویس"),
+    sub_token: str | None = Query(
+        None, description="توکن ساب یا لینک کامل ساب"
+    ),
+    limit: int = Query(50, ge=1, le=200, description="حداکثر ردیف تایم‌لاین"),
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    if not (username or "").strip() and not (sub_token or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="یکی از username یا sub_token لازم است",
+        )
+    payload = await user_analytics_svc.build_user_client_history(
+        db, username=username, sub_token=sub_token, limit=limit
     )
     if payload is None:
         raise HTTPException(status_code=404, detail="کاربر پیدا نشد")

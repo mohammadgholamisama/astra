@@ -297,23 +297,58 @@ def _sub_update_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_sub_ref(raw: str | None) -> str:
+    """Accept bare sub_token, ``/sub/TOKEN``, or full subscription URL."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "/sub/" in s:
+        s = s.split("/sub/", 1)[-1]
+    s = s.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+    return s
+
+
+async def resolve_user_by_service_or_sub(
+    db: AsyncSession,
+    *,
+    username: str | None = None,
+    sub_token: str | None = None,
+) -> User | None:
+    """Resolve Astra user by service username and/or subscription token."""
+    token = normalize_sub_ref(sub_token)
+    if token:
+        user = (
+            await db.execute(select(User).where(User.sub_token == token))
+        ).scalar_one_or_none()
+        if user is not None:
+            uname = (username or "").strip()
+            if uname and str(user.username) != uname:
+                return None
+            return user
+    uname = (username or "").strip()
+    if not uname:
+        return None
+    return (
+        await db.execute(select(User).where(User.username == uname))
+    ).scalar_one_or_none()
+
+
 async def build_user_sub_updates(
     db: AsyncSession,
-    username: str,
+    username: str | None = None,
     *,
+    sub_token: str | None = None,
     limit: int = 20,
 ) -> dict[str, Any] | None:
     """List of subscription update events for one user (API / shop / bot).
 
     Same source as analytics «آخرین آپدیت‌های ساب»: ``SubFetchEvent`` + UA/IP
     parse (app like V2Box, ISP like ایرانسل).
+    Lookup: ``username`` (سرویس) and/or ``sub_token`` (ساب).
     """
-    uname = (username or "").strip()
-    if not uname:
-        return None
-    user = (
-        await db.execute(select(User).where(User.username == uname))
-    ).scalar_one_or_none()
+    user = await resolve_user_by_service_or_sub(
+        db, username=username, sub_token=sub_token
+    )
     if user is None:
         return None
     lim = max(1, min(int(limit or 20), 100))
@@ -341,9 +376,268 @@ async def build_user_sub_updates(
     return {
         "username": str(user.username),
         "display_name": user.display_name,
+        "sub_token": str(user.sub_token or ""),
         "latest": latest,
         "updates": updates,
         "count": len(updates),
+    }
+
+
+def _ser_client_profile(p: SubClientProfile) -> dict[str, Any]:
+    from app.services.iran_operators import (
+        classify_operator,
+        looks_like_generic_isp_label,
+        operator_label,
+    )
+
+    key = (p.key or "").strip()
+    label = p.label
+    detail = (p.detail or "").strip()
+    ip_guess = detail.split("·")[0].strip().split()[0] if detail else ""
+    if p.kind in ("operator", "network"):
+        live = classify_operator(ip_guess) if ip_guess else "other"
+        if live not in ("", "other"):
+            key = live
+            label = operator_label(live)
+        elif looks_like_generic_isp_label(label) or key.lower() in (
+            "",
+            "other",
+            "isp",
+            "نامشخص",
+        ):
+            key = "other"
+            label = operator_label("other")
+    return {
+        "key": key,
+        "label": label,
+        "detail": p.detail,
+        "hit_count": int(p.hit_count or 0),
+        "first_seen_at": p.first_seen_at.isoformat() if p.first_seen_at else None,
+        "last_seen_at": p.last_seen_at.isoformat() if p.last_seen_at else None,
+    }
+
+
+def _aggregate_apps_from_fetches(
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Distinct client apps with hit counts + first/last seen from fetch rows."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in items:
+        app = str(row.get("app") or "").strip() or "نامشخص"
+        key = app.lower()
+        ts = str(row.get("ts") or "") or None
+        channel = str(row.get("channel") or "").strip() or None
+        b = buckets.get(key)
+        if b is None:
+            buckets[key] = {
+                "key": key[:64],
+                "label": app[:200],
+                "detail": channel,
+                "hit_count": 1,
+                "first_seen_at": ts,
+                "last_seen_at": ts,
+                "channel": channel,
+            }
+            continue
+        b["hit_count"] = int(b["hit_count"] or 0) + 1
+        if ts and (not b.get("last_seen_at") or ts > str(b["last_seen_at"])):
+            b["last_seen_at"] = ts
+        if ts and (not b.get("first_seen_at") or ts < str(b["first_seen_at"])):
+            b["first_seen_at"] = ts
+        if channel and not b.get("channel"):
+            b["channel"] = channel
+            b["detail"] = channel
+    out = list(buckets.values())
+    out.sort(
+        key=lambda x: (str(x.get("last_seen_at") or ""), int(x.get("hit_count") or 0)),
+        reverse=True,
+    )
+    return out
+
+
+def _history_item(row: dict[str, Any]) -> dict[str, Any]:
+    """One timeline row for support questionnaire (device + app + internet)."""
+    network = (
+        str(row.get("operator_label") or "").strip()
+        or str(row.get("network") or "").strip()
+        or "سایر / نامشخص"
+    )
+    return {
+        "seen_at": row.get("ts"),
+        "app": str(row.get("app") or "").strip() or "نامشخص",
+        "network": network,
+        "operator": str(row.get("operator") or "other").strip() or "other",
+        "ip": row.get("ip"),
+        "device": str(row.get("device_label") or "").strip() or None,
+        "device_brand": str(row.get("device_brand") or "").strip() or None,
+        "device_model": str(row.get("device_model") or "").strip() or None,
+        "os": str(row.get("os") or "").strip() or None,
+        "browser": str(row.get("browser") or "").strip() or None,
+        "channel": str(row.get("channel") or "").strip() or None,
+        "channel_label": str(row.get("channel_label") or "").strip() or None,
+        "country": str(row.get("country") or "").strip() or None,
+        "ip_ok": bool(row.get("ip_ok")),
+    }
+
+
+async def build_user_client_history(
+    db: AsyncSession,
+    *,
+    username: str | None = None,
+    sub_token: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any] | None:
+    """Full client footprint for support questionnaire / external panels.
+
+    Packages stored device, app, and internet (ISP) history for one service
+    user, resolved by ``username`` and/or subscription ``sub_token``.
+    """
+    user = await resolve_user_by_service_or_sub(
+        db, username=username, sub_token=sub_token
+    )
+    if user is None:
+        return None
+    uid = int(user.id)
+    lim = max(1, min(int(limit or 50), 200))
+
+    profiles = list(
+        (
+            await db.execute(
+                select(SubClientProfile)
+                .where(SubClientProfile.user_id == uid)
+                .order_by(SubClientProfile.last_seen_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    devices = [
+        _ser_client_profile(p) for p in profiles if p.kind == "device"
+    ]
+    networks = [
+        _ser_client_profile(p)
+        for p in profiles
+        if p.kind == "network" and not _profile_is_local_junk(p)
+    ]
+    operators = [
+        _ser_client_profile(p)
+        for p in profiles
+        if p.kind == "operator" and not _profile_is_local_junk(p)
+    ]
+    brands = [_ser_client_profile(p) for p in profiles if p.kind == "brand"]
+    operating_systems = [
+        _ser_client_profile(p) for p in profiles if p.kind == "os"
+    ]
+    app_profiles = [
+        _ser_client_profile(p) for p in profiles if p.kind == "app"
+    ]
+
+    rows = list(
+        (
+            await db.execute(
+                select(SubFetchEvent)
+                .where(SubFetchEvent.user_id == uid)
+                .order_by(SubFetchEvent.ts.desc())
+                .limit(lim)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    fetch_items = [_ser_sub_fetch(e) for e in rows]
+    usable = [r for r in fetch_items if r.get("ip_ok")]
+    source = usable if usable else fetch_items
+    history = [_history_item(r) for r in source]
+    apps_from_events = _aggregate_apps_from_fetches(fetch_items)
+    # Prefer durable app profiles when present; else event aggregation
+    apps = app_profiles if app_profiles else apps_from_events
+    if app_profiles and apps_from_events:
+        # Merge hit/time from events onto profile keys when possible
+        by_key = {str(a.get("key") or "").lower(): a for a in apps_from_events}
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for p in app_profiles:
+            k = str(p.get("key") or "").lower()
+            seen.add(k)
+            ev = by_key.get(k)
+            if ev:
+                p = {
+                    **p,
+                    "hit_count": max(
+                        int(p.get("hit_count") or 0), int(ev.get("hit_count") or 0)
+                    ),
+                    "channel": ev.get("channel") or p.get("detail"),
+                }
+            merged.append(p)
+        for k, ev in by_key.items():
+            if k not in seen:
+                merged.append(ev)
+        merged.sort(
+            key=lambda x: (
+                str(x.get("last_seen_at") or ""),
+                int(x.get("hit_count") or 0),
+            ),
+            reverse=True,
+        )
+        apps = merged
+
+    latest_row = _best_sub_client(fetch_items)
+    latest = _history_item(latest_row) if latest_row else (
+        history[0] if history else None
+    )
+
+    category_id = getattr(user, "source_category_id", None)
+    category_name = None
+    if category_id:
+        try:
+            from app.models.group import GroupCategory
+
+            cat = (
+                await db.execute(
+                    select(GroupCategory).where(GroupCategory.id == int(category_id))
+                )
+            ).scalar_one_or_none()
+            if cat is not None:
+                category_name = getattr(cat, "name", None)
+        except Exception:  # noqa: BLE001
+            category_name = None
+
+    from app.services.users import subscription_url
+
+    return {
+        "username": str(user.username),
+        "display_name": user.display_name,
+        "status": getattr(user.status, "value", user.status),
+        "sub_token": str(user.sub_token or ""),
+        "subscription_url": subscription_url(user),
+        "service": {
+            "username": str(user.username),
+            "category_id": int(category_id) if category_id else None,
+            "category_name": category_name,
+        },
+        "summary": {
+            "devices": len(devices),
+            "apps": len(apps),
+            "networks": len(networks),
+            "operators": len(operators),
+            "history": len(history),
+            "last_seen_at": (latest or {}).get("seen_at") if latest else None,
+        },
+        "latest": latest,
+        "devices": {"count": len(devices), "items": devices},
+        "apps": {"count": len(apps), "items": apps},
+        "networks": {"count": len(networks), "items": networks},
+        "operators": {"count": len(operators), "items": operators},
+        "brands": {"count": len(brands), "items": brands},
+        "operating_systems": {
+            "count": len(operating_systems),
+            "items": operating_systems,
+        },
+        "history": history,
+        "note": (
+            "پرسشنامه پشتیبانی: دستگاه‌ها، برنامه‌ها و اینترنت‌های دیده‌شده "
+            "از روی آپدیت ساب کاربر (همان منبع آمار Astra)."
+        ),
     }
 
 
@@ -1402,6 +1696,16 @@ async def record_sub_fetch(
                 detail=(f"{os_name} · {channel}" if os_name else channel),
                 now=now,
             )
+            if app:
+                await _upsert_profile(
+                    db,
+                    uid,
+                    kind="app",
+                    key=(app or "نامشخص").lower()[:64],
+                    label=(app or "نامشخص")[:200],
+                    detail=(channel or None),
+                    now=now,
+                )
             # Skip junk local network rows (admin preview / loopback proxy)
             if nkey != "local" and ip_ok:
                 net_key = op_code if op_code != "other" else nkey

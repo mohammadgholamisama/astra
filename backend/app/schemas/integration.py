@@ -452,6 +452,11 @@ class UserSubUpdatesOut(BaseModel):
         description="نام نمایشی. string|null.",
         examples=["علی"],
     )
+    sub_token: str | None = Field(
+        default=None,
+        description="توکن ساب کاربر. string|null.",
+        examples=["AbCdEf..."],
+    )
     latest: UserSubUpdateItem | None = Field(
         default=None,
         description="آخرین آپدیت واقعی ساب (IP عمومی). object|null.",
@@ -468,6 +473,7 @@ class UserSubUpdatesOut(BaseModel):
                 {
                     "username": "shop_user_12",
                     "display_name": "علی",
+                    "sub_token": "AbCdEf...",
                     "latest": {
                         "updated_at": "2026-12-05T06:21:44.120000+00:00",
                         "app": "V2Box",
@@ -501,6 +507,165 @@ class UserSubUpdatesOut(BaseModel):
                         },
                     ],
                     "count": 2,
+                }
+            ]
+        }
+    }
+
+
+class ClientProfileItem(BaseModel):
+    """Aggregated device / app / network sighting."""
+
+    key: str = Field(..., description="کلید یکتا داخل kind. string.")
+    label: str = Field(..., description="برچسب نمایشی فارسی/انگلیسی. string.")
+    detail: str | None = Field(default=None, description="جزئیات کمکی. string|null.")
+    hit_count: int = Field(default=0, description="تعداد مشاهده. integer.")
+    first_seen_at: str | None = Field(
+        default=None, description="اولین مشاهده ISO-8601. string|null."
+    )
+    last_seen_at: str | None = Field(
+        default=None, description="آخرین مشاهده ISO-8601. string|null."
+    )
+    channel: str | None = Field(
+        default=None, description="فقط برای apps: app|browser. string|null."
+    )
+
+
+class ClientProfileGroup(BaseModel):
+    count: int = Field(default=0, description="تعداد آیتم‌ها. integer.")
+    items: list[ClientProfileItem] = Field(default_factory=list)
+
+
+class ClientHistoryItem(BaseModel):
+    """One timeline row: device + app + internet together."""
+
+    seen_at: str | None = Field(default=None, description="زمان مشاهده. string|null.")
+    app: str = Field(..., description="نام برنامه کلاینت.")
+    network: str = Field(..., description="اینترنت/اپراتور فارسی.")
+    operator: str = Field(default="other", description="کد اپراتور.")
+    ip: str | None = Field(default=None, description="IP عمومی. string|null.")
+    device: str | None = Field(default=None, description="برچسب دستگاه. string|null.")
+    device_brand: str | None = Field(default=None)
+    device_model: str | None = Field(default=None)
+    os: str | None = Field(default=None)
+    browser: str | None = Field(default=None)
+    channel: str | None = Field(default=None)
+    channel_label: str | None = Field(default=None)
+    country: str | None = Field(default=None)
+    ip_ok: bool = Field(default=False)
+
+
+class ClientServiceRef(BaseModel):
+    username: str = Field(..., description="یوزرنیم سرویس Astra.")
+    category_id: int | None = Field(
+        default=None, description="شناسه دسته فروش (سرویس). integer|null."
+    )
+    category_name: str | None = Field(
+        default=None, description="نام دسته فروش. string|null."
+    )
+
+
+class ClientHistorySummary(BaseModel):
+    devices: int = 0
+    apps: int = 0
+    networks: int = 0
+    operators: int = 0
+    history: int = 0
+    last_seen_at: str | None = None
+
+
+class UserClientHistoryOut(BaseModel):
+    """پرسشنامه پشتیبانی: دستگاه‌ها + برنامه‌ها + اینترنت‌ها + تایم‌لاین."""
+
+    username: str
+    display_name: str | None = None
+    status: str | None = None
+    sub_token: str = Field(..., description="توکن ساب برای lookup پنل خارجی.")
+    subscription_url: str | None = Field(
+        default=None, description="لینک کامل ساب. string|null."
+    )
+    service: ClientServiceRef
+    summary: ClientHistorySummary
+    latest: ClientHistoryItem | None = None
+    devices: ClientProfileGroup
+    apps: ClientProfileGroup
+    networks: ClientProfileGroup
+    operators: ClientProfileGroup
+    brands: ClientProfileGroup
+    operating_systems: ClientProfileGroup
+    history: list[ClientHistoryItem] = Field(default_factory=list)
+    note: str | None = None
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "username": "shop_user_12",
+                    "display_name": "علی",
+                    "status": "active",
+                    "sub_token": "AbCdEf...",
+                    "subscription_url": "https://example.com/sub/AbCdEf...",
+                    "service": {
+                        "username": "shop_user_12",
+                        "category_id": 3,
+                        "category_name": "ماهانه ۳۰ گیگ",
+                    },
+                    "summary": {
+                        "devices": 2,
+                        "apps": 2,
+                        "networks": 2,
+                        "operators": 2,
+                        "history": 12,
+                        "last_seen_at": "2026-12-05T06:21:44+00:00",
+                    },
+                    "latest": {
+                        "seen_at": "2026-12-05T06:21:44+00:00",
+                        "app": "V2Box",
+                        "network": "ایرانسل",
+                        "operator": "irancell",
+                        "ip": "5.112.10.20",
+                        "device": "Samsung Galaxy S23",
+                        "os": "Android 14",
+                        "channel": "app",
+                        "ip_ok": True,
+                    },
+                    "devices": {
+                        "count": 1,
+                        "items": [
+                            {
+                                "key": "v2box|ua…",
+                                "label": "Samsung Galaxy S23",
+                                "hit_count": 8,
+                                "last_seen_at": "2026-12-05T06:21:44+00:00",
+                            }
+                        ],
+                    },
+                    "apps": {
+                        "count": 1,
+                        "items": [
+                            {
+                                "key": "v2box",
+                                "label": "V2Box",
+                                "hit_count": 8,
+                                "channel": "app",
+                            }
+                        ],
+                    },
+                    "networks": {
+                        "count": 1,
+                        "items": [
+                            {
+                                "key": "irancell",
+                                "label": "ایرانسل",
+                                "hit_count": 8,
+                            }
+                        ],
+                    },
+                    "operators": {"count": 1, "items": []},
+                    "brands": {"count": 1, "items": []},
+                    "operating_systems": {"count": 1, "items": []},
+                    "history": [],
+                    "note": "پرسشنامه پشتیبانی…",
                 }
             ]
         }
