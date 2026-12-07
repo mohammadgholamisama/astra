@@ -848,7 +848,13 @@ export default function AnalyticsPage() {
                 {(data.global_hourly || []).length === 0 ? (
                   <p className="muted">هنوز باکت ساعتی ثبت نشده</p>
                 ) : (
-                  (data.global_hourly || []).map((h) => (
+                  [...(data.global_hourly || [])]
+                    .sort((a, b) => {
+                      if (a.is_current && !b.is_current) return -1;
+                      if (!a.is_current && b.is_current) return 1;
+                      return Number(b.hour_ts || 0) - Number(a.hour_ts || 0);
+                    })
+                    .map((h) => (
                     <UsageBar
                       key={h.hour_ts}
                       label={hourLabelLocal(h.hour_ts)}

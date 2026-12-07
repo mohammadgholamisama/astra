@@ -2382,13 +2382,12 @@ def empty_user_overview(*, tz_offset_min: int = 0, note: str | None = None) -> d
     periods = _period_starts(now, tz_offset_min)
     tz_off = int(periods["tz_offset_min"])
     grid_hour = int(periods["grid_hour"])
-    g_start = grid_hour - 23 * 3600
     global_hourly = [
         {
-            "hour_ts": g_start + i * 3600,
+            "hour_ts": grid_hour - i * 3600,
             "raw_bytes": 0,
             "weighted_bytes": 0,
-            "is_current": i == 23,
+            "is_current": i == 0,
         }
         for i in range(24)
     ]
@@ -2521,13 +2520,28 @@ async def build_overview(
                 if raw > _FLEET_HOUR_CAP:
                     raw = 0
                 if h.get("is_current"):
-                    raw = int(panel_hour_overlay or raw or 0)
+                    # Never shrink a flushed hour bar when the watermark was
+                    # reseeded mid-hour — take the larger truthful number.
+                    raw = max(raw, int(panel_hour_overlay or 0))
+                    if panel_hour_overlay > int(cur or 0):
+                        cur = int(panel_hour_overlay)
+                    if raw > int(cur or 0):
+                        cur = raw
                 h["raw_bytes"] = raw
                 h["weighted_bytes"] = (
-                    int(panel_hour_weighted) if h.get("is_current") else raw
+                    max(raw, int(panel_hour_weighted or 0))
+                    if h.get("is_current")
+                    else raw
                 )
+            # Newest hour first for the users analytics list.
+            hours.sort(
+                key=lambda row: (
+                    0 if row.get("is_current") else 1,
+                    -int(row.get("hour_ts") or 0),
+                )
+            )
             panel_g24["global_hourly"] = hours
-            panel_g24["raw_hour"] = int(panel_hour_overlay)
+            panel_g24["raw_hour"] = int(cur or panel_hour_overlay or 0)
             if panel_day_overlay > 0:
                 panel_g24["raw_day"] = int(panel_day_overlay)
     except Exception:  # noqa: BLE001
@@ -3111,32 +3125,39 @@ async def build_overview(
         )
     global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
     global_24h_weighted = global_24h_raw
-    # Per-user buckets go empty whenever cursors are snapped or the sampler
-    # stalls. Panel hours are the fleet source of truth for this chart.
-    user_nz = sum(1 for h in global_hourly if int(h.get("raw_bytes") or 0) > 0)
-    if user_nz < 8 and panel_g24:
-        from app.services.panel_analytics import _FLEET_HOUR_CAP
-
+    # Panel hours are authoritative for «مصرف کل — ۲۴ ساعت».
+    if panel_g24 and list(panel_g24.get("global_hourly") or []):
         replaced: list[dict[str, Any]] = []
         for h in list(panel_g24.get("global_hourly") or []):
             raw = int(h.get("raw_bytes") or 0)
-            if raw > _FLEET_HOUR_CAP:
-                raw = 0
-            if h.get("is_current"):
-                raw = max(raw if raw <= _FLEET_HOUR_CAP else 0, int(cur or 0))
             replaced.append(
                 {
                     "hour_ts": int(h.get("hour_ts") or 0),
                     "raw_bytes": raw,
-                    "weighted_bytes": raw,
+                    "weighted_bytes": int(h.get("weighted_bytes") or raw),
                     "is_current": bool(h.get("is_current")),
                 }
             )
-        if any(int(h["raw_bytes"]) > 0 for h in replaced):
-            global_hourly = replaced
-            global_24h_raw = sum(int(h["raw_bytes"]) for h in global_hourly)
-            global_24h_weighted = global_24h_raw
-            global_24h_source = "panel_usage_hour_buckets"
+        # Newest first — current hour on top of the list.
+        replaced.sort(
+            key=lambda row: (
+                0 if row.get("is_current") else 1,
+                -int(row.get("hour_ts") or 0),
+            )
+        )
+        global_hourly = replaced
+        global_24h_raw = sum(int(h["raw_bytes"]) for h in global_hourly)
+        global_24h_weighted = global_24h_raw
+        global_24h_source = str(
+            panel_g24.get("source") or "panel_usage_hour_buckets"
+        )
+    else:
+        global_hourly.sort(
+            key=lambda row: (
+                0 if row.get("is_current") else 1,
+                -int(row.get("hour_ts") or 0),
+            )
+        )
 
     def _series_flat(hours: list[dict[str, Any]]) -> bool:
         vals = [
