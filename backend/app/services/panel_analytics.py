@@ -376,17 +376,22 @@ async def apply_panel_raw_sample(
     rate_window = min(dt, 2 * 3600.0)
     max_natural = max(30 * 1024 * 1024, int(rate_window * (500_000_000 / 8)))
     chart_h = _hour_ts(now)
-    # Match bg refresh (tz_offset_min=0) day watermark used by live totals.
-    day_ts = int(_period_starts(now, 0)["day"])
-    if delta > max_natural:
+    # Iran admin UI (UTC+3:30 → JS offset -210). Day marks must use this,
+    # not UTC midnight, or «امروز» resets to «این ساعت» on every page load.
+    day_ts = int(_period_starts(now, -210)["day"])
+    # Long stall / absurd jump: adopt the new baseline. Do NOT paint the gap
+    # into the current hour (that made one 1TB bar and zeroed every other hour).
+    if delta > max_natural or dt > 2 * 3600:
+        gap = delta
         state.last_raw_total = raw
         state.last_sample_at = now
-        # Always re-seed hour/day marks — a stale mark already on this hour
-        # would otherwise dump multi-TB into «این ساعت» via live − mark.
         state.period_hour_ts = chart_h
         state.period_hour_raw = raw
-        state.period_day_ts = day_ts
-        state.period_day_raw = raw
+        if int(getattr(state, "period_day_ts", 0) or 0) == day_ts:
+            state.period_day_raw = int(getattr(state, "period_day_raw", 0) or 0) + gap
+        else:
+            state.period_day_ts = day_ts
+            state.period_day_raw = raw
         return
     # Long stall: credit catch-up into the *current* hour only (no past fill).
     dist_start = last_at if dt <= 2 * 3600 else now
@@ -817,6 +822,15 @@ async def flush_live_deltas_to_hours(
                     continue
                 delta = 0 if raw < prev else (raw - prev)
                 dt = max(1.0, (now - last_at).total_seconds())
+                # Same rule as the sampler: a multi-hour gap is a new baseline,
+                # never one chart bar.
+                if dt > 2 * 3600 and delta > 0:
+                    state.last_raw_total = raw
+                    state.last_sample_at = now
+                    state.period_hour_ts = hour_ts
+                    state.period_hour_raw = raw
+                    touched += 1
+                    continue
                 mark_h = int(getattr(state, "period_hour_raw", 0) or 0)
                 mark_h_ts = int(getattr(state, "period_hour_ts", 0) or 0)
                 # Cursor still on an older scale (e.g. accounts) while live/mark
@@ -1295,6 +1309,86 @@ async def build_global_hourly_24h(
         "raw_day": int(raw_day),
         "source": "panel_usage_hour_buckets",
     }
+
+
+# One fleet hour above this is a gap-dump, not traffic (~350 Mbps sustained).
+_FLEET_HOUR_CAP = 160 * 1024 * 1024 * 1024
+
+
+async def fleet_period_bytes(
+    db: AsyncSession,
+    ranges: dict[str, tuple[int, int]],
+    *,
+    live_hour_ts: int = 0,
+    live_hour_bytes: int = 0,
+) -> dict[str, int]:
+    """Sum panel hour buckets per window, dropping poison hours.
+
+    The current hour cell is replaced by the live watermark so a catch-up dump
+    cannot dominate «امروز» / the 24h chart.
+    """
+    if not ranges:
+        return {}
+    lo = min(int(a) for a, _b in ranges.values())
+    hi = max(int(b) for _a, b in ranges.values())
+    rows = (
+        await db.execute(
+            select(
+                PanelUsageHourBucket.hour_ts,
+                func.coalesce(func.sum(PanelUsageHourBucket.raw_bytes), 0),
+            )
+            .where(
+                PanelUsageHourBucket.hour_ts >= _align_down_hour(lo) - 3600,
+                PanelUsageHourBucket.hour_ts < _align_up_hour(hi) + 3600,
+            )
+            .group_by(PanelUsageHourBucket.hour_ts)
+        )
+    ).all()
+    by_ts = {
+        int(ts): int(raw or 0)
+        for ts, raw in rows
+        if 0 < int(raw or 0) <= _FLEET_HOUR_CAP
+    }
+    if live_hour_ts:
+        by_ts[int(live_hour_ts)] = max(0, int(live_hour_bytes or 0))
+    out: dict[str, int] = {}
+    for key, (start, end) in ranges.items():
+        out[key] = sum(
+            _overlap_bytes(ts, raw, int(start), int(end)) for ts, raw in by_ts.items()
+        )
+    return out
+
+
+async def fleet_hour_of_day(
+    db: AsyncSession,
+    start_ts: int,
+    end_ts: int,
+    tz_offset_min: int,
+) -> tuple[list[int], int | None, int]:
+    """Local hour-of-day from sane panel buckets (not inflated per-user rows)."""
+    rows = (
+        await db.execute(
+            select(
+                PanelUsageHourBucket.hour_ts,
+                func.coalesce(func.sum(PanelUsageHourBucket.raw_bytes), 0),
+            )
+            .where(
+                PanelUsageHourBucket.hour_ts >= _align_down_hour(int(start_ts)) - 3600,
+                PanelUsageHourBucket.hour_ts < _align_up_hour(int(end_ts)) + 3600,
+            )
+            .group_by(PanelUsageHourBucket.hour_ts)
+        )
+    ).all()
+    by = [0] * 24
+    for ts, raw in rows:
+        raw_i = int(raw or 0)
+        if raw_i <= 0 or raw_i > _FLEET_HOUR_CAP:
+            continue
+        part = _overlap_bytes(int(ts), raw_i, int(start_ts), int(end_ts))
+        if part > 0:
+            by[_hod_index(int(ts), tz_offset_min)] += part
+    peak = max(range(24), key=lambda i: by[i]) if any(by) else None
+    return by, peak, (by[peak] if peak is not None else 0)
 
 
 async def prune_panel_analytics(db: AsyncSession) -> dict[str, int]:

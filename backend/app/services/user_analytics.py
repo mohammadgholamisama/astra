@@ -853,10 +853,26 @@ async def apply_raw_sample(
         return
 
     delta = raw - prev
+    local_periods = _period_starts(now, -210)
+    local_hour = int(local_periods["hour"])
+    local_day = int(local_periods["day"])
 
-    # Cap ≈ 80Mbps over at most 2h — a multi-day stall must not credit TB into
-    # past hours (or one giant current-hour dump). Remainder stays on cursor
-    # so the next cycles catch up cleanly.
+    # Multi-hour stall: adopt live as the new baseline. Crediting the gap
+    # paints one fake hour and the bulk align used to delete it anyway.
+    if dt > 2 * 3600 and delta > 0:
+        state.last_raw_total = raw
+        state.last_sample_at = now
+        state.period_hour_ts = local_hour
+        state.period_hour_raw = raw
+        if int(getattr(state, "period_day_ts", 0) or 0) == local_day:
+            state.period_day_raw = int(getattr(state, "period_day_raw", 0) or 0) + delta
+        else:
+            state.period_day_ts = local_day
+            state.period_day_raw = raw
+        return
+
+    # Cap ≈ 80Mbps over at most 2h — a burst must not credit TB into one hour.
+    # Remainder stays on the cursor so the next cycles catch up cleanly.
     rate_window = min(dt, 2 * 3600.0)
     max_natural = max(80 * 1024 * 1024, int(rate_window * (80_000_000 / 8)))
     credited = int(delta)
@@ -916,13 +932,13 @@ async def apply_raw_sample(
         state.last_raw_total = raw
     state.last_sample_at = now
 
-    # Align hour watermark to the UTC grid (same as UI ``grid_hour``).
-    # Do NOT touch day marks here — day boundaries are tz-sensitive and the
-    # UI (-210) would fight a UTC sampler mark every page load.
-    chart_h = _hour_ts(now)
-    if int(getattr(state, "period_hour_ts", 0) or 0) != chart_h:
-        state.period_hour_ts = chart_h
+    # Same local hour the admin page uses (Iran, JS offset -210).
+    if int(getattr(state, "period_hour_ts", 0) or 0) != local_hour:
+        state.period_hour_ts = local_hour
         state.period_hour_raw = raw - credited if credited > 0 else raw
+    if int(getattr(state, "period_day_ts", 0) or 0) != local_day:
+        state.period_day_ts = local_day
+        state.period_day_raw = raw - credited if credited > 0 else raw
 
 
 _weighted_rebase_done = False
@@ -963,7 +979,10 @@ async def rebase_cursors_to_weighted_usage() -> dict[str, int]:
         )
         denom = max(live_all, cursor_all, 1)
         gap_ratio = abs(live_all - cursor_all) / float(denom)
-        if cursor_all > 0 and gap_ratio < 0.05:
+        # Behind is normal (sampler credits it). Only a cursor far ABOVE live
+        # is a scale bug. Never mass-snap or delete hour buckets — that wiped
+        # the users analytics page after every stall.
+        if cursor_all <= int(live_all * 1.05) or gap_ratio < 0.05:
             _weighted_rebase_done = True
             return {"aligned": 1, "live": live_all, "cursor": cursor_all}
 
@@ -2483,23 +2502,30 @@ async def build_overview(
         panel_hour_weighted = int(
             live_periods.get("weighted_hour") or panel_hour_overlay
         )
-        # Panel live−mark is authoritative for «این ساعت» / «امروز».
-        # User hour buckets can inflate after a sampler stall catch-up.
+        # «این ساعت» is the live watermark. «امروز» is NOT that same mark —
+        # a tz mismatch used to copy the hour into the day and zero the week.
         if panel_hour_overlay > 0:
             cur = panel_hour_overlay
-        if panel_day_overlay > 0:
-            today = panel_day_overlay
 
         panel_g24 = await panel_analytics_svc.build_global_hourly_24h(
             db, tz_offset_min=tz_offset_min
         )
         # Keep chart current column aligned with live-mark «این ساعت».
-        if panel_g24 and panel_hour_overlay > 0:
+        # Drop gap-dump hours so one bar cannot flatten the rest of the chart.
+        if panel_g24:
+            from app.services.panel_analytics import _FLEET_HOUR_CAP
+
             hours = list(panel_g24.get("global_hourly") or [])
             for h in hours:
+                raw = int(h.get("raw_bytes") or 0)
+                if raw > _FLEET_HOUR_CAP:
+                    raw = 0
                 if h.get("is_current"):
-                    h["raw_bytes"] = int(panel_hour_overlay)
-                    h["weighted_bytes"] = int(panel_hour_weighted)
+                    raw = int(panel_hour_overlay or raw or 0)
+                h["raw_bytes"] = raw
+                h["weighted_bytes"] = (
+                    int(panel_hour_weighted) if h.get("is_current") else raw
+                )
             panel_g24["global_hourly"] = hours
             panel_g24["raw_hour"] = int(panel_hour_overlay)
             if panel_day_overlay > 0:
@@ -2532,8 +2558,47 @@ async def build_overview(
     max_pending = max(500 * 1024 * 1024, int(50_000_000 / 8 * 120))  # ~50MB/s × 2min
     if pending_all > max_pending:
         pending_all = 0
-    # Panel live-marks (or flushed buckets) already cover «این ساعت/امروز».
+    # Panel live-marks (or flushed buckets) already cover «این ساعت».
     # Never stack fleet pending into period totals — that inflated the page.
+    # Today / week / month come from sane panel hour buckets (poison hours
+    # dropped). User buckets lag or inflate and left this page empty.
+    try:
+        from app.services import panel_analytics as panel_analytics_svc
+
+        fleet = await panel_analytics_svc.fleet_period_bytes(
+            db,
+            {
+                "today": (day, day_end),
+                "yesterday": (day - 86400, day),
+                "week": (week, week_end),
+                "prev_week": (week - 7 * 86400, week),
+                "month": (month, next_month_ts),
+                "prev_month": (prev_month, month),
+            },
+            live_hour_ts=grid_hour,
+            live_hour_bytes=int(cur or 0),
+        )
+        if int(fleet.get("today") or 0) > 0:
+            today = int(fleet["today"])
+        elif panel_day_overlay > int(cur or 0):
+            today = int(panel_day_overlay)
+        if int(fleet.get("yesterday") or 0) > 0:
+            yesterday = int(fleet["yesterday"])
+        if int(fleet.get("week") or 0) > 0:
+            week_bytes = int(fleet["week"])
+        if int(fleet.get("prev_week") or 0) > 0:
+            prev_week_bytes = int(fleet["prev_week"])
+        if int(fleet.get("month") or 0) > 0:
+            month_bytes = int(fleet["month"])
+        if int(fleet.get("prev_month") or 0) > 0:
+            prev_month_bytes = int(fleet["prev_month"])
+        today = max(int(today), int(cur or 0))
+        week_bytes = max(int(week_bytes), int(today))
+        month_bytes = max(int(month_bytes), int(today))
+    except Exception:  # noqa: BLE001
+        logger.debug("fleet period bytes failed", exc_info=True)
+        if panel_day_overlay > int(today or 0):
+            today = int(panel_day_overlay)
 
     # یک جامعه برای همهٔ این اعداد: فقط status=active (بدون نمونه)
     # تا «صفرمصرف + آنلاین‌شده = کاربران فعال» دقیق دربیاید.
@@ -2686,8 +2751,12 @@ async def build_overview(
             tsi = int(ts)
             if tsi < lo or tsi >= hi:
                 continue
+            raw_i = int(raw or 0)
+            # Gap-dumps (multi-TB in one hour) must not own the heat map.
+            if raw_i > 160 * 1024 * 1024 * 1024:
+                continue
             by[_hod_index(tsi, tz_off)] += _overlap_bytes(
-                tsi, int(raw or 0), start_ts, end_ts
+                tsi, raw_i, start_ts, end_ts
             )
         peak = max(range(24), key=lambda h: by[h]) if any(by) else None
         return by, peak, (by[peak] if peak is not None else 0)
@@ -2716,6 +2785,29 @@ async def build_overview(
     by_hod_7d, peak_7d, peak_7d_bytes = _peak_for(
         grid_hour - 7 * 86400, grid_hour + 3600
     )
+    # Heat from panel buckets. Per-user rows inflate (multi-TB) or go empty.
+    try:
+        from app.services import panel_analytics as panel_analytics_svc
+
+        for key, start_ts, end_ts in (
+            ("day", day, day_end),
+            ("week", week, week_end),
+            ("month", month, next_month_ts),
+        ):
+            hod, pk, pb = await panel_analytics_svc.fleet_hour_of_day(
+                db, start_ts, end_ts, tz_off
+            )
+            if not any(hod):
+                continue
+            if key == "day":
+                by_hod_day, peak_day, peak_day_bytes = hod, pk, pb
+            elif key == "week":
+                by_hod_week, peak_week, peak_week_bytes = hod, pk, pb
+            else:
+                by_hod_month, peak_month, peak_month_bytes = hod, pk, pb
+    except Exception:  # noqa: BLE001
+        logger.debug("fleet hour-of-day failed", exc_info=True)
+
     by_hod = by_hod_day if any(by_hod_day) else by_hod_7d
     peak_hod = peak_day if peak_day is not None else peak_7d
     peak_hod_bytes = (
@@ -2783,6 +2875,49 @@ async def build_overview(
             )
             slot["raw_bytes"] += pend
     top = sorted(top_acc.values(), key=lambda x: -int(x["raw_bytes"]))[:limit_users]
+
+    # Watermark growth this local hour — accurate even when buckets were snapped.
+    if len(top) < 8:
+        try:
+            mark_rows = (
+                await db.execute(
+                    select(
+                        User.id,
+                        User.username,
+                        func.coalesce(User.used_traffic, 0)
+                        - func.coalesce(UserUsageState.period_hour_raw, 0),
+                    )
+                    .join(UserUsageState, UserUsageState.user_id == User.id)
+                    .where(
+                        User.status == UserStatus.active,
+                        UserUsageState.period_hour_ts == int(hour),
+                        func.coalesce(User.used_traffic, 0)
+                        > func.coalesce(UserUsageState.period_hour_raw, 0),
+                    )
+                    .order_by(
+                        (
+                            func.coalesce(User.used_traffic, 0)
+                            - func.coalesce(UserUsageState.period_hour_raw, 0)
+                        ).desc()
+                    )
+                    .limit(limit_users)
+                )
+            ).all()
+            seen = {int(t["user_id"]) for t in top}
+            for uid, uname, growth in mark_rows:
+                g = int(growth or 0)
+                if g <= 0 or int(uid) in seen:
+                    continue
+                # Ignore lifetime-sized marks (reseed leftovers).
+                if g > 20 * 1024 * 1024 * 1024:
+                    continue
+                top.append(
+                    {"username": uname, "user_id": int(uid), "raw_bytes": g}
+                )
+            top.sort(key=lambda x: -int(x["raw_bytes"]))
+            top = top[:limit_users]
+        except Exception:  # noqa: BLE001
+            logger.debug("top_hour watermark fallback failed", exc_info=True)
 
     # User hour buckets can lag; fall back to largest live pending deltas.
     if not top:
@@ -2976,6 +3111,32 @@ async def build_overview(
         )
     global_24h_raw = sum(int(h.get("raw_bytes") or 0) for h in global_hourly)
     global_24h_weighted = global_24h_raw
+    # Per-user buckets go empty whenever cursors are snapped or the sampler
+    # stalls. Panel hours are the fleet source of truth for this chart.
+    user_nz = sum(1 for h in global_hourly if int(h.get("raw_bytes") or 0) > 0)
+    if user_nz < 8 and panel_g24:
+        from app.services.panel_analytics import _FLEET_HOUR_CAP
+
+        replaced: list[dict[str, Any]] = []
+        for h in list(panel_g24.get("global_hourly") or []):
+            raw = int(h.get("raw_bytes") or 0)
+            if raw > _FLEET_HOUR_CAP:
+                raw = 0
+            if h.get("is_current"):
+                raw = max(raw if raw <= _FLEET_HOUR_CAP else 0, int(cur or 0))
+            replaced.append(
+                {
+                    "hour_ts": int(h.get("hour_ts") or 0),
+                    "raw_bytes": raw,
+                    "weighted_bytes": raw,
+                    "is_current": bool(h.get("is_current")),
+                }
+            )
+        if any(int(h["raw_bytes"]) > 0 for h in replaced):
+            global_hourly = replaced
+            global_24h_raw = sum(int(h["raw_bytes"]) for h in global_hourly)
+            global_24h_weighted = global_24h_raw
+            global_24h_source = "panel_usage_hour_buckets"
 
     def _series_flat(hours: list[dict[str, Any]]) -> bool:
         vals = [

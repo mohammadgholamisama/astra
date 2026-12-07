@@ -1128,12 +1128,10 @@ async def sync_one_panel_bulk(
         if len(recount_ids) > 80:
             recount_ids = recount_ids[:80]
         flipped = await recount_users_usage(recount_ids, concurrency=conc)
-    try:
-        from app.services import user_analytics as analytics_svc
-
-        await analytics_svc.align_analytics_cursors(list(dirty))
-    except Exception:  # noqa: BLE001
-        logger.debug("analytics cursor align after bulk failed", exc_info=True)
+    # Do NOT snap analytics cursors here. That dropped real growth before it
+    # could land in hour buckets, so «آمار کاربران» stayed empty (top/24h/week).
+    # record_usage_deltas already credited the map delta; the sampler credits
+    # whatever recount still adds.
     dt = time.monotonic() - t0
     logger.info(
         "bulk usage panel=%s listed=%s dirty=%s recount=%s flipped=%s dt=%.1fs",
