@@ -59,6 +59,7 @@ import {
 } from "../lib/format";
 
 type FilterKey = "all" | "active" | "error" | "expired" | "limited";
+type SortKey = "newest" | "oldest" | "most_usage" | "least_usage";
 
 const PAGE_SIZE = 10;
 
@@ -719,6 +720,7 @@ export default function UsersPage() {
   const [search, setSearch] = useState(() => searchParams.get("q")?.trim() || "");
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [sort, setSort] = useState<SortKey>("newest");
   const [filterGroupId, setFilterGroupId] = useState<number | "">("");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -834,7 +836,7 @@ export default function UsersPage() {
 
   useEffect(() => {
     setPage(0);
-  }, [searchDebounced, filterGroupId, filter]);
+  }, [searchDebounced, filterGroupId, filter, sort]);
 
   type UsersListCounts = {
       all: number;
@@ -855,6 +857,7 @@ export default function UsersPage() {
     searchDebounced,
     filterGroupId,
     filter,
+    sort,
     page,
   ] as const;
 
@@ -875,6 +878,7 @@ export default function UsersPage() {
       offset: String(opts.pageIndex * PAGE_SIZE),
       refresh: opts.refresh ? "true" : "false",
       filter,
+      sort,
       include_counts: "false",
       details: opts.details === false ? "false" : "true",
     });
@@ -969,7 +973,7 @@ export default function UsersPage() {
     const neighbors = [page - 1, page + 1].filter((p) => p >= 0);
     for (const p of neighbors) {
       void qc.prefetchQuery({
-        queryKey: ["users", searchDebounced, filterGroupId, filter, p],
+        queryKey: ["users", searchDebounced, filterGroupId, filter, sort, p],
         queryFn: () =>
           api<UsersListPayload>(
             `/api/users?${buildUsersQs({
@@ -983,7 +987,7 @@ export default function UsersPage() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, isSuccess, searchDebounced, filterGroupId, filter]);
+  }, [page, isSuccess, searchDebounced, filterGroupId, filter, sort]);
 
   async function syncUsageNow(silent = false) {
     setSyncingUsage(true);
@@ -2116,7 +2120,17 @@ export default function UsersPage() {
     },
   ];
 
-  const hasExtraFilter = !!search.trim() || filter !== "all" || filterGroupId !== "";
+  const hasExtraFilter =
+    !!search.trim() ||
+    filter !== "all" ||
+    filterGroupId !== "" ||
+    sort !== "newest";
+  const sortOptions: { value: SortKey; label: string }[] = [
+    { value: "newest", label: "جدیدترین" },
+    { value: "oldest", label: "قدیمی‌ترین" },
+    { value: "most_usage", label: "بیشترین مصرف" },
+    { value: "least_usage", label: "کمترین مصرف" },
+  ];
 
   return (
     <div className="users-page">
@@ -2282,6 +2296,14 @@ export default function UsersPage() {
               onChange={(v) => setFilterGroupId(v)}
             />
           </div>
+          <div className="users-sort-filter" aria-label="مرتب‌سازی لیست">
+            <Select<SortKey>
+              value={sort}
+              placeholder="مرتب‌سازی"
+              options={sortOptions}
+              onChange={(v) => setSort(v)}
+            />
+          </div>
         </div>
         <div className="users-filters" role="tablist" aria-label="فیلتر وضعیت">
           {filters.map((f) => (
@@ -2307,6 +2329,7 @@ export default function UsersPage() {
                 setSearch("");
                 setFilter("all");
                 setFilterGroupId("");
+                setSort("newest");
               }}
             >
               پاک کردن

@@ -2499,6 +2499,14 @@ async def users_list_counts(
             return counts
 
 
+_USERS_SORT_KEYS = (
+    "newest",
+    "oldest",
+    "most_usage",
+    "least_usage",
+)
+
+
 @router.get("/api/users", response_model=UsersListResponse)
 async def list_users(
     request: Request,
@@ -2510,6 +2518,11 @@ async def list_users(
         None,
         pattern="^(all|active|error|expired|limited)$",
         description="Chip filter across all pages: all|active|error|expired|limited",
+    ),
+    sort: str | None = Query(
+        None,
+        pattern="^(newest|oldest|most_usage|least_usage)$",
+        description="newest|oldest|most_usage|least_usage — applies inside the active tab",
     ),
     refresh: bool = Query(
         False,
@@ -2540,6 +2553,7 @@ async def list_users(
                 search=search,
                 group_id=group_id,
                 filter=filter,
+                sort=sort,
                 refresh=refresh,
                 include_counts=include_counts,
                 details=details,
@@ -2554,6 +2568,7 @@ async def _list_users_impl(
     search: str | None,
     group_id: int | None,
     filter: str | None,
+    sort: str | None,
     refresh: bool,
     include_counts: bool,
     details: bool,
@@ -2563,6 +2578,9 @@ async def _list_users_impl(
     status_filter = (filter or "all").strip().lower()
     if status_filter not in ("all", "active", "error", "expired", "limited"):
         status_filter = "all"
+    sort_key = (sort or "newest").strip().lower()
+    if sort_key not in _USERS_SORT_KEYS:
+        sort_key = "newest"
     is_search = bool((search or "").strip())
     # Cap search page size — prefix typeahead can match many rows.
     if is_search and limit > 40:
@@ -2698,7 +2716,16 @@ async def _list_users_impl(
         q = q.where(*base_filters)
     if status_extra is not None:
         q = q.where(status_extra)
-    # Search: exact → prefix → other contains; board stays newest-first.
+    # Sort inside the active tab. Search keeps relevance first, then the pick.
+    if sort_key == "oldest":
+        sort_cols = (User.id.asc(),)
+    elif sort_key == "most_usage":
+        sort_cols = (User.used_traffic.desc(), User.id.desc())
+    elif sort_key == "least_usage":
+        sort_cols = (User.used_traffic.asc(), User.id.desc())
+    else:
+        sort_cols = (User.id.desc(),)
+
     if is_search:
         raw_term = (search or "").strip()
         esc_term = _like_escape(raw_term)
@@ -2711,11 +2738,11 @@ async def _list_users_impl(
             else_=2,
         )
         result = await db.execute(
-            q.order_by(rank.asc(), User.id.desc()).offset(offset).limit(limit)
+            q.order_by(rank.asc(), *sort_cols).offset(offset).limit(limit)
         )
     else:
         result = await db.execute(
-            q.order_by(User.id.desc()).offset(offset).limit(limit)
+            q.order_by(*sort_cols).offset(offset).limit(limit)
         )
     users = list(result.scalars().unique().all())
     # Never heal/mutate on search — list must stay read-only for typeahead.

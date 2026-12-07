@@ -4920,18 +4920,25 @@ th { color: var(--muted); font-weight: 500; font-size: 0.8rem; }
   border-radius: 8px;
 }
 .users-search-clear:hover { color: var(--text); }
-.users-group-filter {
+.users-group-filter,
+.users-sort-filter {
   display: flex;
   align-items: center;
   flex: 0 1 220px;
   min-width: min(100%, 170px);
   color: var(--muted);
 }
-.users-group-filter .cselect {
+.users-sort-filter {
+  flex: 0 1 190px;
+  min-width: min(100%, 150px);
+}
+.users-group-filter .cselect,
+.users-sort-filter .cselect {
   flex: 1;
   min-width: 0;
 }
-.users-group-filter .cselect-trigger {
+.users-group-filter .cselect-trigger,
+.users-sort-filter .cselect-trigger {
   min-height: 44px;
 }
 .users-filters {
@@ -6160,6 +6167,7 @@ th { color: var(--muted); font-weight: 500; font-size: 0.8rem; }
     align-items: stretch;
   }
   .users-group-filter,
+  .users-sort-filter,
   .users-search {
     flex: 1 1 auto;
     width: 100%;
