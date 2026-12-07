@@ -791,7 +791,7 @@ export default function AnalyticsPage() {
               <strong>
                 {formatTraffic(Number(data.raw_current || 0))}
               </strong>
-              <small>جمع اکانت‌ها · با ضریب</small>
+              <small>مثل داشبورد · مصرف مؤثر سقف‌دار</small>
             </article>
             <article className="an-stat">
               <span>مصرف {rangeBlock?.label || "بازه"}</span>

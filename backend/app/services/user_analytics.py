@@ -2408,6 +2408,7 @@ def empty_user_overview(*, tz_offset_min: int = 0, note: str | None = None) -> d
         "raw_week": 0,
         "raw_month": 0,
         "raw_current": 0,
+        "raw_current_uncapped": 0,
         "raw_pending": 0,
         "eligible_users": 0,
         "active_users": {"day": 0, "week": 0, "month": 0, "all": 0},
@@ -2548,8 +2549,36 @@ async def build_overview(
         logger.debug("panel hour/day overlay failed", exc_info=True)
         panel_g24 = None
 
-    # Global live = Σ User.used_traffic (weighted, same as users page)
+    # Same «ترافیک مصرفی» as the dashboard: effective = min(used, limit)
+    # when limited, so overshoot after quota cannot inflate the board.
+    from sqlalchemy import case as sa_case
+
     live_all = int(
+        (
+            await db.execute(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            sa_case(
+                                (
+                                    (func.coalesce(User.data_limit, 0) > 0)
+                                    & (
+                                        func.coalesce(User.used_traffic, 0)
+                                        > User.data_limit
+                                    ),
+                                    User.data_limit,
+                                ),
+                                else_=func.coalesce(User.used_traffic, 0),
+                            )
+                        ),
+                        0,
+                    )
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    live_raw_all = int(
         (
             await db.execute(
                 select(func.coalesce(func.sum(User.used_traffic), 0))
@@ -2567,7 +2596,7 @@ async def build_overview(
         ).scalar()
         or 0
     )
-    pending_all = max(0, live_all - cursor_all)
+    pending_all = max(0, live_raw_all - cursor_all)
     # Cap absurd pending (pre-rebase scale mismatch) so UI never dumps lifetime
     max_pending = max(500 * 1024 * 1024, int(50_000_000 / 8 * 120))  # ~50MB/s × 2min
     if pending_all > max_pending:
@@ -3369,6 +3398,7 @@ async def build_overview(
         "raw_week": week_bytes,
         "raw_month": month_bytes,
         "raw_current": live_all,
+        "raw_current_uncapped": live_raw_all,
         "raw_pending": pending_all,
         "eligible_users": int(eligible_n),
         "active_users": {

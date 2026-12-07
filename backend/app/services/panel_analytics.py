@@ -699,13 +699,32 @@ async def ensure_panel_cursors_seeded(
 
 
 async def dashboard_weighted_total(db: AsyncSession) -> int:
-    """Σ User.used_traffic — same number as dashboard «ترافیک مصرفی»."""
+    """Same number as dashboard «ترافیک مصرفی» — effective capped usage."""
+    from sqlalchemy import case as sa_case
+
     from app.models.user import User
 
     return int(
         (
             await db.execute(
-                select(func.coalesce(func.sum(User.used_traffic), 0))
+                select(
+                    func.coalesce(
+                        func.sum(
+                            sa_case(
+                                (
+                                    (func.coalesce(User.data_limit, 0) > 0)
+                                    & (
+                                        func.coalesce(User.used_traffic, 0)
+                                        > User.data_limit
+                                    ),
+                                    User.data_limit,
+                                ),
+                                else_=func.coalesce(User.used_traffic, 0),
+                            )
+                        ),
+                        0,
+                    )
+                )
             )
         ).scalar()
         or 0
