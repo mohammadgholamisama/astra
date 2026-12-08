@@ -1018,10 +1018,10 @@ async def apply_ping_rank(
     hid dead pings (flag file under data/).
 
     Order rules (group.order_kind only):
-    - Up to 20 مستقیم (usage_cost↑ then quality)
-    - Up to 50 تانل (usage_cost↑ then quality)
-    - Up to 9 گیمینگ (usage_cost↑ then quality)
-    - Up to 20 leftover (best remaining)
+    - Up to 60 مستقیم (usage_cost↑ then quality)
+    - Up to 18 تانل (usage_cost↑ then quality)
+    - Up to 2 گیمینگ (usage_cost↑ then quality)
+    - Up to 20 leftover (rotating sample of remaining)
     Untested configs still fill their order_kind slot (sorted after scored peers).
     """
     from app.services.config_hides import clear_stale_ping_auto_hides_once
@@ -1476,7 +1476,7 @@ async def seed_order_kind_from_folders_once(db: AsyncSession) -> int:
 
 
 async def relayout_order_from_stored(db: AsyncSession) -> int:
-    """Re-apply 20/50/9 layout for ALL fingerprints via group.order_kind/cost.
+    """Re-apply 60/18/2 layout for ALL fingerprints via group.order_kind/cost.
 
     Ping only ranks inside a slot — missing ping no longer pushes a config
     out of its مستقیم/تانل/گیمینگ window.

@@ -8443,7 +8443,7 @@ async def collect_links_detailed(
       1) status row (✨ user - remain - days ✨) — always, live values
       2) promo rows — up to 2 when enabled in settings
       3) group notices (کانفیگ اضافه) — optional, unchanged text
-      4) real configs — up to 20 مستقیم then تانل / گیمینگ / leftover
+      4) real configs — up to 60 مستقیم then تانل / گیمینگ / leftover
 
     Each real config gets the ``config_tag`` of the Astra group that owns it:
     protocol split for Marzban, remote_group_ids partition for PasarGuard.
@@ -8827,7 +8827,7 @@ async def collect_links_detailed(
             pass
 
     # Dedupe by endpoint fingerprint, then arrange THIS user's inventory by
-    # group.order_kind (20 direct → 50 tunnel → 9 gaming → 20 leftover).
+    # group.order_kind (60 direct → 18 tunnel → 2 gaming → 20 leftover).
     # Ping/app scores only reorder inside a slot — never move across buckets.
     from app.services.config_locations import (
         extract_link_client_id,
@@ -8857,7 +8857,7 @@ async def collect_links_detailed(
 
     # Probe / AstraPing (include_hidden): keep every distinct share URI so the
     # app can test/clean the full inventory. Normal clients still fingerprint-
-    # collapse identical endpoints so the curated 99 feed stays clean.
+    # collapse identical endpoints so the curated 100 feed stays clean.
     if include_hidden:
         for row in rows:
             row["order_kind"] = normalize_order_kind(
@@ -8909,7 +8909,7 @@ async def collect_links_detailed(
     # Ordering modes:
     #   • manual_lock ON  → admin drag order for the stable head, then rotate
     #     the last 20 from configs not already in that head.
-    #   • auto (default)  → 20 مستقیم / 50 تانل / 9 گیمینگ by multi-device
+    #   • auto (default)  → 60 مستقیم / 18 تانل / 2 گیمینگ by multi-device
     #     avg ping (+ quality), then 20 leftover that rotate each Update.
     #   • ISP map (mci/irancell/rightel) → same slots, ranked by that ISP's
     #     ping-hub samples, leftover still rotates.
@@ -8943,7 +8943,7 @@ async def collect_links_detailed(
                 id_of=_link_fp,
             )
     elif _rank_op and has_operator_order_map(_rank_op):
-        # Same 20/50/9/20 category layout, ranked by THIS ISP's ping samples
+        # Same 60/18/2/20 category layout, ranked by THIS ISP's ping samples
         # (Irancell vs MCI can diverge). Leftover-20 still rotates each Update.
         rows = arrange_subscription_rows(
             rows,

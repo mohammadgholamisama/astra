@@ -1,13 +1,13 @@
 """Category + quality-aware sub order.
 
 Layout (every config participates — ping only ranks inside a slot):
-  1) up to 20 مستقیم — sorted by usage_cost↑ then quality
-  2) up to 50 تانل — sorted by usage_cost↑ then quality
-  3) up to 9 گیمینگ — sorted by usage_cost↑ then quality
+  1) up to 60 مستقیم — sorted by usage_cost↑ then quality
+  2) up to 18 تانل — sorted by usage_cost↑ then quality
+  3) up to 2 گیمینگ — sorted by usage_cost↑ then quality
   4) up to 20 leftover — from remaining configs NOT already in the sub
      (best pool, randomly sampled each build so Update rotates)
 
-Missing buckets shrink cleanly: 5 direct + only tunnels → 5 + 50 + 0 + 20.
+Missing buckets shrink cleanly: 5 direct + only tunnels → 5 + 18 + 0 + 20.
 Category comes ONLY from group.order_kind — never from remark text.
 """
 
@@ -18,12 +18,12 @@ from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
 
-DIRECT_SLOT = 20
-TUNNEL_SLOT = 50
-GAMING_SLOT = 9
+DIRECT_SLOT = 60
+TUNNEL_SLOT = 18
+GAMING_SLOT = 2
 LEFTOVER_SLOT = 20
 # Hard cap for normal user subscription feed (probe/app gets uncapped)
-SUB_MAX_CONFIGS = DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT + LEFTOVER_SLOT  # 99
+SUB_MAX_CONFIGS = DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT + LEFTOVER_SLOT  # 100
 
 # Back-compat aliases (older callers / tests)
 TUNNEL_PER_COST = TUNNEL_SLOT
@@ -237,7 +237,7 @@ def arrange_by_category_slots(
         head.append(it)
         picked.add(id(it))
 
-    # 4) leftover — from configs NOT already in the sub head (20+50+9).
+    # 4) leftover — from configs NOT already in the sub head (60+18+2).
     leftover = [it for it in items if id(it) not in picked]
     leftover.sort(key=segment_key)
     lim = max(0, int(leftover_slot))
@@ -407,7 +407,7 @@ def arrange_subscription_rows(
     """Order one user's sub feed by group.order_kind slots.
 
     Layout is fixed whether or not AstraPing has scores:
-      20 direct → 50 tunnel → 9 gaming → 20 leftover
+      60 direct → 18 tunnel → 2 gaming → 20 leftover
       (leftover = random sample from best configs not already in the head)
 
     ``ping_rank_of`` only ranks *inside* a slot (lower positive = better).

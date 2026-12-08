@@ -22,11 +22,11 @@ def _row(kind: str, i: int, cost: int | None = 5) -> dict:
 
 def test_slots_without_any_ping():
     rows = (
-        [_row("direct", i) for i in range(30)]
-        + [_row("tunnel", i, cost=5) for i in range(40)]
-        + [_row("tunnel", 100 + i, cost=7) for i in range(40)]
-        + [_row("gaming", i) for i in range(12)]
-        + [_row("other", i) for i in range(25)]
+        [_row("direct", i) for i in range(70)]
+        + [_row("tunnel", i, cost=5) for i in range(25)]
+        + [_row("tunnel", 100 + i, cost=7) for i in range(15)]
+        + [_row("gaming", i) for i in range(6)]
+        + [_row("other", i) for i in range(30)]
     )
     out = arrange_subscription_rows(rows, ping_rank_of=lambda _r: 10**6)
     head = out[:SUB_MAX_CONFIGS]
@@ -35,8 +35,7 @@ def test_slots_without_any_ping():
     mid = head[DIRECT_SLOT : DIRECT_SLOT + TUNNEL_SLOT]
     assert len(mid) == TUNNEL_SLOT
     assert all(r["order_kind"] == "tunnel" for r in mid)
-    assert all(r["usage_cost"] == 5 for r in mid[:40])
-    assert all(r["usage_cost"] == 7 for r in mid[40:50])
+    assert all(r["usage_cost"] == 5 for r in mid)
     g = head[
         DIRECT_SLOT + TUNNEL_SLOT : DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT
     ]

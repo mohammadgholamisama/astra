@@ -9,7 +9,12 @@ import (
 	"github.com/mohammadgholamisama/v2ray-ping-hub/internal/models"
 )
 
-const categorySlot = 5
+// Keep in sync with Astra backend ping_category_order.py
+const (
+	directSlot = 60
+	tunnelSlot = 18
+	gamingSlot = 2
+)
 
 var (
 	reGaming = regexp.MustCompile(`(?i)گیمینگ|gaming|\bgame\b|گیم\b`)
@@ -63,7 +68,7 @@ func uptimeSortKey(it models.FingerprintRank) float64 {
 	return it.UptimePct
 }
 
-// arrangeFingerprintSlots: 5 مستقیم → 5 تانل → 5 گیمینگ → rest by quality.
+// arrangeFingerprintSlots: 60 مستقیم → 18 تانل → 2 گیمینگ → rest by quality.
 // Success = positive ping OR speed OR packet loss < 100% OR stability > 0.
 // Quality: stability ↓ → uptime ↓ → jitter ↑ → ping ↑ → upload ↓ → download ↓ → loss ↑
 func arrangeFingerprintSlots(items []models.FingerprintRank) []models.FingerprintRank {
@@ -150,10 +155,15 @@ func arrangeFingerprintSlots(items []models.FingerprintRank) []models.Fingerprin
 	keyOf := func(r models.FingerprintRank) string {
 		return fmt.Sprintf("%s|%d|%s", strings.ToLower(r.Host), r.Port, strings.ToLower(r.MatchHost))
 	}
-	head := make([]models.FingerprintRank, 0, categorySlot*3)
+	slotOf := map[string]int{
+		"direct": directSlot,
+		"tunnel": tunnelSlot,
+		"gaming": gamingSlot,
+	}
+	head := make([]models.FingerprintRank, 0, directSlot+tunnelSlot+gamingSlot)
 	for _, cat := range []string{"direct", "tunnel", "gaming"} {
 		list := buckets[cat]
-		n := categorySlot
+		n := slotOf[cat]
 		if len(list) < n {
 			n = len(list)
 		}
