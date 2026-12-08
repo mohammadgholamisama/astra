@@ -139,6 +139,22 @@ API_KEY_SCOPE_META: tuple[tuple[str, str, str, str, str, bool], ...] = (
         True,
     ),
     (
+        "PUT /api/user/{username}/full-subscription",
+        "روشن/خاموش ساب کامل (مسیر پنل)",
+        "همان ساب کامل؛ مسیر کوتاه پنل/ربات با body {\"enabled\": true|false}.",
+        "کاربران",
+        "write",
+        True,
+    ),
+    (
+        "GET /api/user/{username}/full-subscription",
+        "وضعیت ساب کامل (مسیر پنل)",
+        "وضعیت ساب کامل کاربر را برمی‌گرداند.",
+        "کاربران",
+        "read",
+        True,
+    ),
+    (
         "POST /api/user/{username}/retry",
         "تلاش مجدد پنل‌های خطا",
         "برای همان کاربر، ساخت/همگام‌سازی پنل‌هایی که خطا یا ناقص مانده‌اند را دوباره می‌زند.",

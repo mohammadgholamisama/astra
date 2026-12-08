@@ -34,6 +34,7 @@ import {
   Users,
   Wifi,
   Wrench,
+  Infinity,
   X,
 } from "lucide-react";
 import QRCode from "qrcode";
@@ -766,6 +767,7 @@ export default function UsersPage() {
   const [bulkDays, setBulkDays] = useState("30");
   const [bulkStartOnFirstUse, setBulkStartOnFirstUse] = useState(false);
   const [bulkIncludePromoFirst, setBulkIncludePromoFirst] = useState(true);
+  const [bulkFullSubscription, setBulkFullSubscription] = useState(false);
   const [bulkGroupIds, setBulkGroupIds] = useState<number[]>([]);
   const [bulkGroupSearch, setBulkGroupSearch] = useState("");
   const [bulkCatTab, setBulkCatTab] = useState<
@@ -1186,6 +1188,7 @@ export default function UsersPage() {
           status: hold ? "on_hold" : "active",
           on_hold_expire_duration: hold ? Math.floor(dayN * 86400) : 0,
           include_promo_first: bulkIncludePromoFirst,
+          full_subscription: bulkFullSubscription,
           group_ids: bulkGroupIds,
           category_id: bulkBoundCategoryId,
         }),
@@ -1209,6 +1212,7 @@ export default function UsersPage() {
       setBulkDays("30");
       setBulkStartOnFirstUse(false);
       setBulkIncludePromoFirst(true);
+      setBulkFullSubscription(false);
       setBulkGroupIds([]);
       setBulkGroupSearch("");
       setBulkCatTab("all");
@@ -1546,6 +1550,46 @@ export default function UsersPage() {
           ? "کاربر روشن شد — کانفیگ‌ها روی پنل‌ها فعال شدند"
           : "کاربر خاموش شد — کانفیگ‌ها روی همه پنل‌ها غیرفعال شدند",
       });
+    },
+    onError: (e: Error) => setActionMsg({ type: "err", text: e.message }),
+  });
+
+  const toggleFullSubscription = useMutation({
+    mutationFn: ({ username, enabled }: { username: string; enabled: boolean }) =>
+      api<{ username: string; full_subscription: boolean; user?: User }>(
+        `/api/user/${encodeURIComponent(username)}/full-subscription`,
+        {
+          method: "PUT",
+          timeoutMs: 15_000,
+          body: JSON.stringify({ enabled }),
+        }
+      ),
+    onSuccess: (res, vars) => {
+      const enabled = Boolean(res.full_subscription);
+      if (res.user) {
+        patchUserInCache(res.user);
+      } else {
+        qc.setQueriesData(
+          { queryKey: ["users"] },
+          (prev: UsersListPayload | undefined) => {
+            if (!prev?.users) return prev;
+            let hit = false;
+            const users = prev.users.map((u) => {
+              if (u.username !== vars.username) return u;
+              hit = true;
+              return { ...u, full_subscription: enabled };
+            });
+            return hit ? { ...prev, users } : prev;
+          }
+        );
+      }
+      setActionMsg({
+        type: "ok",
+        text: vars.enabled
+          ? `ساب کامل برای ${vars.username} روشن شد — ۱۰۰ اول + بقیه کانفیگ‌ها`
+          : `سقف ۱۰۰ برای ${vars.username} برگشت`,
+      });
+      void qc.invalidateQueries({ queryKey: ["users"] });
     },
     onError: (e: Error) => setActionMsg({ type: "err", text: e.message }),
   });
@@ -2544,6 +2588,15 @@ export default function UsersPage() {
                     <Wifi size={12} />
                     {toFaDigits(ok)}/{toFaDigits(panels)} پنل
                   </span>
+                  {u.full_subscription ? (
+                    <span
+                      className="user-card-chip ok"
+                      title="ساب کامل: ۱۰۰ اول مرتب + بقیه کانفیگ‌ها"
+                    >
+                      <Infinity size={12} />
+                      ساب کامل
+                    </span>
+                  ) : null}
                   {errorPanels > 0 && (
                     <button
                       type="button"
@@ -2870,6 +2923,36 @@ export default function UsersPage() {
                   <span className="user-actions-label">
                     <strong>{isOff ? "روشن کردن" : "خاموش کردن"}</strong>
                     <small>{isOff ? "فعال‌سازی کانفیگ" : "قطع دسترسی کاربر"}</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={toggleFullSubscription.isPending}
+                  onClick={() => {
+                    const next = !Boolean(u.full_subscription);
+                    setMenuUser(null);
+                    toggleFullSubscription.mutate({
+                      username: u.username,
+                      enabled: next,
+                    });
+                  }}
+                >
+                  <span className={`user-actions-ico${u.full_subscription ? " warn" : ""}`}>
+                    <Infinity
+                      size={18}
+                      className={toggleFullSubscription.isPending ? "spin" : undefined}
+                    />
+                  </span>
+                  <span className="user-actions-label">
+                    <strong>
+                      {u.full_subscription ? "خاموش کردن ساب کامل" : "روشن کردن ساب کامل"}
+                    </strong>
+                    <small>
+                      {u.full_subscription
+                        ? "الان همه کانفیگ‌ها در ساب است — با خاموش، سقف ۱۰۰ برمی‌گردد"
+                        : "۱۰۰ تای اول مرتب می‌ماند؛ بقیه کانفیگ‌ها هم به ساب اضافه می‌شود"}
+                    </small>
                   </span>
                 </button>
                 <button
@@ -3653,6 +3736,26 @@ export default function UsersPage() {
                     {bulkIncludePromoFirst
                       ? "کانفیگ تبلیغ اول تنظیمات در ساب این کاربران نمایش داده می‌شود"
                       : "تبلیغ اول برای این کاربران در ساب نمی‌آید"}
+                  </small>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`settings-switch user-hold-switch${bulkFullSubscription ? " on" : ""}`}
+                role="switch"
+                aria-checked={bulkFullSubscription}
+                disabled={bulkCreate.isPending}
+                onClick={() => setBulkFullSubscription((v) => !v)}
+              >
+                <span className="settings-switch-track" aria-hidden>
+                  <span className="settings-switch-knob" />
+                </span>
+                <span className="user-hold-switch-copy">
+                  <strong>ساب کامل (بدون سقف ۱۰۰)</strong>
+                  <small>
+                    {bulkFullSubscription
+                      ? "برای همه این کاربران: ۱۰۰ اول مرتب + بقیه کانفیگ‌ها در ساب"
+                      : "خاموش: فقط ۱۰۰ کانفیگ مرتب‌شده در ساب"}
                   </small>
                 </span>
               </button>

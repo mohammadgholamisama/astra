@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, delete, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1637,6 +1638,70 @@ async def retry_provision(
     await db.commit()
     user = await load_user(db, username)
     return to_user_response(user)  # type: ignore[arg-type]
+
+
+class FullSubscriptionBody(BaseModel):
+    enabled: bool = Field(
+        ...,
+        description="true = ساب کامل (۱۰۰ اول + بقیه). false = فقط سقف ۱۰۰.",
+    )
+
+
+class FullSubscriptionOut(BaseModel):
+    username: str
+    full_subscription: bool
+    user: UserResponse | None = None
+
+
+@router.put(
+    "/api/user/{username}/full-subscription",
+    response_model=FullSubscriptionOut,
+    summary="روشن/خاموش ساب کامل کاربر",
+)
+async def user_full_subscription(
+    username: str,
+    body: FullSubscriptionBody,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    """Panel + bot helper: curated 100 first, then every remaining config."""
+    user = await load_user(db, username)
+    if user is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    user.full_subscription = bool(body.enabled)
+    await db.commit()
+    try:
+        from app.api.subscription import invalidate_user_feed_cache
+
+        invalidate_user_feed_cache(int(user.id))
+    except Exception:  # noqa: BLE001
+        pass
+    user = await load_user(db, username)
+    return FullSubscriptionOut(
+        username=str(user.username),
+        full_subscription=bool(getattr(user, "full_subscription", False)),
+        user=to_user_response(user),
+    )
+
+
+@router.get(
+    "/api/user/{username}/full-subscription",
+    response_model=FullSubscriptionOut,
+    summary="وضعیت ساب کامل کاربر",
+)
+async def user_full_subscription_get(
+    username: str,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    user = await load_user(db, username)
+    if user is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return FullSubscriptionOut(
+        username=str(user.username),
+        full_subscription=bool(getattr(user, "full_subscription", False)),
+        user=to_user_response(user),
+    )
 
 
 def _share_gap_stats(user: User) -> tuple[int, int]:

@@ -368,6 +368,37 @@ export interface User {
   created_at?: string;
 }
 
+export interface FullSubscriptionResult {
+  username: string;
+  full_subscription: boolean;
+  user?: User | null;
+}
+
+/** Bot/panel: turn full subscription on/off for one user. */
+export async function setUserFullSubscription(
+  username: string,
+  enabled: boolean
+): Promise<FullSubscriptionResult> {
+  return api<FullSubscriptionResult>(
+    `/api/user/${encodeURIComponent(username)}/full-subscription`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+      timeoutMs: 15_000,
+    }
+  );
+}
+
+/** Bot/panel: read full-subscription flag. */
+export async function getUserFullSubscription(
+  username: string
+): Promise<FullSubscriptionResult> {
+  return api<FullSubscriptionResult>(
+    `/api/user/${encodeURIComponent(username)}/full-subscription`,
+    { timeoutMs: 12_000 }
+  );
+}
+
 export interface UserResetPanelResult {
   panel_id: number;
   panel_name: string;
