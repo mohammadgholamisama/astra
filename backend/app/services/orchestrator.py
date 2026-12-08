@@ -8889,6 +8889,10 @@ async def collect_links_detailed(
                 continue
             prev = by_fp.get(key)
             if prev is None:
+                # Seed panel_ids so later merges keep every source panel.
+                pid0 = row.get("panel_id")
+                if pid0 is not None and not row.get("panel_ids"):
+                    row["panel_ids"] = [int(pid0)]
                 by_fp[key] = row
                 continue
             new_tag = str(row.get("config_tag") or "").strip()
@@ -8904,6 +8908,24 @@ async def collect_links_detailed(
                 prev["usage_cost"] = row.get("usage_cost")
                 if row.get("group_id") is not None:
                     prev["group_id"] = row.get("group_id")
+            # Keep every panel that shared this fingerprint (panel floor needs it)
+            merged_pids: list[int] = []
+            seen_p: set[int] = set()
+            for src in (prev, row):
+                for raw_p in (
+                    list(src.get("panel_ids") or [])
+                    + ([src.get("panel_id")] if src.get("panel_id") is not None else [])
+                ):
+                    try:
+                        pid_i = int(raw_p)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid_i and pid_i not in seen_p:
+                        seen_p.add(pid_i)
+                        merged_pids.append(pid_i)
+            if merged_pids:
+                prev["panel_ids"] = merged_pids
+                prev["panel_id"] = merged_pids[0]
         rows = list(by_fp.values()) + no_fp
 
     # Ordering modes:

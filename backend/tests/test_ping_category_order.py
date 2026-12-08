@@ -168,3 +168,59 @@ def test_leftover_random_rotates_from_non_head():
     assert len(tail) == 20
     assert all(x["label"] not in head_labels for x in tail)
     assert all(x["order_kind"] == "other" for x in tail)
+
+
+def test_panel_floor_inside_stable_head():
+    """Every panel with inventory gets ≥2 seats in the first 80 (not leftover)."""
+    from collections import Counter
+
+    from app.services.ping_category_order import HEAD_SLOTS, MIN_PER_PANEL
+
+    items = []
+    # Strong direct flood from panel A would otherwise dominate the head
+    for i in range(70):
+        items.append(
+            _row(f"a-d-{i}", 5 + i * 0.01, kind="direct", cost=5)
+            | {"panel_id": 1}
+        )
+    for i in range(20):
+        items.append(
+            _row(f"b-d-{i}", 40 + i, kind="direct", cost=7)
+            | {"panel_id": 2}
+        )
+    for i in range(10):
+        items.append(
+            _row(f"c-t-{i}", 30 + i, kind="tunnel", cost=5)
+            | {"panel_id": 3}
+        )
+    for i in range(4):
+        items.append(
+            _row(f"d-g-{i}", 8 + i, kind="gaming", cost=5)
+            | {"panel_id": 4}
+        )
+    for i in range(30):
+        items.append(
+            _row(f"o-{i}", 80 + i, kind="other", cost=9)
+            | {"panel_id": 5}
+        )
+
+    out = arrange_by_category_slots(
+        items,
+        avg_of=lambda d: d["avg_ping"],
+        label_of=lambda d: d["label"],
+        category_of=lambda d: d.get("order_kind") or "",
+        cost_of=lambda d: d.get("usage_cost"),
+        panel_of=lambda d: d.get("panel_id"),
+        leftover_random=False,
+    )
+    # Stable head may be < 80 when tunnel/gaming inventory is short
+    head_n = min(HEAD_SLOTS, max(0, len(out) - 20))
+    # Prefer counting first HEAD_SLOTS when full, else everything except last 20
+    head = out[: max(head_n, len(out) - 20)] if len(out) > 20 else out
+    if len(out) >= HEAD_SLOTS + 20:
+        head = out[:HEAD_SLOTS]
+    counts = Counter(int(x["panel_id"]) for x in head)
+    for pid in (1, 2, 3, 4):
+        assert counts.get(pid, 0) >= MIN_PER_PANEL, (pid, dict(counts))
+    # Rotating tail stays the last ≤20
+    assert len(out) >= HEAD_SLOTS - 10

@@ -1021,6 +1021,7 @@ async def apply_ping_rank(
     - Up to 60 مستقیم (usage_cost↑ then quality)
     - Up to 18 تانل (usage_cost↑ then quality)
     - Up to 2 گیمینگ (usage_cost↑ then quality)
+    - ≥2 configs from every panel inside that stable 80-head
     - Up to 20 leftover (rotating sample of remaining)
     Untested configs still fill their order_kind slot (sorted after scored peers).
     """
@@ -1292,6 +1293,7 @@ async def apply_ping_rank(
             # Only group.order_kind (exposed as category_name on workspace items)
             category_of=lambda it: getattr(it, "category_name", None) or "",
             cost_of=lambda it: getattr(it, "usage_cost", None),
+            panel_of=lambda it: getattr(it, "panel_names", None) or (),
         )
         ordered = list(arranged)
 
@@ -1375,6 +1377,7 @@ async def apply_ping_rank(
                 label_of=lambda it: it.label or "",
                 category_of=lambda it: getattr(it, "category_name", None) or "",
                 cost_of=lambda it: getattr(it, "usage_cost", None),
+                panel_of=lambda it: getattr(it, "panel_names", None) or (),
             )
             idx_map: dict[tuple[str, int, str], int] = {}
             for i, it in enumerate(arranged_op):
@@ -1535,6 +1538,7 @@ async def relayout_order_from_stored(db: AsyncSession) -> int:
         device_of=lambda it: getattr(it, "device_count", None) or 1,
         category_of=lambda it: getattr(it, "category_name", None) or "",
         cost_of=lambda it: getattr(it, "usage_cost", None),
+        panel_of=lambda it: getattr(it, "panel_names", None) or (),
     )
     ordered = list(arranged)
     payload = [

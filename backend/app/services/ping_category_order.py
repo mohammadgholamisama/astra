@@ -7,6 +7,10 @@ Layout (every config participates — ping only ranks inside a slot):
   4) up to 20 leftover — from remaining configs NOT already in the sub
      (best pool, randomly sampled each build so Update rotates)
 
+Panel floor (independent of ping): every panel that has configs in the
+inventory must keep at least ``MIN_PER_PANEL`` configs inside the stable
+head (slots 1…80). The rotating leftover-20 never carries this guarantee.
+
 Missing buckets shrink cleanly: 5 direct + only tunnels → 5 + 18 + 0 + 20.
 Category comes ONLY from group.order_kind — never from remark text.
 """
@@ -14,6 +18,7 @@ Category comes ONLY from group.order_kind — never from remark text.
 from __future__ import annotations
 
 import random
+from collections import Counter
 from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
@@ -24,6 +29,8 @@ GAMING_SLOT = 2
 LEFTOVER_SLOT = 20
 # Hard cap for normal user subscription feed (probe/app gets uncapped)
 SUB_MAX_CONFIGS = DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT + LEFTOVER_SLOT  # 100
+HEAD_SLOTS = DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT  # 80
+MIN_PER_PANEL = 2
 
 # Back-compat aliases (older callers / tests)
 TUNNEL_PER_COST = TUNNEL_SLOT
@@ -76,6 +83,172 @@ def _cost_key(raw: Any) -> float:
         return 10**9
 
 
+def normalize_panel_keys(raw: Any) -> tuple[str, ...]:
+    """Stable panel keys from panel_id / panel_ids / panel_names / panel_name."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        out: list[str] = []
+        seen: set[str] = set()
+        for part in raw:
+            for k in normalize_panel_keys(part):
+                if k not in seen:
+                    seen.add(k)
+                    out.append(k)
+        return tuple(out)
+    if isinstance(raw, dict):
+        for key in ("panel_id", "id", "panel_name", "name"):
+            if key in raw and raw[key] is not None:
+                return normalize_panel_keys(raw[key])
+        return ()
+    text = str(raw).strip()
+    if not text or text.lower() in ("none", "null", "0", "unknown"):
+        return ()
+    return (text,)
+
+
+def _default_panel_keys(it: Any) -> tuple[str, ...]:
+    """Best-effort panel keys when caller did not pass ``panel_of``."""
+    if isinstance(it, dict):
+        keys = normalize_panel_keys(it.get("panel_ids") or it.get("panel_id"))
+        if keys:
+            return keys
+        keys = normalize_panel_keys(it.get("panel_names") or it.get("panel_name"))
+        if keys:
+            return keys
+        return ()
+    for attr in ("panel_ids", "panel_id", "panel_names", "panel_name"):
+        if hasattr(it, attr):
+            keys = normalize_panel_keys(getattr(it, attr, None))
+            if keys:
+                return keys
+    return ()
+
+
+def _ensure_panel_floor_in_head(
+    head: list[T],
+    pool: list[T],
+    *,
+    panel_keys_of: Callable[[T], tuple[str, ...]],
+    worse_than: Callable[[T, T], bool],
+    head_cap: int,
+    min_per: int,
+) -> tuple[list[T], list[T]]:
+    """Inject under-represented panels into the stable head (not the rotating tail).
+
+    Displaces excess configs from panels already above the floor so category
+    ranking stays the default, while every panel with inventory gets ≥ min_per
+    seats inside ``head_cap`` when capacity allows.
+    """
+    if min_per <= 0 or head_cap <= 0:
+        return head, pool
+
+    def _keys(it: T) -> tuple[str, ...]:
+        try:
+            return tuple(panel_keys_of(it) or ())
+        except Exception:  # noqa: BLE001
+            return ()
+
+    inventory: dict[str, list[T]] = {}
+    for it in list(head) + list(pool):
+        for k in _keys(it):
+            inventory.setdefault(k, []).append(it)
+    if not inventory:
+        return head, pool
+
+    # Soft cap: cannot guarantee min_per for more panels than head can hold
+    max_panels = max(1, head_cap // max(1, min_per))
+    # Prefer panels that already have more inventory (real coverage)
+    panel_order = sorted(
+        inventory.keys(),
+        key=lambda p: (-len({id(x) for x in inventory[p]}), p),
+    )[:max_panels]
+
+    head_ids = {id(x) for x in head}
+    pool_list = [x for x in pool if id(x) not in head_ids]
+
+    def _recount() -> Counter[str]:
+        c: Counter[str] = Counter()
+        for it in head:
+            for k in _keys(it):
+                c[k] += 1
+        return c
+
+    counts = _recount()
+
+    def _can_displace(it: T) -> bool:
+        keys = _keys(it)
+        if not keys:
+            return True  # unknown panel — fair game
+        return all(counts.get(k, 0) > min_per for k in keys)
+
+    for panel in panel_order:
+        have = int(counts.get(panel, 0))
+        need = min_per - have
+        if need <= 0:
+            continue
+        # Candidates from this panel not already in head, best first (pool order
+        # is already quality-sorted when caller sorted leftover).
+        cand_src = [
+            x
+            for x in inventory.get(panel, [])
+            if id(x) not in head_ids and panel in _keys(x)
+        ]
+        # Prefer items already in pool_list order; fall back to inventory order
+        pool_rank = {id(x): i for i, x in enumerate(pool_list)}
+        cand_src.sort(key=lambda x: pool_rank.get(id(x), 10**9))
+
+        for cand in cand_src:
+            if need <= 0:
+                break
+            if id(cand) in head_ids:
+                continue
+
+            if len(head) < head_cap:
+                head.append(cand)
+                head_ids.add(id(cand))
+                pool_list = [x for x in pool_list if id(x) != id(cand)]
+                for k in _keys(cand):
+                    counts[k] += 1
+                need -= 1
+                continue
+
+            # Head full — displace worst excess item
+            victims = [x for x in head if _can_displace(x) and id(x) != id(cand)]
+            if not victims:
+                # Last resort: displace worst item that still leaves every panel ≥1
+                victims = [
+                    x
+                    for x in head
+                    if id(x) != id(cand)
+                    and all(counts.get(k, 0) > 1 for k in _keys(x) or ("__none__",))
+                ]
+            if not victims:
+                break
+            victim = victims[0]
+            for v in victims[1:]:
+                if worse_than(v, victim):
+                    victim = v
+
+            # Swap
+            head = [x for x in head if id(x) != id(victim)]
+            for k in _keys(victim):
+                counts[k] = max(0, counts.get(k, 0) - 1)
+            head_ids.discard(id(victim))
+            pool_list.append(victim)
+
+            head.append(cand)
+            head_ids.add(id(cand))
+            pool_list = [x for x in pool_list if id(x) != id(cand)]
+            for k in _keys(cand):
+                counts[k] += 1
+            need -= 1
+
+    # Keep relative order stable: original head order for survivors, then
+    # newly injected items already appended at the end of their category phase.
+    return head, pool_list
+
+
 def arrange_by_category_slots(
     items: list[T],
     *,
@@ -90,6 +263,8 @@ def arrange_by_category_slots(
     uptime_of: Callable[[T], Any] | None = None,
     category_of: Callable[[T], Any] | None = None,
     cost_of: Callable[[T], Any] | None = None,
+    panel_of: Callable[[T], Any] | None = None,
+    min_per_panel: int = MIN_PER_PANEL,
     direct_slot: int = DIRECT_SLOT,
     tunnel_slot: int = TUNNEL_SLOT,
     gaming_slot: int = GAMING_SLOT,
@@ -106,6 +281,10 @@ def arrange_by_category_slots(
 
     ``category_of`` must return group.order_kind (or alias). Labels are ignored.
     Empty buckets simply contribute zero rows — never steal from another kind.
+
+    After category fill, ``panel_of`` (or built-in panel_id/panel_names) enforces
+    at least ``min_per_panel`` configs per panel inside the stable head
+    (direct+tunnel+gaming). The rotating leftover never satisfies this floor.
 
     When ``leftover_random`` is True, the last N slots are a random sample from
     the best leftover pool (configs not already picked in direct/tunnel/gaming),
@@ -237,9 +416,36 @@ def arrange_by_category_slots(
         head.append(it)
         picked.add(id(it))
 
-    # 4) leftover — from configs NOT already in the sub head (60+18+2).
+    # 3b) Panel floor inside the stable head (never the rotating leftover).
+    head_cap = max(0, int(direct_slot) + int(tunnel_slot) + int(gaming_slot))
     leftover = [it for it in items if id(it) not in picked]
     leftover.sort(key=segment_key)
+
+    def _panel_keys(it: T) -> tuple[str, ...]:
+        if panel_of is not None:
+            try:
+                return normalize_panel_keys(panel_of(it))
+            except Exception:  # noqa: BLE001
+                return ()
+        return _default_panel_keys(it)
+
+    def _worse(a: T, b: T) -> bool:
+        # True when a is worse (should be displaced before b)
+        return segment_key(a) > segment_key(b)
+
+    if int(min_per_panel or 0) > 0 and head_cap > 0:
+        head, leftover = _ensure_panel_floor_in_head(
+            head,
+            leftover,
+            panel_keys_of=_panel_keys,
+            worse_than=_worse,
+            head_cap=head_cap,
+            min_per=int(min_per_panel),
+        )
+        # Re-sort leftover after swaps; keep head order (category + injections)
+        leftover.sort(key=segment_key)
+
+    # 4) leftover — from configs NOT already in the sub head (60+18+2).
     lim = max(0, int(leftover_slot))
     if lim <= 0 or not leftover:
         return head
@@ -409,6 +615,7 @@ def arrange_subscription_rows(
     Layout is fixed whether or not AstraPing has scores:
       60 direct → 18 tunnel → 2 gaming → 20 leftover
       (leftover = random sample from best configs not already in the head)
+      + ≥2 configs per panel inside the stable 80-head
 
     ``ping_rank_of`` only ranks *inside* a slot (lower positive = better).
     Missing / non-positive rank → still stays in its order_kind slot.
@@ -434,6 +641,14 @@ def arrange_subscription_rows(
         link = str(row.get("link") or "").strip()
         return link.split("#", 1)[0].lower() if link else ""
 
+    def _panel(row: dict[str, Any]) -> Any:
+        return (
+            row.get("panel_ids")
+            or row.get("panel_id")
+            or row.get("panel_names")
+            or row.get("panel_name")
+        )
+
     for row in rows:
         row["order_kind"] = _kind(row)
 
@@ -443,6 +658,7 @@ def arrange_subscription_rows(
         label_of=lambda row: str(row.get("config_tag") or ""),
         category_of=_kind,
         cost_of=lambda row: row.get("usage_cost"),
+        panel_of=_panel,
         leftover_random=bool(leftover_random),
         leftover_pool_factor=8,
         leftover_avoid=leftover_avoid,
