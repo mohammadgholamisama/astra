@@ -356,6 +356,8 @@ export interface User {
   on_hold_expire_duration?: number;
   /** When false, subscription omits settings «تبلیغ اول» */
   include_promo_first?: boolean;
+  /** When true: curated 100 first, then every remaining config in the sub */
+  full_subscription?: boolean;
   note: string | null;
   subscription_url: string;
   links: string[];

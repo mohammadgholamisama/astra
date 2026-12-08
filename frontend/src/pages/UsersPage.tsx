@@ -728,6 +728,8 @@ export default function UsersPage() {
   const [days, setDays] = useState("30");
   const [startOnFirstUse, setStartOnFirstUse] = useState(false);
   const [includePromoFirst, setIncludePromoFirst] = useState(true);
+  const [fullSubscription, setFullSubscription] = useState(false);
+  const [editFullSubscription, setEditFullSubscription] = useState(false);
   const [groupIds, setGroupIds] = useState<number[]>([]);
   const [groupSearch, setGroupSearch] = useState("");
   /** Filter/focus in create modal: null=unset | all | uncategorized | category id */
@@ -1072,6 +1074,7 @@ export default function UsersPage() {
           status: hold ? "on_hold" : "active",
           on_hold_expire_duration: hold ? Math.floor(dayN * 86400) : 0,
             include_promo_first: includePromoFirst,
+            full_subscription: fullSubscription,
           group_ids: groupIds,
             category_id: createBoundCategoryId,
         }),
@@ -1103,6 +1106,7 @@ export default function UsersPage() {
       setDays("30");
       setStartOnFirstUse(false);
       setIncludePromoFirst(true);
+      setFullSubscription(false);
       setGroupIds([]);
       setGroupSearch("");
       setCreateCatTab(null);
@@ -1605,6 +1609,7 @@ export default function UsersPage() {
         clear_display_name: !dn,
         data_limit: gb > 0 ? gbToBytes(gb) : 0,
         expire,
+        full_subscription: editFullSubscription,
       };
       if (stillHold) {
         body.status = "on_hold";
@@ -1697,6 +1702,7 @@ export default function UsersPage() {
     setEditGroupSearch("");
     setEditCatTab("all");
     setEditBoundCategoryId(u.source_category_id ?? null);
+    setEditFullSubscription(Boolean(u.full_subscription));
   }
 
   function toggleEditGroup(id: number) {
@@ -3257,6 +3263,25 @@ export default function UsersPage() {
                   </small>
                 </span>
               </button>
+              <button
+                type="button"
+                className={`settings-switch user-hold-switch${fullSubscription ? " on" : ""}`}
+                role="switch"
+                aria-checked={fullSubscription}
+                onClick={() => setFullSubscription((v) => !v)}
+              >
+                <span className="settings-switch-track" aria-hidden>
+                  <span className="settings-switch-knob" />
+                </span>
+                <span className="user-hold-switch-copy">
+                  <strong>ساب کامل (بدون سقف ۱۰۰)</strong>
+                  <small>
+                    {fullSubscription
+                      ? "۱۰۰ تای اول با ترتیب استاندارد می‌آید؛ بقیه کانفیگ‌ها هم در ساب هستند"
+                      : "خاموش: فقط ۱۰۰ کانفیگ مرتب‌شده در ساب"}
+                  </small>
+                </span>
+              </button>
               {createErrorText && <p className="error">{createErrorText}</p>}
               <footer className="modal-foot">
                 <button type="button" className="btn ghost" onClick={() => setOpen(false)}>
@@ -3938,6 +3963,25 @@ export default function UsersPage() {
                 />
                 <p className="field-hint">در ساب و کلاینت‌ها به‌جای نام پیش‌فرض نشان داده می‌شود</p>
               </div>
+              <button
+                type="button"
+                className={`settings-switch user-hold-switch${editFullSubscription ? " on" : ""}`}
+                role="switch"
+                aria-checked={editFullSubscription}
+                onClick={() => setEditFullSubscription((v) => !v)}
+              >
+                <span className="settings-switch-track" aria-hidden>
+                  <span className="settings-switch-knob" />
+                </span>
+                <span className="user-hold-switch-copy">
+                  <strong>ساب کامل (بدون سقف ۱۰۰)</strong>
+                  <small>
+                    {editFullSubscription
+                      ? "۱۰۰ تای اول با ترتیب استاندارد؛ بقیه کانفیگ‌ها هم در ساب"
+                      : "خاموش: فقط ۱۰۰ کانفیگ مرتب‌شده در ساب"}
+                  </small>
+                </span>
+              </button>
               <div className="user-create-grid">
                 <div className="field">
                   <label>حجم (GB)</label>

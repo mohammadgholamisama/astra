@@ -1342,7 +1342,10 @@ def _emergency_links_from_accounts(
     """Fast path — cached share URIs **with group config_tag names**."""
     from app.services.ping_category_order import SUB_MAX_CONFIGS
 
-    cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
+    if max_n is None and bool(getattr(user, "full_subscription", False)):
+        cap = 50_000
+    else:
+        cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
     if cap <= 0:
         cap = int(SUB_MAX_CONFIGS)
 
@@ -1420,7 +1423,10 @@ async def _sql_emergency_share_links(
     from app.services.ping_category_order import SUB_MAX_CONFIGS
 
     user_id = int(getattr(user, "id", 0) or 0)
-    cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
+    if max_n is None and bool(getattr(user, "full_subscription", False)):
+        cap = 50_000
+    else:
+        cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
     if cap <= 0:
         cap = int(SUB_MAX_CONFIGS)
     fetch_n = max(cap * 4, 200)

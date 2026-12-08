@@ -29,8 +29,10 @@ from app.schemas.integration import (
     UserClientHistoryOut,
     UserSubUpdatesOut,
 )
+from app.schemas.user import UserResponse
 from app.services import panel_sub_status as sub_status_svc
 from app.services import user_analytics as user_analytics_svc
+from app.services.users import load_user, to_user_response
 
 router = APIRouter(tags=["Integration · API خارجی"])
 
@@ -509,3 +511,72 @@ async def v1_client_history_lookup(
     if payload is None:
         raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
     return payload
+
+
+class FullSubscriptionBody(BaseModel):
+    enabled: bool = Field(
+        ...,
+        description="true = ساب کامل (۱۰۰ اول + بقیه). false = فقط سقف ۱۰۰.",
+        examples=[True],
+    )
+
+
+class FullSubscriptionOut(BaseModel):
+    username: str
+    full_subscription: bool
+    user: UserResponse | None = None
+
+
+@router.put(
+    "/api/v1/users/{username}/full-subscription",
+    response_model=FullSubscriptionOut,
+    summary="روشن/خاموش کردن ساب کامل کاربر",
+    description=(
+        "وقتی `enabled=true` باشد، ساب کاربر بعد از ۱۰۰ کانفیگ مرتب‌شده "
+        "(۶۰ مستقیم / ۱۸ تانل / ۲ گیمینگ / ۲۰ چرخشی) بقیه کانفیگ‌ها را هم نشان می‌دهد.\n\n"
+        "`enabled=false` دوباره سقف ۱۰۰ را اعمال می‌کند."
+    ),
+)
+async def v1_user_full_subscription(
+    username: str,
+    body: FullSubscriptionBody,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    user = await load_user(db, username)
+    if user is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    user.full_subscription = bool(body.enabled)
+    await db.commit()
+    try:
+        from app.api.subscription import invalidate_user_feed_cache
+
+        invalidate_user_feed_cache(int(user.id))
+    except Exception:  # noqa: BLE001
+        pass
+    user = await load_user(db, username)
+    return FullSubscriptionOut(
+        username=str(user.username),
+        full_subscription=bool(getattr(user, "full_subscription", False)),
+        user=to_user_response(user),
+    )
+
+
+@router.get(
+    "/api/v1/users/{username}/full-subscription",
+    response_model=FullSubscriptionOut,
+    summary="وضعیت ساب کامل کاربر",
+)
+async def v1_user_full_subscription_get(
+    username: str,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    user = await load_user(db, username)
+    if user is None:
+        raise HTTPException(status_code=404, detail="کاربر پیدا نشد")
+    return FullSubscriptionOut(
+        username=str(user.username),
+        full_subscription=bool(getattr(user, "full_subscription", False)),
+        user=to_user_response(user),
+    )

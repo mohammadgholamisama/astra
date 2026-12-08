@@ -36,6 +36,13 @@ class UserCreate(BaseModel):
     include_promo_first: bool = Field(
         default=True, description="اگر true، کانفیگ‌های پرومو اول ساب می‌آیند."
     )
+    full_subscription: bool = Field(
+        default=False,
+        description=(
+            "اگر true، بعد از ۱۰۰ کانفیگ مرتب‌شدهٔ استاندارد، بقیهٔ کانفیگ‌ها "
+            "هم در ساب می‌آیند (بدون سقف ۱۰۰)."
+        ),
+    )
     note: str | None = Field(default=None, description="یادداشت داخلی ادمین.")
     group_ids: list[int] = Field(
         default_factory=list, description="شناسه گروه‌هایی که کاربر عضو می‌شود."
@@ -77,6 +84,10 @@ class UserModify(BaseModel):
         default=None, description="مدت on_hold به **ثانیه**."
     )
     include_promo_first: bool | None = None
+    full_subscription: bool | None = Field(
+        default=None,
+        description="روشن/خاموش کردن ساب کامل (۱۰۰ اول + بقیه کانفیگ‌ها).",
+    )
     note: str | None = None
     group_ids: list[int] | None = Field(
         default=None, description="لیست کامل group_idهای جدید (جایگزین)."
@@ -124,6 +135,7 @@ class UserResponse(ORMModel):
     expire: int | None = None
     on_hold_expire_duration: int = 0
     include_promo_first: bool = True
+    full_subscription: bool = False
     data_limit_reset_strategy: str = "no_reset"
     note: str | None = None
     created_at: datetime | None = None
@@ -173,6 +185,7 @@ class UserBulkCreate(BaseModel):
     expire: int | None = 0
     on_hold_expire_duration: int = 0
     include_promo_first: bool = True
+    full_subscription: bool = False
     note: str | None = None
     group_ids: list[int] = Field(default_factory=list)
     category_id: int | None = None

@@ -8935,8 +8935,10 @@ async def collect_links_detailed(
     #     avg ping (+ quality), then 20 leftover that rotate each Update.
     #   • ISP map (mci/irancell/rightel) → same slots, ranked by that ISP's
     #     ping-hub samples, leftover still rotates.
+    #   • full_subscription → same curated 100 first, then append the rest.
     _rank_op = to_ping_operator(rank_operator) or None
     _uid = int(getattr(user, "id", 0) or 0)
+    _full_sub = bool(getattr(user, "full_subscription", False))
     _prev_leftover = frozenset()
     if _uid and not include_hidden:
         try:
@@ -8948,6 +8950,7 @@ async def collect_links_detailed(
         link = str(row.get("link") or "").strip()
         return link.split("#", 1)[0].lower() if link else ""
 
+    inventory = list(rows)
     head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
     if is_manual_order_locked():
         rows = sorted(
@@ -8985,25 +8988,56 @@ async def collect_links_detailed(
             leftover_avoid=_prev_leftover if not include_hidden else None,
         )
 
-    # Normal clients: always fill up to SUB_MAX_CONFIGS with best-ranked first
-    # (category slots + leftover). Probe/AstraPing keeps the full inventory.
-    # Untested / unscored configs still pad the feed after scored peers.
+    # Normal clients: curated SUB_MAX_CONFIGS first. Probe/AstraPing keeps the
+    # full inventory. full_subscription users keep that curated head, then get
+    # every remaining config appended (quality-sorted).
     if not include_hidden:
         max_n = int(SUB_MAX_CONFIGS)
-        if max_n > 0 and len(rows) > max_n:
-            rows = rows[:max_n]
+        curated = list(rows[:max_n] if max_n > 0 else rows)
         # Remember this Update's leftover-20 so the next open prefers new links
-        if _uid and len(rows) > head_n:
+        if _uid and len(curated) > head_n:
             try:
                 _LAST_LEFTOVER_FPS[_uid] = {
-                    _link_fp(r) for r in rows[head_n:] if _link_fp(r)
+                    _link_fp(r) for r in curated[head_n:] if _link_fp(r)
                 }
                 if len(_LAST_LEFTOVER_FPS) > 8000:
-                    # Drop oldest-ish arbitrary slice
                     for k in list(_LAST_LEFTOVER_FPS.keys())[:2000]:
                         _LAST_LEFTOVER_FPS.pop(k, None)
             except Exception:  # noqa: BLE001
                 pass
+        if _full_sub:
+            kept = {_link_fp(r) for r in curated if _link_fp(r)}
+            kept_ids = {id(r) for r in curated}
+
+            def _overflow_key(row: dict) -> tuple:
+                try:
+                    cost = float(row.get("usage_cost"))
+                except (TypeError, ValueError):
+                    cost = 1e9
+                if cost != cost:  # NaN
+                    cost = 1e9
+                ping = link_avg_ping(
+                    str(row.get("link") or ""),
+                    operator=_rank_op,
+                )
+                try:
+                    ping_f = float(ping)
+                except (TypeError, ValueError):
+                    ping_f = 1e18
+                if ping_f <= 0 or ping_f >= 1e6:
+                    ping_f = 1e18
+                return (cost, ping_f, _link_fp(row))
+
+            rest = [
+                r
+                for r in inventory
+                if id(r) not in kept_ids
+                and (_link_fp(r) not in kept if _link_fp(r) else True)
+            ]
+            rest.sort(key=_overflow_key)
+            rows = curated + rest
+        else:
+            rows = curated
 
     renamed = apply_display_name(
         rows,

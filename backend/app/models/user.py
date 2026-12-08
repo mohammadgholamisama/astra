@@ -62,6 +62,11 @@ class User(Base):
     include_promo_first: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", nullable=False
     )
+    # When True: keep the curated first 100 (60/18/2/20) then append every
+    # remaining config so the subscription is not capped at SUB_MAX_CONFIGS.
+    full_subscription: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
+    )
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     sub_token: Mapped[str] = mapped_column(String(64), unique=True, index=True, default=generate_sub_token)
     data_limit_reset_strategy: Mapped[str] = mapped_column(String(32), default="no_reset")

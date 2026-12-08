@@ -305,6 +305,7 @@ async def create_user(
         expire=expire,
         on_hold_expire_duration=hold_dur,
         include_promo_first=bool(body.include_promo_first),
+        full_subscription=bool(getattr(body, "full_subscription", False)),
         note=body.note,
         data_limit_reset_strategy=body.data_limit_reset_strategy,
         proxy_settings={
@@ -431,6 +432,7 @@ async def create_user(
             getattr(user, "on_hold_expire_duration", 0) or 0
         ),
         include_promo_first=bool(getattr(user, "include_promo_first", True)),
+        full_subscription=bool(getattr(user, "full_subscription", False)),
         data_limit_reset_strategy=str(
             getattr(user, "data_limit_reset_strategy", None) or "no_reset"
         ),
@@ -539,6 +541,7 @@ async def create_users_bulk(
         "inbounds": body.inbounds or {},
     }
     include_promo = bool(getattr(body, "include_promo_first", True))
+    full_sub = bool(getattr(body, "full_subscription", False))
 
     ordered_gids: list[int] = []
     seen_g: set[int] = set()
@@ -574,6 +577,7 @@ async def create_users_bulk(
                 expire=expire,
                 on_hold_expire_duration=hold_dur,
                 include_promo_first=include_promo,
+                full_subscription=full_sub,
                 note=body.note,
                 data_limit_reset_strategy=body.data_limit_reset_strategy,
                 proxy_settings=proxy_settings,
@@ -700,6 +704,9 @@ async def create_users_bulk(
                             include_promo_first=bool(
                                 getattr(user, "include_promo_first", True)
                             ),
+                            full_subscription=bool(
+                                getattr(user, "full_subscription", False)
+                            ),
                             note=user.note,
                             created_at=getattr(user, "created_at", None),
                             subscription_url=subscription_url(user),
@@ -736,6 +743,9 @@ async def create_users_bulk(
                         ),
                         include_promo_first=bool(
                             getattr(user, "include_promo_first", True)
+                        ),
+                        full_subscription=bool(
+                            getattr(user, "full_subscription", False)
                         ),
                         note=user.note,
                         created_at=getattr(user, "created_at", None),
@@ -1045,6 +1055,8 @@ async def modify_user(
         user.on_hold_expire_duration = hold_dur
     if body.include_promo_first is not None:
         user.include_promo_first = bool(body.include_promo_first)
+    if body.full_subscription is not None:
+        user.full_subscription = bool(body.full_subscription)
     if body.note is not None:
         user.note = body.note
     if body.data_limit_reset_strategy is not None:
@@ -1205,7 +1217,7 @@ async def modify_user(
         )
     except Exception:  # noqa: BLE001
         pass
-    if body.include_promo_first is not None:
+    if body.include_promo_first is not None or body.full_subscription is not None:
         try:
             from app.api.subscription import invalidate_user_feed_cache
 
@@ -2621,6 +2633,7 @@ async def _list_users_impl(
         User.expire,
         User.on_hold_expire_duration,
         User.include_promo_first,
+        User.full_subscription,
         User.data_limit_reset_strategy,
         User.note,
         User.created_at,

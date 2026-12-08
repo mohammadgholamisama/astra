@@ -123,6 +123,22 @@ API_KEY_SCOPE_META: tuple[tuple[str, str, str, str, str, bool], ...] = (
         True,
     ),
     (
+        "PUT /api/v1/users/{username}/full-subscription",
+        "روشن/خاموش ساب کامل کاربر",
+        "اگر روشن باشد بعد از ۱۰۰ کانفیگ مرتب‌شده، بقیه کانفیگ‌ها هم در ساب می‌آیند.",
+        "کاربران",
+        "write",
+        True,
+    ),
+    (
+        "GET /api/v1/users/{username}/full-subscription",
+        "وضعیت ساب کامل کاربر",
+        "می‌گوید ساب کامل برای این کاربر روشن است یا نه.",
+        "کاربران",
+        "read",
+        True,
+    ),
+    (
         "POST /api/user/{username}/retry",
         "تلاش مجدد پنل‌های خطا",
         "برای همان کاربر، ساخت/همگام‌سازی پنل‌هایی که خطا یا ناقص مانده‌اند را دوباره می‌زند.",
