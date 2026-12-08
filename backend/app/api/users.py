@@ -2254,31 +2254,6 @@ def _limited_user_clause(now_ts: int):
     )
 
 
-def _capacity_error_sql():
-    """PasarGuard group cap full — panel online, not a retryable panel fault."""
-    msg = PanelAccount.error_message
-    return or_(
-        msg.ilike("%user limit reached%"),
-        msg.ilike("%limit reached%"),
-        msg.ilike("%ظرفیت گروه%"),
-        msg.ilike("%ظرفیت پر%"),
-        msg.ilike("%maximum users%"),
-        msg.ilike("%too many users%"),
-    )
-
-
-def _soft_timeout_error_sql():
-    """Slow panel create — healable pending noise, not a real fault chip."""
-    msg = PanelAccount.error_message
-    return or_(
-        msg.ilike("%timeout%"),
-        msg.ilike("%timed out%"),
-        msg.ilike("%waiting for panel response%"),
-        msg.ilike("%طول کشید%"),
-        msg.ilike("%تایم%"),
-    )
-
-
 def _db_busy_error_sql():
     """Postgres/pool saturation on master or node — transient, not a panel fault."""
     msg = PanelAccount.error_message
@@ -2293,10 +2268,12 @@ def _db_busy_error_sql():
 
 
 def _error_user_clause(now_ts: int | None = None):
-    """Active (not expired) user with a real error on a live panel.
+    """Active (not expired) user with incomplete coverage on a live panel.
 
-    Excludes expired users, sticky rows that already have share links, and
-    capacity-full remote groups (panel is up — not an actionable panel fault).
+    Includes sticky ``pending`` (timeout/slow create) and ``error`` rows that
+    still have no share links — those used to look healthy (فعال · ۶/۹) while
+    missing panels. Soft timeouts and capacity-full stay visible so admins can
+    retry; only DB-pool noise is ignored.
     """
     from sqlalchemy import not_
 
@@ -2308,10 +2285,11 @@ def _error_user_clause(now_ts: int | None = None):
             .join(Panel, Panel.id == PanelAccount.panel_id)
             .where(
                 PanelAccount.user_id == User.id,
-                PanelAccount.status == PanelAccountStatus.error,
+                PanelAccount.status.in_(
+                    (PanelAccountStatus.error, PanelAccountStatus.pending)
+                ),
                 Panel.is_active.is_(True),
-                # Sticky «error but already has links» cleared by sweep;
-                # still ignore empty-looking payloads when comparable.
+                # Sticky «error/pending but already has links» is not incomplete.
                 or_(
                     PanelAccount.links.is_(None),
                     PanelAccount.links == [],
@@ -2320,8 +2298,7 @@ def _error_user_clause(now_ts: int | None = None):
                     PanelAccount.error_message.is_(None),
                     PanelAccount.error_message == "",
                     and_(
-                        not_(_capacity_error_sql()),
-                        not_(_soft_timeout_error_sql()),
+                        PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
                         not_(_db_busy_error_sql()),
                     ),
                 ),
@@ -2394,22 +2371,12 @@ async def _users_list_chip_counts(
                          FROM panel_accounts pa
                          JOIN panels p ON p.id = pa.panel_id
                          JOIN users u ON u.id = pa.user_id
-                        WHERE pa.status = 'error'
+                        WHERE pa.status IN ('error', 'pending')
                           AND p.is_active IS TRUE
                           AND u.status = 'active'
                           AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now_ts)
                           AND (pa.links IS NULL OR pa.links = '[]'::jsonb)
                           AND COALESCE(pa.error_message, '') <> 'ASTRA_QUOTA_FROZEN'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%user limit reached%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%limit reached%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%ظرفیت%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%maximum users%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%too many users%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%timeout%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%timed out%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%waiting for panel response%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%طول کشید%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%تایم%'
                           AND COALESCE(pa.error_message, '') NOT ILIKE '%too many clients%'
                           AND COALESCE(pa.error_message, '') NOT ILIKE '%queuepool%'
                           AND COALESCE(pa.error_message, '') NOT ILIKE '%PendingRollback%'
@@ -2455,7 +2422,9 @@ async def _users_list_chip_counts(
         .join(Panel, Panel.id == PanelAccount.panel_id)
         .join(User, User.id == PanelAccount.user_id)
         .where(
-            PanelAccount.status == PanelAccountStatus.error,
+            PanelAccount.status.in_(
+                (PanelAccountStatus.error, PanelAccountStatus.pending)
+            ),
             Panel.is_active.is_(True),
             active_c,
             or_(
@@ -2467,8 +2436,6 @@ async def _users_list_chip_counts(
                 PanelAccount.error_message == "",
                 and_(
                     PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
-                    not_(_capacity_error_sql()),
-                    not_(_soft_timeout_error_sql()),
                     not_(_db_busy_error_sql()),
                 ),
             ),

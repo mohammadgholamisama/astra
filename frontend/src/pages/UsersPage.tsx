@@ -187,8 +187,11 @@ function isActionableAccountError(
   a: PanelAccount,
   userGroupIds?: number[] | null
 ) {
-  if (a.status !== "error") return false;
-  if (a.links && a.links.length > 0) return false;
+  // Incomplete slots must surface: sticky pending (timeout/slow panel) used to
+  // hide from «خطا» while the card still showed ۶/۹.
+  const st = String(a.status || "");
+  if (st !== "error" && st !== "pending") return false;
+  if (accountHasShareLink(a)) return false;
   if (a.panel_is_active === false) return false;
   if (isNoiseAccountError(a.error_message)) return false;
   // Orphan row for a group the user no longer has — don't surface.
@@ -254,7 +257,17 @@ function formatPanelErrorDetail(
   astraUsername?: string
 ): string {
   const lines: string[] = [];
-  lines.push(humanizeStoredPanelError(a.error_message || ""));
+  const raw = (a.error_message || "").trim();
+  if (!raw && String(a.status || "") === "pending") {
+    lines.push(
+      [
+        "خلاصه: ساخت این پنل هنوز کامل نشده (ناقص / تایم‌اوت).",
+        "چکار کنید: «تلاش مجدد» بزنید تا دوباره روی پنل ساخته شود.",
+      ].join("\n")
+    );
+  } else {
+    lines.push(humanizeStoredPanelError(raw));
+  }
 
   // Context block — never look like «the error is the _p35 username».
   const ctx: string[] = [];
@@ -299,6 +312,8 @@ function statusLabel(u: User) {
   if (u.status === "limited") return { text: "اتمام حجم", tone: "warn" as const };
   if (u.status === "expired" || userIsExpired(u)) return { text: "منقضی", tone: "danger" as const };
   if (u.status === "on_hold") return { text: "از اولین استفاده", tone: "muted" as const };
+  // Incomplete panel coverage (pending/error empty slots) — not a healthy «فعال».
+  if (userHasErrors(u)) return { text: "خطا", tone: "danger" as const };
   if (u.status === "active") return { text: "فعال", tone: "ok" as const };
   return { text: u.status || "—", tone: "muted" as const };
 }
