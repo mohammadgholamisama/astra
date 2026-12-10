@@ -2123,10 +2123,17 @@ async def retry_all_errors(
             # Coverage heal for users missing group×panel slots.
             try:
                 await orchestrator.heal_users_missing_panel_accounts(
-                    limit_users=80
+                    limit_users=200
                 )
             except Exception:  # noqa: BLE001
                 log.debug("retry-errors bg coverage soft-fail", exc_info=True)
+            # Drain pending/error slots fast and cleanly across all active panels.
+            try:
+                await orchestrator.drain_pending_panel_accounts(
+                    limit_accounts=2500, prefer_partial_users=True
+                )
+            except Exception:  # noqa: BLE001
+                log.debug("retry-errors bg drain soft-fail", exc_info=True)
             # Drain actionable rows first (errors + pending-with-message),
             # then a capped empty-pending wave — never stampede 50k at once.
             try:
@@ -2152,14 +2159,14 @@ async def retry_all_errors(
                             )
                         )
                         .order_by(prio.asc(), PanelAccount.id.asc())
-                        .limit(2500)
+                        .limit(5000)
                     )
                     ids = [int(r[0]) for r in rows.all() if r[0]]
                     await sdb.rollback()
                 if ids:
                     # Chunk so event loop stays responsive
-                    for i in range(0, len(ids), 400):
-                        orchestrator.start_account_provisions(ids[i : i + 400])
+                    for i in range(0, len(ids), 500):
+                        orchestrator.start_account_provisions(ids[i : i + 500])
                         await asyncio.sleep(0.05)
             except Exception:  # noqa: BLE001
                 log.debug("retry-errors bg enqueue soft-fail", exc_info=True)
@@ -2333,12 +2340,10 @@ def _db_busy_error_sql():
 
 
 def _error_user_clause(now_ts: int | None = None):
-    """Active (not expired) user with incomplete coverage on a live panel.
+    """Active (not expired) user with a real error on a live panel.
 
-    Includes sticky ``pending`` (timeout/slow create) and ``error`` rows that
-    still have no share links — those used to look healthy (فعال · ۶/۹) while
-    missing panels. Soft timeouts and capacity-full stay visible so admins can
-    retry; only DB-pool noise is ignored.
+    Pending slots are drained automatically in background and via retry-errors,
+    so they are not counted as red errors.
     """
     from sqlalchemy import not_
 
@@ -2350,11 +2355,9 @@ def _error_user_clause(now_ts: int | None = None):
             .join(Panel, Panel.id == PanelAccount.panel_id)
             .where(
                 PanelAccount.user_id == User.id,
-                PanelAccount.status.in_(
-                    (PanelAccountStatus.error, PanelAccountStatus.pending)
-                ),
+                PanelAccount.status == PanelAccountStatus.error,
                 Panel.is_active.is_(True),
-                # Sticky «error/pending but already has links» is not incomplete.
+                # Sticky «error but already has links» is not incomplete.
                 or_(
                     PanelAccount.links.is_(None),
                     PanelAccount.links == [],
@@ -2436,7 +2439,7 @@ async def _users_list_chip_counts(
                          FROM panel_accounts pa
                          JOIN panels p ON p.id = pa.panel_id
                          JOIN users u ON u.id = pa.user_id
-                        WHERE pa.status IN ('error', 'pending')
+                        WHERE pa.status = 'error'
                           AND p.is_active IS TRUE
                           AND u.status = 'active'
                           AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now_ts)
@@ -2487,9 +2490,7 @@ async def _users_list_chip_counts(
         .join(Panel, Panel.id == PanelAccount.panel_id)
         .join(User, User.id == PanelAccount.user_id)
         .where(
-            PanelAccount.status.in_(
-                (PanelAccountStatus.error, PanelAccountStatus.pending)
-            ),
+            PanelAccount.status == PanelAccountStatus.error,
             Panel.is_active.is_(True),
             active_c,
             or_(

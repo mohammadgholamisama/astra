@@ -188,10 +188,7 @@ function isActionableAccountError(
   a: PanelAccount,
   userGroupIds?: number[] | null
 ) {
-  // Incomplete slots must surface: sticky pending (timeout/slow panel) used to
-  // hide from «خطا» while the card still showed ۶/۹.
-  const st = String(a.status || "");
-  if (st !== "error" && st !== "pending") return false;
+  if (a.status !== "error") return false;
   if (accountHasShareLink(a)) return false;
   if (a.panel_is_active === false) return false;
   if (isNoiseAccountError(a.error_message)) return false;
@@ -313,8 +310,6 @@ function statusLabel(u: User) {
   if (u.status === "limited") return { text: "اتمام حجم", tone: "warn" as const };
   if (u.status === "expired" || userIsExpired(u)) return { text: "منقضی", tone: "danger" as const };
   if (u.status === "on_hold") return { text: "از اولین استفاده", tone: "muted" as const };
-  // Incomplete panel coverage (pending/error empty slots) — not a healthy «فعال».
-  if (userHasErrors(u)) return { text: "خطا", tone: "danger" as const };
   if (u.status === "active") return { text: "فعال", tone: "ok" as const };
   return { text: u.status || "—", tone: "muted" as const };
 }
