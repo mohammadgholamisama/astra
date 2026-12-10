@@ -122,11 +122,12 @@ class IntegrationGroupUpdate(BaseModel):
         max_length=200,
         description="برچسب. string|null؛ حداکثر ۲۰۰.",
     )
-    usage_cost: int | None = Field(
+    usage_cost: float | None = Field(
         default=None,
         ge=0,
         le=1_000_000,
-        description="هزینه مصرف. integer|null. برای پاک کردن از clear_usage_cost=true استفاده کنید.",
+        description="هزینه مصرف. number|null؛ اعشار مجاز. برای پاک کردن از clear_usage_cost=true استفاده کنید.",
+        examples=[5.5],
     )
     clear_usage_cost: bool | None = Field(
         default=None,

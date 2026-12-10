@@ -33,7 +33,7 @@ class GroupUpdate(BaseModel):
     description: str | None = None
     is_disabled: bool | None = None
     config_tag: str | None = Field(default=None, max_length=200)
-    usage_cost: int | None = Field(default=None, ge=0, le=1_000_000)
+    usage_cost: float | None = Field(default=None, ge=0, le=1_000_000)
     # Explicit clear of usage_cost when true
     clear_usage_cost: bool | None = None
     order_kind: str | None = Field(default=None, max_length=16)

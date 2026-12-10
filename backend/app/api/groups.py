@@ -434,7 +434,7 @@ def _to_out(group: Group) -> GroupOut:
         )
     cost = getattr(group, "usage_cost", None)
     try:
-        cost_out = int(cost) if cost is not None else None
+        cost_out = _normalize_usage_cost(float(cost)) if cost is not None else None
     except (TypeError, ValueError):
         cost_out = None
     try:

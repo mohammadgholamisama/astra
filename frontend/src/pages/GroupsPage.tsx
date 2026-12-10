@@ -619,14 +619,7 @@ export default function GroupsPage() {
           );
         }
       }
-      const costRaw = usageCost.trim();
-      const costNum =
-        costRaw === ""
-          ? null
-          : Number.parseInt(costRaw.replace(/[^\d]/g, ""), 10);
-      if (costRaw !== "" && (!Number.isFinite(costNum) || (costNum as number) < 0)) {
-        throw new Error("هزینه مصرف باید عدد صحیح صفر یا بزرگ‌تر باشد");
-      }
+      const costNum = parseUsageCost(usageCost);
       const payload: Record<string, unknown> = {
         name,
         description: description || null,
@@ -1600,19 +1593,30 @@ export default function GroupsPage() {
                 <label>هزینه مصرف (اختیاری)</label>
                 <input
                   type="text"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   dir="ltr"
                   value={usageCost}
                   onChange={(e) => {
-                    const v = e.target.value.replace(/[^\d]/g, "");
+                    // Allow digits + one decimal separator (٫ / , / .)
+                    let v = e.target.value
+                      .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
+                      .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString())
+                      .replace(/[^\d.,٫]/g, "");
+                    v = v.replace(/٫/g, ".").replace(/,/g, ".");
+                    const firstDot = v.indexOf(".");
+                    if (firstDot >= 0) {
+                      v =
+                        v.slice(0, firstDot + 1) +
+                        v.slice(firstDot + 1).replace(/\./g, "");
+                    }
                     setUsageCost(v);
                   }}
-                  placeholder="مثلاً ۵ یا ۷"
+                  placeholder="مثلاً ۵٫۵ یا ۷"
                   aria-label="هزینه مصرف گروه"
                 />
                 <p className="field-hint">
-                  برای گروه‌های تانل: هزینه کمتر زودتر می‌آید (مثلاً ۵ بعد ۷، هر کدام تا
-                  ۳۵ کانفیگ). روی سرعت ساب اثر ندارد.
+                  برای گروه‌های تانل: هزینه کمتر زودتر می‌آید (مثلاً ۵٫۵ بعد ۷، هر کدام تا
+                  ۳۵ کانفیگ). اعشار مجاز است. روی سرعت ساب اثر ندارد.
                 </p>
               </div>
 

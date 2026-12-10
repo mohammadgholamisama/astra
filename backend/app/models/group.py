@@ -29,8 +29,8 @@ class Group(Base):
     is_disabled: Mapped[bool] = mapped_column(Boolean, default=False)
     # Optional text in real config remarks: ``#1. TAG 2.5G | name`` (empty = omitted)
     config_tag: Mapped[str | None] = mapped_column(String(200), nullable=True, default="")
-    # Admin-only cost unit for this group's traffic (e.g. 7) — stored for later billing/organize
-    usage_cost: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    # Admin-only cost unit for this group's traffic (e.g. 5.5) — decimal OK
+    usage_cost: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     # Explicit sub-order bucket set by admin (never inferred from config remark):
     # direct | tunnel | gaming | other
     # server_default MUST be quoted SQL text — bare "other" breaks ALTER TABLE
