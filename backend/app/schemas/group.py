@@ -60,7 +60,7 @@ class GroupOut(ORMModel):
     description: str | None
     is_disabled: bool
     config_tag: str = ""
-    usage_cost: int | None = None
+    usage_cost: float | None = None
     order_kind: str = "other"
     notices: list[str] = Field(default_factory=list)
     category_id: int | None = None
