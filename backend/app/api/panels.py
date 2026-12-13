@@ -224,7 +224,7 @@ async def _live_test_panel(
             await _close_adapter(adapter)
 
         if result is not None and result.success:
-            ms = int((_time.monotonic() - t0) * 1000)
+            ms = round((_time.monotonic() - t0) * 1000)
             return {
                 "success": True,
                 "error": None,

@@ -1,0 +1,154 @@
+import asyncio
+import ipaddress
+import shlex
+import time
+from urllib.parse import urlsplit
+
+import httpx
+from sqlalchemy import select
+
+from app.adapters import get_adapter
+from app.core.database import AsyncSessionLocal
+from app.models import Panel, WorkerNode
+from app.models.tunnel_cluster import TunnelClusterEdge
+from app.services import sub_cluster
+from app.services.resource_probe import linux_resources, panel_resources
+
+# Average CPU over three seconds in a single SSH connection.
+_EDGE_SAMPLE = r"""
+read_cpu() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8+$9,$5+$6;exit}' /proc/stat; }
+read t i < <(read_cpu)
+sleep 3
+read u j < <(read_cpu)
+awk -v dt="$((u-t))" -v di="$((j-i))" '
+/^MemTotal:/ {t=$2}
+/^MemAvailable:/ {a=$2}
+END {if(dt>0 && t>0 && a>0) print 100*(dt-di)/dt, t*1024, (t-a)*1024}' /proc/meminfo
+"""
+
+
+def edge_read(ip):
+    ip = str(ipaddress.ip_address(ip))
+    script = _EDGE_SAMPLE
+    if ip != sub_cluster.JUMP_HOST:
+        edge = next((e for e in sub_cluster.edges_public() if e["ip"] == ip), None)
+        password = sub_cluster._edge_password(edge["id"]) if edge else ""
+        if not password:
+            raise ValueError("اطلاعات اتصال کلاستر موجود نیست")
+        script = (
+            "sshpass -d 3 ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=5 "
+            f"root@{ip} bash -s 3<<<{shlex.quote(password)} <<'PROBE'\n"
+            + _EDGE_SAMPLE + "\nPROBE\n"
+        )
+    code, out, _ = sub_cluster._ssh_jump(script, timeout=12)
+    if code or not out.strip():
+        raise ValueError("ارتباط SSH کلاستر برقرار نشد")
+    cpu, total, used = map(float, out.splitlines()[-1].split())
+    return dict(cpu_usage=cpu, mem_total=total, mem_used=used)
+
+
+async def panel_read(panel):
+    if panel.type.value == "astra":
+        return await asyncio.to_thread(linux_resources)
+    adapter = get_adapter(panel)
+    local = getattr(adapter, "_local", adapter)
+    try:
+        return await panel_resources(local, panel.type.value)
+    finally:
+        await local.close()
+
+
+def parse_resources(data):
+    cpu = float(data["cpu_usage"])
+    used = float(data["mem_used"])
+    total = float(data["mem_total"])
+    if not (0 <= cpu <= 100 and 0 <= used <= total and total > 0):
+        raise ValueError("Invalid resource counters")
+    return dict(cpu=round(cpu, 2), ram=round(100 * used / total, 2),
+                used=round(used / 2**30, 2), total=round(total / 2**30, 2))
+
+
+def panel_metrics_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        if status in (401, 403):
+            return f"دسترسی به آمار منابع رد شد (HTTP {status})"
+        if status == 404:
+            return "مسیر آمار منابع در پنل پیدا نشد (HTTP 404)"
+        return f"درخواست آمار منابع ناموفق بود (HTTP {status})"
+    if isinstance(error, TimeoutError):
+        return "مهلت دریافت آمار منابع تمام شد"
+    if isinstance(error, (KeyError, TypeError, ValueError)):
+        return "پنل آمار معتبر CPU و RAM برنگرداند"
+    return "دریافت آمار منابع از پنل ناموفق بود"
+
+
+async def read_panel_metrics(panel, worker_read=None):
+    # Give Astra's direct path a full budget even if the worker has a slow route.
+    try:
+        async with asyncio.timeout(5):
+            return parse_resources(await panel_read(panel))
+    except Exception as direct_error:
+        if worker_read is not None:
+            try:
+                async with asyncio.timeout(8):
+                    return parse_resources(await worker_read())
+            except Exception:
+                pass
+        return {"error": panel_metrics_error(direct_error)}
+
+
+async def collect(kind):
+    async with AsyncSessionLocal() as db:
+        model = {"cluster": TunnelClusterEdge, "worker": WorkerNode, "panel": Panel}[kind]
+        enabled = model.enabled if kind == "cluster" else model.is_active
+        items = (await db.scalars(select(model).where(enabled).order_by(model.id))).all()
+        workers = []
+        if kind == "panel":
+            workers = (await db.scalars(select(WorkerNode).where(WorkerNode.is_active))).all()
+        db.expunge_all()
+
+    sem = asyncio.Semaphore(12)
+    routes = {w.id: w for w in workers}
+    async with httpx.AsyncClient(timeout=7) as client:
+        async def worker_read(worker, panel_id=None):
+            token = (worker.meta or {}).get("agent_token")
+            if not token:
+                raise ValueError("توکن ورکر موجود نیست")
+            res = await client.get(
+                worker.base_url.rstrip("/") + "/v1/resources",
+                params={"panel_id": panel_id} if panel_id else {},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            res.raise_for_status()
+            return res.json()
+
+        async def sample(kind, item):
+            host = item.ip if kind == "cluster" else urlsplit(item.base_url).hostname
+            row = dict(key=f"{kind}-{item.id}", kind=kind, name=item.name, host=host or "")
+            async with sem:
+                try:
+                    if kind == "panel":
+                        worker = routes.get(item.worker_id)
+                        fallback = None
+                        if worker and item.type.value != "astra":
+                            async def fallback():
+                                return await worker_read(worker, item.id)
+                        row.update(await read_panel_metrics(item, fallback))
+                    else:
+                        async with asyncio.timeout(12):
+                            if kind == "cluster":
+                                data = await asyncio.to_thread(edge_read, host)
+                            else:
+                                data = await worker_read(item)
+                        row.update(parse_resources(data))
+                except httpx.HTTPStatusError as exc:
+                    row["error"] = f"HTTP {exc.response.status_code}"
+                except (KeyError, TypeError, ValueError):
+                    row["error"] = "آمار معتبر در دسترس نیست"
+                except Exception:
+                    row["error"] = "خطای اتصال یا احراز هویت"
+            row["time"] = int(time.time())
+            return row
+
+        return await asyncio.gather(*(sample(kind, item) for item in items))
