@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { BellRing, Cpu, MemoryStick, Send, Save, Eye, EyeOff } from "lucide-react";
+import { BellRing, Cpu, MemoryStick, Send, Save, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { api } from "../lib/api";
 import "./resource-alerts.css";
 
@@ -33,6 +33,8 @@ function Usage({ row, field }: { row: Row; field: "cpu" | "ram" }) {
 export default function ResourceAlerts() {
   const query = useQuery({ queryKey: ["resource-alerts"], queryFn: () => api<Report>(endpoint), refetchInterval: 10000 });
   const [instant, setInstant] = useState<Row[]>([]);
+  const [pendingRows, setPendingRows] = useState<Set<string>>(new Set());
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<Settings>();
   const [token, setToken] = useState("");
   const [visible, setVisible] = useState(false);
@@ -44,9 +46,34 @@ export default function ResourceAlerts() {
   const current = new Map(query.data.rows.map(r => [r.key, r]));
   for (const r of instant) {
     const saved = current.get(r.key);
-    if (!saved || r.time > saved.time) current.set(r.key, r);
+    if (!saved || r.time >= saved.time) current.set(r.key, r);
   }
   const rows = [...current.values()].filter(r => config.kinds.includes(r.kind));
+  const retryRow = async (row: Row) => {
+    setPendingRows(prev => new Set(prev).add(row.key));
+    setRowErrors(prev => ({ ...prev, [row.key]: "" }));
+    try {
+      const id = row.key.slice(row.kind.length + 1);
+      const fresh = await api<Row>(`${endpoint}/sample/${row.kind}/${id}`, {
+        method: "POST",
+        timeoutMs: 40000,
+      });
+      if (fresh.error) {
+        fresh.last_good = row.cpu != null && row.ram != null
+          ? { cpu: row.cpu, ram: row.ram, time: row.time }
+          : row.last_good;
+      }
+      setInstant(prev => [...prev.filter(r => r.key !== row.key), fresh]);
+    } catch (error) {
+      setRowErrors(prev => ({ ...prev, [row.key]: error instanceof Error ? error.message : "نمونه‌گیری ناموفق بود" }));
+    } finally {
+      setPendingRows(prev => {
+        const next = new Set(prev);
+        next.delete(row.key);
+        return next;
+      });
+    }
+  };
   const reportNow = async () => {
     setBusy("report");
     setNotice({ text: "در حال دریافت آمار زنده…", error: false });
@@ -159,13 +186,20 @@ export default function ResourceAlerts() {
       if (!list.length) return null;
       return <section className="ra-table" key={kind}>
         <h2>{title} · {digits(list.length)}</h2>
-        <div><table><thead><tr><th>سرور</th><th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th></tr></thead>
+        <div><table><thead><tr><th>سرور</th><th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th><th>نمونه‌گیری</th></tr></thead>
           <tbody>{list.map(r => <tr key={r.key}>
             <td><bdi>{r.name}</bdi><small dir="ltr">{r.host}</small></td>
             <td><Usage row={r} field="cpu"/></td>
             <td><Usage row={r} field="ram"/>{r.total != null && <small dir="ltr">{r.used} / {r.total} GiB</small>}</td>
             <td>{Date.now()/1000-r.time > 100 ? "داده قدیمی" : r.error || (Object.values(r.metrics).some(m => m.sent) ? "هشدار فعال" : (r.cpu ?? 0) >= config.cpu || (r.ram ?? 0) >= config.ram ? "بالای آستانه" : "عادی")}</td>
             <td>{new Date(r.time*1000).toLocaleTimeString("fa-IR")}</td>
+            <td>
+              <button type="button" className="ra-test" disabled={pendingRows.has(r.key)}
+                aria-label={`نمونه‌گیری دوبارهٔ ${r.name}`} onClick={() => void retryRow(r)}>
+                <RefreshCw size={15}/>{pendingRows.has(r.key) ? "در حال بررسی…" : "بررسی دوباره"}
+              </button>
+              {rowErrors[r.key] && <small role="alert">{rowErrors[r.key]}</small>}
+            </td>
           </tr>)}</tbody>
         </table></div>
       </section>;

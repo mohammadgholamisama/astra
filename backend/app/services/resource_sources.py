@@ -12,7 +12,7 @@ from app.core.database import AsyncSessionLocal
 from app.models import Panel, WorkerNode
 from app.models.tunnel_cluster import TunnelClusterEdge
 from app.services import sub_cluster
-from app.services.resource_probe import linux_resources, panel_resources
+from app.services.resource_probe import MissingResourceStats, linux_resources, panel_resources
 
 # Average CPU over three seconds in a single SSH connection.
 _EDGE_SAMPLE = r"""
@@ -120,17 +120,21 @@ def panel_metrics_error(error):
         if status == 404:
             return "مسیر آمار منابع در پنل پیدا نشد (HTTP 404)"
         return f"درخواست آمار منابع ناموفق بود (HTTP {status})"
-    if isinstance(error, TimeoutError):
+    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
         return "مهلت دریافت آمار منابع تمام شد"
+    if isinstance(error, MissingResourceStats):
+        if error.args and error.args[0]:
+            return "پنل پاسخ داد، اما حساب فعلی به شمارنده‌های CPU و RAM دسترسی ندارد"
+        return "پنل پاسخ داد، اما مقدار CPU یا RAM خالی است"
     if isinstance(error, (KeyError, TypeError, ValueError)):
         return "پنل آمار معتبر CPU و RAM برنگرداند"
     return "دریافت آمار منابع از پنل ناموفق بود"
 
 
-async def read_panel_metrics(panel, worker_read=None):
+async def read_panel_metrics(panel, worker_read=None, *, direct_timeout=5):
     # Give Astra's direct path a full budget even if the worker has a slow route.
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(direct_timeout):
             return parse_resources(await panel_read(panel))
     except Exception as direct_error:
         if worker_read is not None:
@@ -142,14 +146,20 @@ async def read_panel_metrics(panel, worker_read=None):
         return {"error": panel_metrics_error(direct_error)}
 
 
-async def collect(kind):
+async def collect(kind, *, item_id=None):
     async with AsyncSessionLocal() as db:
         model = {"cluster": TunnelClusterEdge, "worker": WorkerNode, "panel": Panel}[kind]
         enabled = model.enabled if kind == "cluster" else model.is_active
-        items = (await db.scalars(select(model).where(enabled).order_by(model.id))).all()
+        query = select(model).where(enabled).order_by(model.id)
+        if item_id is not None:
+            query = query.where(model.id == item_id)
+        items = (await db.scalars(query)).all()
         workers = []
-        if kind == "panel":
-            workers = (await db.scalars(select(WorkerNode).where(WorkerNode.is_active))).all()
+        if kind == "panel" and any(item.worker_id for item in items):
+            worker_ids = {item.worker_id for item in items if item.worker_id}
+            workers = (await db.scalars(select(WorkerNode).where(
+                WorkerNode.is_active, WorkerNode.id.in_(worker_ids),
+            ))).all()
         db.expunge_all()
 
     if kind == "cluster":
@@ -181,7 +191,9 @@ async def collect(kind):
                         if worker and item.type.value != "astra":
                             async def fallback():
                                 return await worker_read(worker, item.id)
-                        row.update(await read_panel_metrics(item, fallback))
+                        row.update(await read_panel_metrics(
+                            item, fallback, direct_timeout=10 if item_id is not None else 5
+                        ))
                     else:
                         async with asyncio.timeout(12):
                             data = await worker_read(item)

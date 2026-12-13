@@ -208,6 +208,16 @@ async def report(kind: Kind, body: Settings):
     return await collect_and_send(cfg, kind)
 
 
+@router.post("/sample/{kind}/{item_id}")
+async def sample_resource(kind: Kind, item_id: int):
+    rows = await collect(kind, item_id=item_id)
+    if not rows:
+        raise HTTPException(404, "این مورد فعال یا موجود نیست")
+    row = rows[0]
+    row["metrics"] = {"cpu": {}, "ram": {}}
+    return row
+
+
 async def collect_and_send(cfg, kind):
     rows = await collect(kind)
     for row in rows:

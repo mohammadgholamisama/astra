@@ -45,6 +45,19 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Panel 19", data["text"])
             self.assertEqual(data["reply_markup"]["keyboard"][0][0]["text"], alerts.REPORT_BUTTON)
 
+    async def test_retry_samples_only_one_item_without_telegram(self):
+        response = dict(key="panel-35", kind="panel", time=120, error="timeout")
+        with patch.object(alerts, "collect", AsyncMock(return_value=[response])) as collect, \
+                patch.object(alerts, "send", AsyncMock()) as send:
+            row = await alerts.sample_resource("panel", 35)
+            self.assertEqual(row["error"], "timeout")
+            collect.assert_awaited_once_with("panel", item_id=35)
+            send.assert_not_awaited()
+            collect.return_value = []
+            with self.assertRaises(alerts.HTTPException) as missing:
+                await alerts.sample_resource("worker", 500)
+            self.assertEqual(missing.exception.status_code, 404)
+
     def test_deadline_and_separate_reports(self):
         self.sample(100)
         self.sample(130)

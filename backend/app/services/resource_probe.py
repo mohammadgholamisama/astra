@@ -3,6 +3,10 @@ import time
 from pathlib import Path
 
 
+class MissingResourceStats(ValueError):
+    """The panel answered but did not expose counters."""
+
+
 async def panel_resources(adapter, kind):
     if kind == "sanaei":
         response = await adapter._request("GET", "panel/api/server/status", timeout=6)
@@ -13,6 +17,7 @@ async def panel_resources(adapter, kind):
     paths = ("/api/system/resources", "/api/system") if kind == "pasarguard" else ("/api/system",)
     fields = ("cpu_usage", "mem_total", "mem_used")
     client, headers = await adapter._authed()
+    restricted = False
     for path in paths:
         response = await client.get(path, headers=headers, timeout=6)
         if response.status_code == 401:
@@ -22,11 +27,13 @@ async def panel_resources(adapter, kind):
             client, headers = await adapter._authed()
             response = await client.get(path, headers=headers, timeout=6)
         if path != paths[-1] and response.status_code in (403, 404, 405):
+            restricted = response.status_code == 403
             continue
         response.raise_for_status()
         data = response.json()
-        if path == paths[-1] or all(data.get(key) is not None for key in fields):
+        if all(data.get(key) is not None for key in fields):
             return {key: float(data[key]) for key in fields}
+    raise MissingResourceStats(restricted)
 
 
 def linux_resources():
