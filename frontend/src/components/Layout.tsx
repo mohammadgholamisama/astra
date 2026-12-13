@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
+  BellRing,
   BookOpen,
   Cable,
   DatabaseBackup,
@@ -64,6 +65,7 @@ const navSections: NavSection[] = [
       { to: "/config-lookup", label: "شناسایی کانفیگ", icon: Search },
       { to: "/backup", label: "بک‌آپ", icon: DatabaseBackup },
       { to: "/workers", label: "ورکرها", icon: Cable },
+      { to: "/resource-alerts", label: "هشدار منابع", icon: BellRing },
       { to: "/cluster", label: "کلاستر تانل", icon: Network },
       { to: "/api-keys", label: "کلیدهای API", icon: KeyRound },
       { to: "/docs-access", label: "دسترسی مستندات API", icon: Shield },

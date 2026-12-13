@@ -1,0 +1,97 @@
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from app.api import resource_alerts as alerts
+
+
+class AlertTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cfg = dict(cpu=90, ram=80, minutes=1, revision=1)
+        self.previous = {}
+
+    def sample(self, now, cpu=94, ram=60):
+        current = {"time": now}
+        if cpu is not None:
+            current.update(cpu=cpu, ram=ram)
+        events = alerts.evaluate(current, self.cfg, self.previous)
+        self.previous = current
+        return events
+
+    def test_spike_and_missing_data_break_streak(self):
+        self.assertFalse(self.sample(100))
+        self.assertFalse(self.sample(130, 50))
+        self.assertFalse(self.sample(160))
+        self.assertFalse(self.sample(190, None))
+        self.assertFalse(self.sample(220))
+        self.assertFalse(self.sample(310))
+
+    def test_bot_keyboard_authorization(self):
+        message = {"text": alerts.REPORT_BUTTON, "chat": {"type": "private", "id": 123},
+                   "from": {"id": 123}}
+        self.assertEqual(alerts.bot_command({"message": message}, "123"), "report")
+        self.assertIsNone(alerts.bot_command({"message": message}, "456"))
+        message["chat"]["type"] = "group"
+        self.assertIsNone(alerts.bot_command({"message": message}, "123"))
+
+    async def test_twenty_panels_use_one_message(self):
+        events = [(dict(key=f"panel-{i}", name=f"Panel {i}", host="example.test",
+                        cpu=30, ram=20, time=100), []) for i in range(20)]
+        cfg = {"token": alerts.cipher().encrypt(b"test").decode(), "chat_id": "123"}
+        with patch.object(alerts.tg, "_tg_api", AsyncMock()) as api:
+            self.assertTrue(await alerts.deliver(cfg, "panel", events, instant=True))
+            api.assert_awaited_once()
+            self.assertEqual(api.await_args.args[1], "sendMessage")
+            data = api.await_args.kwargs["data"]
+            self.assertIn("Panel 19", data["text"])
+            self.assertEqual(data["reply_markup"]["keyboard"][0][0]["text"], alerts.REPORT_BUTTON)
+
+    def test_deadline_and_separate_reports(self):
+        self.sample(100)
+        self.sample(130)
+        self.assertEqual(alerts.next_check([self.previous], self.cfg, 150, 153), 7)
+        self.assertFalse(self.sample(159))
+        self.assertEqual(self.sample(160)[0][:2], ("cpu", True))
+
+    async def test_instant_does_not_change_alarm_state(self):
+        row = dict(key="worker-2", kind="worker", name="example", host="host",
+                   time=100, cpu=90, ram=20)
+        body = alerts.Settings(kinds=["worker"], chat_id="123456", token="123456:" + "x"*35)
+        with patch.object(alerts, "collect", AsyncMock(return_value=[row])) as probe, \
+                patch.object(alerts, "send", AsyncMock()) as send, \
+                patch.object(alerts, "write", AsyncMock()) as write:
+            result = await alerts.report("worker", body)
+            self.assertTrue(result["sent"])
+            probe.assert_awaited_once_with("worker")
+            write.assert_not_awaited()
+            message = send.await_args.args[1]
+            self.assertIn("ورکر", message)
+            self.assertNotIn("worker-2", message)
+            self.assertEqual(message.count("CPU"), 1)
+            with self.assertRaises(alerts.HTTPException):
+                await alerts.report("panel", body)
+
+    def test_independent_thresholds_and_recovery(self):
+        self.sample(100)
+        self.sample(130, ram=80)
+        self.assertEqual(self.sample(160, ram=81)[0][:2], ("cpu", True))
+        self.previous["metrics"]["cpu"]["sent"] = True
+        self.assertEqual(self.sample(190, ram=82)[0][:2], ("ram", True))
+        self.assertFalse(self.sample(220, cpu=40))
+        self.assertEqual(self.sample(250, cpu=40)[0][:2], ("cpu", False))
+
+    async def test_failed_delivery_retries_and_success_is_not_repeated(self):
+        state = {}
+        async def read(key):
+            return self.cfg if key == alerts.CONFIG else state
+        async def write(key, value):
+            state.update(value)
+        async def collect(kind):
+            return [dict(key="panel-1", kind="panel", name="test", host="example",
+                         time=now, cpu=97, ram=88, used=7, total=8)]
+        send = AsyncMock(side_effect=[TimeoutError(), None])
+        with patch.multiple(alerts, read=read, write=write, collect=collect, send=send):
+            for now in (100, 130, 160, 190, 220):
+                await alerts.cycle(self.cfg, "panel")
+                self.assertEqual(state["delivery_error"], now == 160)
+        self.assertEqual(send.await_count, 2)
+        self.assertTrue(all(m["sent"] for m in state["rows"][0]["metrics"].values()))

@@ -12,6 +12,7 @@ import AnalyticsPage from "./pages/AnalyticsPage";
 import PanelAnalyticsPage from "./pages/PanelAnalyticsPage";
 import BackupPage from "./pages/BackupPage";
 import WorkersPage from "./pages/WorkersPage";
+import ResourceAlerts from "./pages/ResourceAlerts";
 import SettingsPage from "./pages/SettingsPage";
 import DocsAccessPage from "./pages/DocsAccessPage";
 import ApiKeysPage from "./pages/ApiKeysPage";
@@ -48,6 +49,7 @@ export default function App() {
         <Route path="config-lookup" element={<ConfigLookupPage />} />
         <Route path="backup" element={<BackupPage />} />
         <Route path="workers" element={<WorkersPage />} />
+        <Route path="resource-alerts" element={<ResourceAlerts />} />
         <Route path="cluster" element={<ClusterPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="api-keys" element={<ApiKeysPage />} />

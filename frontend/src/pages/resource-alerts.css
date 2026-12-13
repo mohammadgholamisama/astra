@@ -1,0 +1,52 @@
+.ra { display:grid; gap:20px; min-width:0; grid-template-columns:minmax(0,1fr) }
+.ra header,.ra footer,.ra h2,.ra button,.ra-threshold label,.ra footer label { display:flex; align-items:center; gap:10px }
+.ra header,.ra footer { justify-content:space-between; flex-wrap:wrap }
+.ra-state { border-radius:20px; color:var(--accent); background:var(--glow-a); padding:7px 15px; font-size:13px }
+.ra form,.ra-table { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden }
+.ra fieldset { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border:0; padding:0; margin:0; min-width:0 }
+.ra section,.ra footer { padding:22px }
+.ra fieldset section+section { border-inline-start:1px solid var(--line) }
+.ra footer { grid-column:1/-1; border-top:1px solid var(--line); background:var(--glow-b) }
+.ra h2 { font-size:17px; margin:0 0 20px }
+.ra svg { color:var(--accent) }
+.ra label { font-size:14px; font-weight:550 }
+.ra p,.ra small { color:var(--muted); line-height:1.9; font-size:13px }
+.ra p[role=alert] { color:var(--danger) }
+.ra input { accent-color:var(--accent); font:inherit }
+.ra input:not([type=range],[type=checkbox]) { width:100%; padding:11px 12px; color:var(--text); background:var(--input-bg); border:1px solid var(--line); border-radius:10px; min-width:0 }
+.ra section:first-of-type label { display:grid; gap:7px; margin-bottom:16px }
+.ra-targets { display:flex; flex-wrap:wrap; gap:10px; align-items:center; grid-column:1/-1; padding:18px 22px; border-bottom:1px solid var(--line) }
+.ra-targets label { display:flex; gap:6px; align-items:center; cursor:pointer; padding:8px 12px; border-radius:10px; border:1px solid var(--line) }
+.ra-targets label.selected { color:var(--accent); background:var(--glow-a) }
+.ra-targets button { margin-inline-start:auto }
+@media(max-width:650px) {
+  .ra-targets strong,.ra-targets button { width:100%; justify-content:center }
+  .ra-targets label { flex:1; padding:7px; justify-content:center }
+}
+.ra-secret { position:relative }
+.ra-secret input { padding-right:45px!important }
+.ra button { padding:10px 16px; border:1px solid var(--line); border-radius:10px; font:inherit; font-size:14px; font-weight:650; cursor:pointer }
+.ra button:disabled { opacity:.55; cursor:wait }
+.ra-secret button { position:absolute; inset:0 0 0 auto; border:0; background:none }
+.ra-test { color:var(--accent); background:var(--glow-a) }
+.ra-save { background:var(--accent); color:#042c2a }
+.ra-save svg { color:inherit }
+.ra-threshold { margin-bottom:12px }
+.ra-threshold input[type=number] { width:74px!important; margin-inline-start:auto; text-align:center; padding:5px!important }
+.ra-threshold input[type=range] { width:100%; margin:8px 0 0; cursor:pointer }
+.ra input[type=checkbox] { width:18px; height:18px }
+.ra-table>div { overflow-x:auto }
+.ra table { width:100%; border-collapse:collapse; text-align:right; font-size:14px; white-space:nowrap }
+.ra th,.ra td { text-align:right; padding:13px; border-bottom:1px solid var(--line) }
+.ra th { color:var(--muted); background:var(--glow-b) }
+.ra td small { display:block; font-size:12px; text-align:right }
+.ra-meter { display:flex; align-items:center; gap:10px }
+.ra-meter b { min-width:55px; font-variant-numeric:tabular-nums }
+.ra-meter div { width:80px; background:var(--line); border-radius:4px; overflow:hidden }
+.ra-meter i { display:block; height:6px; background:currentColor }
+@media(max-width:780px) {
+  .ra fieldset { grid-template-columns:1fr }
+  .ra fieldset section+section { border-inline-start:0; border-top:1px solid var(--line) }
+  .ra section,.ra footer { padding:15px }
+  .ra-save { width:100%; justify-content:center }
+}

@@ -10,14 +10,23 @@ async def panel_resources(adapter, kind):
         obj = response.json()["obj"]
         return dict(cpu_usage=obj["cpu"], mem_total=obj["mem"]["total"],
                     mem_used=obj["mem"]["current"])
+    paths = ("/api/system/resources", "/api/system") if kind == "pasarguard" else ("/api/system",)
+    fields = ("cpu_usage", "mem_total", "mem_used")
     client, headers = await adapter._authed()
-    response = await client.get("/api/system", headers=headers, timeout=6)
-    if response.status_code == 401:
-        from app.adapters.marzban import _TOKEN_CACHE
-        _TOKEN_CACHE.pop(adapter._cache_key(), None)
-    response.raise_for_status()
-    data = response.json()
-    return {key: float(data[key]) for key in ("cpu_usage", "mem_total", "mem_used")}
+    for path in paths:
+        response = await client.get(path, headers=headers, timeout=6)
+        if response.status_code == 401:
+            from app.adapters.marzban import _TOKEN_CACHE
+            _TOKEN_CACHE.pop(adapter._cache_key(), None)
+            adapter._token = None
+            client, headers = await adapter._authed()
+            response = await client.get(path, headers=headers, timeout=6)
+        if path != paths[-1] and response.status_code in (403, 404, 405):
+            continue
+        response.raise_for_status()
+        data = response.json()
+        if path == paths[-1] or all(data.get(key) is not None for key in fields):
+            return {key: float(data[key]) for key in fields}
 
 
 def linux_resources():

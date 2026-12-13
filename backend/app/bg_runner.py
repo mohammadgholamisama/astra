@@ -19,6 +19,7 @@ logger = logging.getLogger("astra.bg")
 
 
 async def _amain() -> None:
+    from app.api.resource_alerts import monitor_loop
     from app.core.database import AsyncSessionLocal, dispose_engine, pool_guardian_loop
     from app.core.process_role import acquire_background_role
     from app.core.schema_sync import ensure_schema
@@ -79,6 +80,7 @@ async def _amain() -> None:
         await coro()
 
     tasks = [
+        asyncio.create_task(monitor_loop(), name="astra-resource-alerts"),
         asyncio.create_task(_delayed(_usage_sync_loop, 90), name="astra-usage-sync"),
         asyncio.create_task(_delayed(_fleet_usage_loop, 75), name="astra-fleet-usage"),
         asyncio.create_task(_delayed(_hot_usage_loop, 40), name="astra-hot-usage"),

@@ -27,7 +27,7 @@ END {if(dt>0 && t>0 && a>0) print 100*(dt-di)/dt, t*1024, (t-a)*1024}' /proc/mem
 """
 
 
-def edge_read(ip):
+def edge_command(ip):
     ip = str(ipaddress.ip_address(ip))
     script = _EDGE_SAMPLE
     if ip != sub_cluster.JUMP_HOST:
@@ -40,11 +40,49 @@ def edge_read(ip):
             f"root@{ip} bash -s 3<<<{shlex.quote(password)} <<'PROBE'\n"
             + _EDGE_SAMPLE + "\nPROBE\n"
         )
-    code, out, _ = sub_cluster._ssh_jump(script, timeout=12)
-    if code or not out.strip():
-        raise ValueError("ارتباط SSH کلاستر برقرار نشد")
-    cpu, total, used = map(float, out.splitlines()[-1].split())
-    return dict(cpu_usage=cpu, mem_total=total, mem_used=used)
+    return script
+
+
+def collect_edges(edges):
+    """Share one connection to the jump host and return results per edge."""
+    jobs = []
+    rows = {}
+    for edge in edges:
+        key = f"cluster-{edge.id}"
+        rows[key] = dict(key=key, kind="cluster", name=edge.name, host=edge.ip)
+        try:
+            command = edge_command(edge.ip)
+        except ValueError:
+            rows[key]["error"] = "تنظیمات اتصال این عضو کلاستر ناقص است"
+            continue
+        jobs.append(f"""(
+result=$(timeout 10s bash -s <<'METRICS'
+{command}
+METRICS
+)
+printf '%s %s\n' {shlex.quote(key)} "$result"
+) 2>/dev/null &""")
+    if jobs:
+        script = "\n".join([*jobs, "wait"])
+        code, stdout, detail = sub_cluster._ssh_jump(script, timeout=16)
+        if code == 255 and "Permission denied" not in detail:
+            code, stdout, detail = sub_cluster._ssh_jump(script, timeout=16)
+        for line in stdout.splitlines():
+            parts = line.split()
+            if len(parts) != 4 or parts[0] not in rows:
+                continue
+            try:
+                row = parse_resources(dict(zip(("cpu_usage", "mem_total", "mem_used"), parts[1:])))
+                rows[parts[0]].update(row)
+            except ValueError:
+                pass
+        for row in rows.values():
+            if "cpu" not in row:
+                row.setdefault("error", "ارتباط با میزبان واسط کلاستر ناموفق بود" if code else
+                               "آمار این عضو از مسیر SSH دریافت نشد")
+    for row in rows.values():
+        row["time"] = int(time.time())
+    return list(rows.values())
 
 
 async def panel_read(panel):
@@ -72,6 +110,12 @@ def panel_metrics_error(error):
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         if status in (401, 403):
+            try:
+                body = error.response.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict) and body.get("detail") == "Permission denied: system.read":
+                return "مجوز system.read برای آمار منابع لازم است"
             return f"دسترسی به آمار منابع رد شد (HTTP {status})"
         if status == 404:
             return "مسیر آمار منابع در پنل پیدا نشد (HTTP 404)"
@@ -108,6 +152,9 @@ async def collect(kind):
             workers = (await db.scalars(select(WorkerNode).where(WorkerNode.is_active))).all()
         db.expunge_all()
 
+    if kind == "cluster":
+        return await asyncio.to_thread(collect_edges, items)
+
     sem = asyncio.Semaphore(12)
     routes = {w.id: w for w in workers}
     async with httpx.AsyncClient(timeout=7) as client:
@@ -137,10 +184,7 @@ async def collect(kind):
                         row.update(await read_panel_metrics(item, fallback))
                     else:
                         async with asyncio.timeout(12):
-                            if kind == "cluster":
-                                data = await asyncio.to_thread(edge_read, host)
-                            else:
-                                data = await worker_read(item)
+                            data = await worker_read(item)
                         row.update(parse_resources(data))
                 except httpx.HTTPStatusError as exc:
                     row["error"] = f"HTTP {exc.response.status_code}"

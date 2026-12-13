@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.api import (
+    resource_alerts,
     analytics,
     api_keys,
     astra_outbounds,
@@ -1281,6 +1282,9 @@ async def lifespan(_app: FastAPI):
                 pool_guardian_loop(), name="astra-db-pool-guard"
             ),
             asyncio.create_task(
+                resource_alerts.monitor_loop(), name="astra-resource-alerts"
+            ),
+            asyncio.create_task(
                 _delayed(_telegram_backup_loop, 120, "tg-backup"),
                 name="astra-telegram-backup",
             ),
@@ -1501,6 +1505,7 @@ app.include_router(config_locations.router)
 app.include_router(config_orders.router)
 app.include_router(config_lookup.router)
 app.include_router(backup.router)
+app.include_router(resource_alerts.router)
 app.include_router(subscription.router)
 app.include_router(system.router)
 app.include_router(analytics.router)

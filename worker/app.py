@@ -349,6 +349,24 @@ def _result_json(res: Any) -> dict[str, Any]:
     }
 
 
+@app.get("/v1/resources")
+async def resources(panel_id: int | None = None, _auth: None = Depends(_require_token)):
+    from app.services.resource_probe import linux_resources, panel_resources
+
+    if panel_id is not None:
+        panel = next((p for p in _ASSIGNED if int(p["id"]) == panel_id), None)
+        if panel is None:
+            raise HTTPException(404, "unassigned panel")
+        adapter = _build_adapter(panel)
+        try:
+            return await asyncio.wait_for(panel_resources(adapter, panel["type"]), 7)
+        except Exception:
+            raise HTTPException(502, "panel metrics unavailable") from None
+        finally:
+            await adapter.close()
+    return await asyncio.to_thread(linux_resources)
+
+
 @app.get("/health")
 async def health(_auth: None = Depends(_require_token)):
     return {
