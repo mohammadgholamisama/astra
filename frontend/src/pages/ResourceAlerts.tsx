@@ -11,6 +11,9 @@ type Row = {
   key: string; kind: string; name: string; host: string; error?: string; time: number;
   cpu?: number; ram?: number; used?: number; total?: number; metrics: Record<string, Metric>;
   last_good?: { cpu: number; ram: number; time: number };
+  ping_ms?: number | null;
+  ping_port?: number;
+  ping_error?: string;
 };
 type Report = { settings: Settings; rows: Row[]; delivery_error: boolean };
 const groups = { cluster: "کلاستر", worker: "ورکرها", panel: "پنل‌ها" };
@@ -200,9 +203,15 @@ export default function ResourceAlerts() {
       if (!list.length) return null;
       return <section className="ra-table" key={kind}>
         <h2>{title} · {digits(list.length)}</h2>
-        <div><table><thead><tr><th>سرور</th><th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th><th>نمونه‌گیری</th></tr></thead>
+        <div><table><thead><tr><th>سرور</th><th>پینگ از آسترا</th><th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th><th>نمونه‌گیری</th></tr></thead>
           <tbody>{list.map(r => <tr key={r.key}>
             <td><bdi>{r.name}</bdi><small dir="ltr">{r.host}</small></td>
+            <td title={r.ping_port ? `زمان اتصال TCP به پورت ${r.ping_port} از سرور آسترا` : undefined}>
+              {r.ping_ms != null
+                ? <><b>{digits(r.ping_ms)}</b> <span>میلی‌ثانیه</span>
+                  {r.ping_port != null && <small>TCP · پورت {digits(r.ping_port)}</small>}</>
+                : r.ping_error ? <small role="status">{r.ping_error}</small> : "—"}
+            </td>
             <td><Usage row={r} field="cpu"/></td>
             <td><Usage row={r} field="ram"/>{r.total != null && <small dir="ltr">{r.used} / {r.total} GiB</small>}</td>
             <td>{Date.now()/1000-r.time > 100 ? "داده قدیمی" : r.error || (Object.values(r.metrics).some(m => m.sent) ? "هشدار فعال" : (r.cpu ?? 0) >= config.cpu || (r.ram ?? 0) >= config.ram ? "بالای آستانه" : "عادی")}</td>

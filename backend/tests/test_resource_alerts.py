@@ -1,10 +1,27 @@
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from app.api import resource_alerts as alerts
+from app.services.resource_sources import tcp_latency
 
 
 class AlertTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tcp_ping_distinguishes_connection_and_refusal(self):
+        async def close_connection(reader, writer):
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(close_connection, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            row = await tcp_latency("127.0.0.1", port)
+            self.assertGreaterEqual(row["ping_ms"], 0)
+            self.assertEqual(row["ping_port"], port)
+        row = await tcp_latency("127.0.0.1", port)
+        self.assertIsNone(row["ping_ms"])
+        self.assertIn("ping_error", row)
+
     def setUp(self):
         self.cfg = dict(cpu=90, ram=80, minutes=1, revision=1)
         self.previous = {}
@@ -54,7 +71,7 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_twenty_panels_use_one_message(self):
         events = [(dict(key=f"panel-{i}", name=f"Panel {i}", host="example.test",
-                        cpu=30, ram=20, time=100), []) for i in range(20)]
+                        cpu=30, ram=20, time=100, ping_ms=37.5), []) for i in range(20)]
         cfg = {"token": alerts.cipher().encrypt(b"test").decode(), "chat_id": "123"}
         with patch.object(alerts.tg, "_tg_api", AsyncMock()) as api:
             self.assertTrue(await alerts.deliver(cfg, "panel", events, instant=True))
@@ -62,6 +79,7 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(api.await_args.args[1], "sendMessage")
             data = api.await_args.kwargs["data"]
             self.assertIn("Panel 19", data["text"])
+            self.assertIn("37.5 ms", data["text"])
             self.assertEqual(data["reply_markup"]["keyboard"][0][0]["text"], alerts.REPORT_BUTTON)
 
     async def test_retry_samples_only_one_item_without_telegram(self):

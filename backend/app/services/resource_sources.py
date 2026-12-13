@@ -1,6 +1,7 @@
 import asyncio
 import ipaddress
 import shlex
+import socket
 import time
 from urllib.parse import urlsplit
 
@@ -146,6 +147,75 @@ async def read_panel_metrics(panel, worker_read=None, *, direct_timeout=5):
         return {"error": panel_metrics_error(direct_error)}
 
 
+def connection_target(kind, item):
+    if kind == "cluster":
+        return item.ip, next(iter(item.health_ports or (443,)))
+    url = urlsplit(item.base_url)
+    return url.hostname, url.port or (443 if url.scheme == "https" else 80)
+
+
+async def tcp_latency(host, port):
+    """Time a fresh TCP handshake from Astra, excluding DNS and API work."""
+    loop = asyncio.get_running_loop()
+    result = {"ping_ms": None, "ping_port": port}
+    try:
+        async with asyncio.timeout(3):
+            addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+            async def connect(info):
+                family, socktype, proto, _, address = info
+                with socket.socket(family, socktype, proto) as sock:
+                    sock.setblocking(False)
+                    start = time.perf_counter()
+                    await loop.sock_connect(sock, address)
+                    return round((time.perf_counter() - start) * 1000, 1)
+
+            attempts = [asyncio.create_task(connect(info)) for info in addresses[:4]]
+            try:
+                for attempt in asyncio.as_completed(attempts):
+                    try:
+                        result["ping_ms"] = await attempt
+                        return result
+                    except OSError:
+                        continue
+                result["ping_error"] = "اتصال TCP برقرار نشد"
+            finally:
+                for attempt in attempts:
+                    attempt.cancel()
+                await asyncio.gather(*attempts, return_exceptions=True)
+    except socket.gaierror:
+        result["ping_error"] = "نام میزبان در DNS پیدا نشد"
+    except TimeoutError:
+        result["ping_error"] = "مهلت اتصال TCP تمام شد"
+    except OSError:
+        result["ping_error"] = "اتصال TCP برقرار نشد"
+    return result
+
+
+async def collect_connections(kind, items):
+    semaphore = asyncio.Semaphore(12)
+    targets = {}
+    invalid = {}
+    for item in items:
+        key = f"{kind}-{item.id}"
+        try:
+            host, port = connection_target(kind, item)
+            port = int(port)
+            if not host or not 1 <= port <= 65535:
+                raise ValueError
+            targets[key] = (host, port)
+        except (ValueError, TypeError):
+            invalid[key] = {"ping_ms": None, "ping_error": "آدرس اتصال نامعتبر است"}
+
+    async def probe(target):
+        async with semaphore:
+            return await tcp_latency(*target)
+
+    unique = list(dict.fromkeys(targets.values()))
+    results = dict(zip(unique, await asyncio.gather(*(probe(target) for target in unique))))
+    return {**invalid, **{key: results[target] for key, target in targets.items()}}
+
+
 async def collect(kind, *, item_id=None):
     async with AsyncSessionLocal() as db:
         model = {"cluster": TunnelClusterEdge, "worker": WorkerNode, "panel": Panel}[kind]
@@ -162,6 +232,16 @@ async def collect(kind, *, item_id=None):
             ))).all()
         db.expunge_all()
 
+    rows, connections = await asyncio.gather(
+        collect_resources(kind, items, workers, item_id=item_id),
+        collect_connections(kind, items),
+    )
+    for row in rows:
+        row.update(connections[row["key"]])
+    return rows
+
+
+async def collect_resources(kind, items, workers, *, item_id):
     if kind == "cluster":
         return await asyncio.to_thread(collect_edges, items)
 

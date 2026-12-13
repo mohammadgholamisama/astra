@@ -192,6 +192,10 @@ def format_report(kind, batch, minutes=None, *, periodic=False):
             details = row.get("error") or f"CPU  {row['cpu']:.1f}٪    RAM  {row['ram']:.1f}٪"
         else:
             details = "\n".join(message for _, _, message in changes)
+        if "ping_ms" in row:
+            latency = row["ping_ms"]
+            ping = f"{latency:g} ms" if latency is not None else row.get("ping_error", "ناموفق")
+            details += f"\nپینگ TCP از آسترا · {ping}"
         parts.append(f"{row['name'][:85]}  •  {row['host'][:75]}\n{details}")
     return "\n\n".join(parts)
 
@@ -241,6 +245,7 @@ async def send_periodic_category(cfg, kind):
     snapshot = await read(state_key(kind))
     rows = snapshot.get("rows", [])
     if (snapshot.get("revision") != cfg["revision"] or not rows
+            or any("ping_ms" not in row for row in rows)
             or time.time() - min(row["time"] for row in rows) > INTERVAL * 2):
         rows = await collect(kind)
     current = await read(CONFIG)
