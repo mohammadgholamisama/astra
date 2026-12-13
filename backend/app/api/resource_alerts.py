@@ -26,6 +26,7 @@ router = APIRouter(prefix="/api/admin/resource-alerts", dependencies=[Depends(ge
 CONFIG = "resource_alerts_config"
 STATE = "resource_alerts_state"
 BOT_STATE = "resource_alerts_bot_state"
+PERIODIC_STATE = "resource_alerts_periodic_state"
 REPORT_BUTTON = "📊 گزارش فوری"
 INTERVAL = 20
 Kind = Literal["cluster", "worker", "panel"]
@@ -41,6 +42,7 @@ class Settings(BaseModel):
     cpu: int = Field(default=90, ge=1, le=100)
     ram: int = Field(default=80, ge=1, le=100)
     minutes: int = Field(default=2, ge=1, le=60)
+    report_interval_minutes: int = Field(default=0, ge=0, le=1440)
 
 
 def cipher():
@@ -78,18 +80,20 @@ async def status():
             "delivery_error": any(s.get("delivery_error") for s in current)}
 
 
-async def validated(body):
+async def validated(body, saved=None):
     cfg = body.model_dump()
     cfg["kinds"] = list(dict.fromkeys(body.kinds))
+    needs_destination = body.enabled or body.report_interval_minutes > 0
     try:
         if body.token.strip():
             raw = tg.normalize_bot_token(body.token)
             cfg["token"] = cipher().encrypt(raw.encode()).decode()
         else:
-            cfg["token"] = (await read(CONFIG)).get("token", "")
-        if body.enabled or body.chat_id.strip():
+            saved = await read(CONFIG) if saved is None else saved
+            cfg["token"] = saved.get("token", "")
+        if needs_destination or body.chat_id.strip():
             cfg["chat_id"] = tg.normalize_chat_id(body.chat_id)
-        if body.enabled and not cfg["token"]:
+        if needs_destination and not cfg["token"]:
             raise ValueError("توکن ربات را وارد کنید")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -98,8 +102,15 @@ async def validated(body):
 
 @router.put("")
 async def save(body: Settings):
-    cfg = await validated(body)
+    saved = await read(CONFIG)
+    cfg = await validated(body, saved)
     cfg["revision"] = time.time_ns()
+    if cfg["report_interval_minutes"]:
+        schedule_fields = ("report_interval_minutes", "chat_id", "token", "kinds")
+        same_schedule = all(cfg[key] == saved.get(key) for key in schedule_fields)
+        cfg["report_started_at"] = (
+            saved.get("report_started_at") if same_schedule else None
+        ) or time.time()
     await write(CONFIG, cfg)
     return public(cfg)
 
@@ -166,11 +177,11 @@ def state_key(kind):
     return f"{STATE}_{kind}"
 
 
-def format_report(kind, batch, minutes=None):
+def format_report(kind, batch, minutes=None, *, periodic=False):
     instant = minutes is None
     stamp = datetime.fromtimestamp(max(r["time"] for r, _ in batch), ZoneInfo("Asia/Tehran"))
     if instant:
-        title = "📊 گزارش فوری"
+        title = "📊 گزارش دوره‌ای" if periodic else "📊 گزارش فوری"
     elif any(high for _, changes in batch for _, high, _ in changes):
         title = f"🔴 مصرف بالا برای {minutes} دقیقه"
     else:
@@ -224,6 +235,61 @@ async def collect_and_send(cfg, kind):
         row["metrics"] = {"cpu": {}, "ram": {}}
     sent = await deliver(cfg, kind, [(row, []) for row in rows], instant=True)
     return {"rows": rows, "sent": sent and bool(rows)}
+
+
+async def send_periodic_category(cfg, kind):
+    snapshot = await read(state_key(kind))
+    rows = snapshot.get("rows", [])
+    if (snapshot.get("revision") != cfg["revision"] or not rows
+            or time.time() - min(row["time"] for row in rows) > INTERVAL * 2):
+        rows = await collect(kind)
+    current = await read(CONFIG)
+    if current.get("report_started_at") != cfg["report_started_at"]:
+        return False
+    if rows:
+        message = format_report(kind, [(row, []) for row in rows], periodic=True)
+        await send(cfg, message)
+    return True
+
+
+async def periodic_cycle(cfg, now):
+    every = cfg.get("report_interval_minutes", 0) * 60
+    start = cfg.get("report_started_at")
+    if not every or not start:
+        return 5
+    slot = int((now - start) // every)
+    next_slot = start + (slot + 1) * every
+    if slot < 1:
+        return max(1, min(5, next_slot - now))
+    state = await read(PERIODIC_STATE)
+    delivered = set(state.get("delivered", [])) if state.get("slot") == slot and state.get("start") == start else set()
+    pending = [kind for kind in cfg.get("kinds", LABELS) if kind not in delivered]
+    if pending:
+        if state.get("slot") == slot and state.get("start") == start:
+            retry_at = state.get("retry_at", 0)
+            if now < retry_at:
+                return max(1, min(5, next_slot - now, retry_at - now))
+        results = await asyncio.gather(
+            *(send_periodic_category(cfg, kind) for kind in pending),
+            return_exceptions=True,
+        )
+        for kind, sent in zip(pending, results):
+            if sent is True:
+                delivered.add(kind)
+        await write(PERIODIC_STATE, {"start": start, "slot": slot,
+                                      "delivered": sorted(delivered),
+                                      "retry_at": time.time() + 30})
+    return max(1, min(5, next_slot - time.time()))
+
+
+async def monitor_periodic():
+    while True:
+        delay = 5
+        try:
+            delay = await periodic_cycle(await read(CONFIG), time.time())
+        except Exception as exc:
+            logger.warning("resource periodic report failed (%s)", type(exc).__name__)
+        await asyncio.sleep(delay)
 
 
 def bot_command(update, chat_id):
@@ -334,4 +400,4 @@ async def monitor_kind(kind):
 
 
 async def monitor_loop():
-    await asyncio.gather(monitor_bot(), *(monitor_kind(kind) for kind in LABELS))
+    await asyncio.gather(monitor_bot(), monitor_periodic(), *(monitor_kind(kind) for kind in LABELS))

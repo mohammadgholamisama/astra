@@ -5,7 +5,7 @@ import { api } from "../lib/api";
 import "./resource-alerts.css";
 
 const endpoint = "/api/admin/resource-alerts";
-type Settings = { kinds: string[]; enabled: boolean; chat_id: string; has_token: boolean; cpu: number; ram: number; minutes: number };
+type Settings = { kinds: string[]; enabled: boolean; chat_id: string; has_token: boolean; cpu: number; ram: number; minutes: number; report_interval_minutes: number };
 type Metric = { sent: boolean; since?: number };
 type Row = {
   key: string; kind: string; name: string; host: string; error?: string; time: number;
@@ -157,7 +157,7 @@ export default function ResourceAlerts() {
           <h2><BellRing size={19}/> شرایط هشدار</h2>
           {(["cpu","ram","minutes"] as const).map(field => {
             const max = field === "minutes" ? 60 : 100;
-            const label = { cpu: "پردازنده", ram: "حافظهٔ رم", minutes: "مدت مصرف پیوسته" }[field];
+            const label = { cpu: "حد پردازنده", ram: "حد حافظهٔ رم", minutes: "چند دقیقه بالای حد بماند تا هشدار بفرستد؟" }[field];
             return <div key={field} className="ra-threshold">
               <label>{field === "cpu" ? <Cpu size={17}/> : field === "ram" ? <MemoryStick size={17}/> : null}
                 {label}
@@ -169,10 +169,24 @@ export default function ResourceAlerts() {
                 onChange={e => change({ [field]: Number(e.target.value) })}/>
             </div>;
           })}
-          <p>هر دسته جداگانه پایش می‌شود. زمان هشدار از اولین نمونهٔ بالا شروع می‌شود. پس از دو نمونهٔ عادی، پیام رفع هشدار می‌آید.</p>
+          <p>مثلاً با حد CPU روی ۹۰٪ و زمان ۲ دقیقه، اگر CPU دست‌کم ۲ دقیقه روی ۹۰٪ یا بالاتر بماند، ربات یک هشدار می‌فرستد. پایین آمدن مصرف پیش از ۲ دقیقه زمان هشدار را از نو شروع می‌کند.</p>
+          <div className="ra-periodic">
+            <label>
+              <input type="checkbox" role="switch" checked={config.report_interval_minutes !== 0}
+                onChange={e => change({ report_interval_minutes: e.target.checked ? 15 : 0 })}/>
+              گزارش خودکار تلگرام
+            </label>
+            {config.report_interval_minutes !== 0 && <label>
+              گزارش هر
+              <input type="number" min={1} max={1440} required value={config.report_interval_minutes > 0 ? config.report_interval_minutes : ""}
+                onChange={e => change({ report_interval_minutes: Number(e.target.value) || -1 })}/>
+              دقیقه
+            </label>}
+            <p>گزارش دسته‌های انتخاب‌شده حتی وقتی مصرف عادی است ارسال می‌شود. اولین گزارش پس از یک بازهٔ کامل می‌رسد.</p>
+          </div>
         </section>
         <footer>
-          <label><input type="checkbox" role="switch" checked={config.enabled} onChange={e => change({ enabled: e.target.checked })}/>فعال‌سازی پایش و اعلان</label>
+          <label><input type="checkbox" role="switch" checked={config.enabled} onChange={e => change({ enabled: e.target.checked })}/>هشدار عبور از حد مصرف</label>
           <span role="status" style={{color: notice.error ? "var(--danger)" : "var(--ok)"}}>{notice.text}</span>
           <button className="ra-save"><Save size={17}/>{busy === "save" ? "در حال ذخیره…" : "ذخیره تنظیمات"}</button>
         </footer>

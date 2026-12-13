@@ -33,6 +33,25 @@ class AlertTests(unittest.IsolatedAsyncioTestCase):
         message["chat"]["type"] = "group"
         self.assertIsNone(alerts.bot_command({"message": message}, "123"))
 
+    async def test_periodic_report_runs_on_schedule_and_retries_only_failed_category(self):
+        state = {}
+        cfg = {"report_interval_minutes": 1, "report_started_at": 100,
+               "kinds": ["cluster", "panel"], "enabled": False}
+        collect_and_send = AsyncMock(side_effect=[True, TimeoutError(), True, True, True])
+        async def write(key, saved):
+            state.update(saved)
+        with patch.object(alerts, "read", AsyncMock(return_value=state)), \
+                patch.object(alerts, "write", write), \
+                patch.object(alerts, "send_periodic_category", collect_and_send), \
+                patch.object(alerts, "time") as clock:
+            for now in (100, 159, 160, 165, 190, 195, 220):
+                clock.time.return_value = now
+                await alerts.periodic_cycle(cfg, now)
+                if now == 159:
+                    collect_and_send.assert_not_awaited()
+            self.assertEqual([call.args[1] for call in collect_and_send.await_args_list],
+                             ["cluster", "panel", "panel", "cluster", "panel"])
+
     async def test_twenty_panels_use_one_message(self):
         events = [(dict(key=f"panel-{i}", name=f"Panel {i}", host="example.test",
                         cpu=30, ram=20, time=100), []) for i in range(20)]

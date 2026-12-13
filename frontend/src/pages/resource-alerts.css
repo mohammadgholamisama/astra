@@ -35,6 +35,10 @@
 .ra-threshold input[type=number] { width:74px!important; margin-inline-start:auto; text-align:center; padding:5px!important }
 .ra-threshold input[type=range] { width:100%; margin:8px 0 0; cursor:pointer }
 .ra input[type=checkbox] { width:18px; height:18px }
+.ra-periodic { padding-top:14px; border-top:1px solid var(--line); display:grid; gap:9px }
+.ra-periodic label { display:flex; align-items:center; gap:9px }
+.ra-periodic input[type=number] { width:86px!important; padding:6px!important; text-align:center }
+.ra-periodic p { margin:0 }
 .ra-table>div { overflow-x:auto }
 .ra table { width:100%; border-collapse:collapse; text-align:right; font-size:14px; white-space:nowrap }
 .ra th,.ra td { text-align:right; padding:13px; border-bottom:1px solid var(--line) }
