@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 
 from app.adapters.base import AdapterResult, UserPayload, coerce_unix_ts
 from app.adapters.factory import get_adapter
+from app.services.freeze_policy import may_freeze
 from app.core.config import get_settings
 from app.models.group import GroupPanel, UserGroup
 from app.models.panel import Panel, PanelType
@@ -762,7 +763,7 @@ def remote_data_limit_bytes(
 def _remote_status_for_user(user: User) -> str:
     """Status string pushed to remotes. limited/expired cut traffic even if remote has leftover."""
     st = user.status
-    if st in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
+    if may_freeze(user):
         return st.value
     if st == UserStatus.on_hold:
         return UserStatus.on_hold.value
@@ -1188,6 +1189,7 @@ async def provision_user_on_panels(
     fast: bool = False,
     overall_timeout: float | None = None,
     skip_astra_rebuild: bool = False,
+    gaps_only: bool = False,
 ) -> list[PanelAccount]:
     """Create one remote account per (panel × group) in parallel.
 
@@ -1300,6 +1302,8 @@ async def provision_user_on_panels(
         account = by_key.get(key) if gid else None
         if account is None and not gid:
             account = legacy_by_panel.get(panel.id)
+        if gaps_only and not _account_needs_remote_provision(account):
+            continue
         if account is None:
             account = PanelAccount(
                 user_id=user.id,
@@ -1328,6 +1332,8 @@ async def provision_user_on_panels(
         )
         jobs.append((account, panel, payload, gid))
 
+    if not jobs:
+        return []
     if created_any:
         await db.flush()
     # Release SQLite write lock before remote HTTP (can take tens of seconds).
@@ -1424,9 +1430,17 @@ async def provision_user_on_panels(
             except Exception:
                 pass
 
+    from app.services.provision_wave import expand_fast_result, ready_batches, invalidate_feed
+
+    async def _create_and_expand(panel, payload, account, gid, **kwargs):
+        result = await _remote(panel, payload, account, gid, **kwargs)
+        if fast and result.success:
+            await expand_fast_result(panel, result)
+        return result
+
     tasks = [
         asyncio.create_task(
-            _remote(
+            _create_and_expand(
                 panel,
                 payload,
                 account,
@@ -1454,90 +1468,81 @@ async def provision_user_on_panels(
     # panel used to starve later slots (cancel → sticky pending → ۱۱/۲۶ پنل).
     # Keep unfinished tasks running and apply their results in background —
     # same durable path as provision_users_batch leftovers.
-    done, _unfinished = await asyncio.wait(tasks, timeout=budget)
     leftover: list[tuple[int, asyncio.Task]] = []
-    leftover_uids: set[int] = {int(user.id)} if getattr(user, "id", None) else set()
-
-    results: list[AdapterResult] = []
-    for (account, _panel, _payload, _gid), t in zip(jobs, tasks):
-        if t not in done or t.cancelled() or not t.done():
-            results.append(_fail_result(_PROVISION_BUDGET_SOFT))
-            aid = int(getattr(account, "id", 0) or 0)
-            if aid and not t.done():
-                leftover.append((aid, t))
-            continue
-        try:
-            results.append(t.result())
-        except asyncio.CancelledError:
-            results.append(_fail_result(_PROVISION_BUDGET_SOFT))
-        except Exception as exc:  # noqa: BLE001
-            results.append(_fail_result(_exc_msg(exc) or "خطای پنل"))
-
-    accounts: list[PanelAccount] = []
-    now = datetime.now(timezone.utc)
-    for (account, panel, payload, gid), result in zip(jobs, results):
-        coeff = coefficient_from_config(payload.config or {})
-        if gid:
-            account.group_id = gid
-        if result.success:
-            account.status = PanelAccountStatus.active
-            account.remote_username = (
-                result.remote_username or payload.username or user.username
-            )
-            account.remote_id = result.remote_id or account.remote_id
-            account.uuid = result.uuid or account.uuid
-            account.links = result.links or account.links or []
-            account.links_by_group = None
-            got = int(result.used_traffic or 0)
-            prev = int(account.used_traffic or 0)
-            # Re-adding a retired config must not refund Astra volume
-            account.used_traffic = max(prev, got)
-            account.coeff_anchor_raw = 0
-            account.coeff_anchor_weighted = 0
-            account.applied_coefficient = coeff
-            account.error_message = None
-            account.last_sync_at = now
-            panel.last_ok_at = now
-        elif (result.error or "") == _PROVISION_BUDGET_SOFT:
-            # Still running when budget hit — keep pending for heal, not fake error.
-            # If we already have share links, treat as active so sub is not empty.
-            account.remote_username = (
-                account.remote_username or payload.username or user.username
-            )
-            account.error_message = None
-            if account.links:
-                account.status = PanelAccountStatus.active
-                account.last_sync_at = now
+    leftover_uids = {int(user.id)}
+    accounts = [job[0] for job in jobs]
+    async for indices in ready_batches(tasks, budget, stream=fast):
+        now = datetime.now(timezone.utc)
+        for index in indices:
+            account, panel, payload, gid = jobs[index]
+            task = tasks[index]
+            if not task.done() or task.cancelled():
+                result = _fail_result(_PROVISION_BUDGET_SOFT)
+                if account.id and not task.done():
+                    leftover.append((int(account.id), task))
             else:
-                account.status = PanelAccountStatus.pending
-        elif _is_timeout_err(result.error) or (
-            _is_unreachable_err(result.error) and not _is_hard_down_err(result.error)
-        ):
-            # Panel may be up but slow — don't sticky-banner as «قطع»
-            account.remote_username = (
-                account.remote_username or payload.username or user.username
-            )
-            account.error_message = None
-            if account.links:
+                try:
+                    result = task.result()
+                except Exception as exc:
+                    result = _fail_result(_exc_msg(exc) or "Panel error")
+            coeff = coefficient_from_config(payload.config or {})
+            if gid:
+                account.group_id = gid
+            if result.success:
                 account.status = PanelAccountStatus.active
+                account.remote_username = (
+                    result.remote_username or payload.username or user.username
+                )
+                account.remote_id = result.remote_id or account.remote_id
+                account.uuid = result.uuid or account.uuid
+                account.links = result.links or account.links or []
+                account.links_by_group = None
+                got = int(result.used_traffic or 0)
+                prev = int(account.used_traffic or 0)
+                # Re-adding a retired config must not refund Astra volume
+                account.used_traffic = max(prev, got)
+                account.coeff_anchor_raw = 0
+                account.coeff_anchor_weighted = 0
+                account.applied_coefficient = coeff
+                account.error_message = None
                 account.last_sync_at = now
+                panel.last_ok_at = now
+            elif (result.error or "") == _PROVISION_BUDGET_SOFT:
+                # Still running when budget hit — keep pending for heal, not fake error.
+                # If we already have share links, treat as active so sub is not empty.
+                account.remote_username = (
+                    account.remote_username or payload.username or user.username
+                )
+                account.error_message = None
+                if account.links:
+                    account.status = PanelAccountStatus.active
+                    account.last_sync_at = now
+                else:
+                    account.status = PanelAccountStatus.pending
+            elif _is_timeout_err(result.error) or (
+                _is_unreachable_err(result.error) and not _is_hard_down_err(result.error)
+            ):
+                # Panel may be up but slow — don't sticky-banner as «قطع»
+                account.remote_username = (
+                    account.remote_username or payload.username or user.username
+                )
+                account.error_message = None
+                if account.links:
+                    account.status = PanelAccountStatus.active
+                    account.last_sync_at = now
+                else:
+                    account.status = PanelAccountStatus.pending
             else:
-                account.status = PanelAccountStatus.pending
-        else:
-            account.status = PanelAccountStatus.error
-            account.error_message = _format_remote_error(
-                panel,
-                action="ساخت کاربر",
-                err=result.error or "ایجاد در پنل ناموفق",
-                username=payload.username,
-            )
-        accounts.append(account)
-
-    await db.flush()
-    try:
+                account.status = PanelAccountStatus.error
+                account.error_message = _format_remote_error(
+                    panel,
+                    action="ساخت کاربر",
+                    err=result.error or "ایجاد در پنل ناموفق",
+                    username=payload.username,
+                )
         await db.commit()
-    except Exception:  # noqa: BLE001
-        pass
+        if fast:
+            invalidate_feed(int(user.id))
 
     if leftover:
         try:
@@ -1643,6 +1648,9 @@ async def provision_user_on_panels(
                     uname_safe,
                     _exc_msg(exc),
                 )
+
+    if fast and uid_safe:
+        invalidate_feed(uid_safe)
 
     # Don't touch expired ORM attrs after commit (MissingGreenlet under async).
     ok_n = err_n = 0
@@ -4077,6 +4085,7 @@ async def complete_user_panel_coverage(
                             user2,
                             panels,
                             fast=True,
+                            gaps_only=True,
                             overall_timeout=budget,
                         )
                     except Exception:  # noqa: BLE001
@@ -5242,11 +5251,7 @@ async def sync_modify_user(
         ),
     )
 
-    blocked = user.status in (
-        UserStatus.limited,
-        UserStatus.expired,
-        UserStatus.disabled,
-    )
+    blocked = may_freeze(user)
 
     jobs: list[tuple[PanelAccount, Panel, UserPayload]] = []
     for account in accounts:
@@ -12196,22 +12201,25 @@ async def _freeze_pasarguard_limited_accounts(
                     uname = (acc.remote_username or user.username or "").strip()
                     hint = (acc.remote_id or "").strip()
                     try:
-                        uid = int(hint) if hint.isdigit() else None
+                        uid = await adapter._resolve_numeric_user_id(
+                            uname, hint=hint or None
+                        )
                         if uid is None:
-                            uid = await adapter._resolve_numeric_user_id(  # type: ignore[attr-defined]
-                                uname, hint=hint or None
+                            return False
+                        # A reset or renewal can finish while this batch waits for I/O.
+                        async with AsyncSessionLocal() as check:
+                            eligible = await check.scalar(
+                                select(User).join(PanelAccount, PanelAccount.user_id == User.id)
+                                .where(User.id == user.id,
+                                       User.status.in_((UserStatus.limited, UserStatus.expired)),
+                                       PanelAccount.id == acc.id,
+                                       PanelAccount.panel_id == panel_row.id,
+                                       PanelAccount.status != PanelAccountStatus.deleted,
+                                       PanelAccount.remote_username == acc.remote_username,
+                                       PanelAccount.remote_id == acc.remote_id)
                             )
-                        if uid is None:
-                            # Already gone on remote — treat as frozen so quota
-                            # watch stops retrying and the user stays cut.
-                            acc.status = PanelAccountStatus.active
-                            acc.error_message = QUOTA_FROZEN_MARK
-                            try:
-                                acc.links = []
-                            except Exception:  # noqa: BLE001
-                                pass
-                            acc.last_sync_at = datetime.now(timezone.utc)
-                            return True
+                        if eligible is None or not may_freeze(eligible):
+                            return False
                         res = await adapter._set_disabled_by_id(uid, True)  # type: ignore[attr-defined]
                         if res.success:
                             acc.remote_id = str(uid)
@@ -12372,11 +12380,7 @@ async def _freeze_quota_users(
                 user = result.scalar_one_or_none()
                 if not user:
                     return True
-                if user.status not in (
-                    UserStatus.limited,
-                    UserStatus.expired,
-                    UserStatus.disabled,
-                ):
+                if not may_freeze(user):
                     return True
                 uname = str(user.username or "")
                 await db.rollback()
@@ -12385,11 +12389,7 @@ async def _freeze_quota_users(
                 user = await load_user(db, uname)
                 if user is None:
                     return True
-                if user.status not in (
-                    UserStatus.limited,
-                    UserStatus.expired,
-                    UserStatus.disabled,
-                ):
+                if not may_freeze(user):
                     return True
                 await sync_modify_user(
                     db,

@@ -334,11 +334,8 @@ async def enqueue_kill_user(
         ).scalar_one_or_none()
         if user is None:
             return {"ok": False, "reason": "missing", "workers": 0}
-        if user.status not in (
-            UserStatus.limited,
-            UserStatus.expired,
-            UserStatus.disabled,
-        ):
+        from app.services.freeze_policy import may_freeze
+        if not may_freeze(user):
             return {"ok": False, "reason": "not_limited", "workers": 0}
         accounts = list(
             (

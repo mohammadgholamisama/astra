@@ -333,10 +333,7 @@ class PasarGuardAdapter(MarzbanAdapter):
         """PasarGuard disable API needs numeric id: /api/user/by-id/{id}/disabled."""
         from app.adapters.http_utils import is_emfile_err
 
-        if hint is not None:
-            s = str(hint).strip()
-            if s.isdigit():
-                return int(s)
+        # Panel restores can recycle numeric IDs. Never toggle by cached ID alone.
         uname = (username or "").strip()
         if not uname:
             return None
@@ -352,7 +349,13 @@ class PasarGuardAdapter(MarzbanAdapter):
                 )
                 ok, data = ok_json(resp)
                 if ok and isinstance(data, dict) and data.get("id") is not None:
-                    return int(data["id"])
+                    if data.get("username") != uname:
+                        return None
+                    current = int(data["id"])
+                    saved = str(hint or "").strip()
+                    if saved.isdigit() and int(saved) != current:
+                        return None
+                    return current if current > 0 else None
                 return None
             except Exception as e:
                 if attempt < 2 and is_emfile_err(e):
@@ -811,21 +814,17 @@ class PasarGuardAdapter(MarzbanAdapter):
                 )
 
         uid: int | None = None
-        if mod.success and mod.remote_id and str(mod.remote_id).strip().isdigit():
-            uid = int(str(mod.remote_id).strip())
-        if uid is None:
+        if (mod.success and isinstance(mod.raw, dict)
+                and mod.raw.get("username") == payload.username
+                and str(mod.raw.get("id") or "").isdigit()):
+            uid = int(mod.raw["id"])
+            if str(hint or "").isdigit() and int(hint) != uid:
+                return AdapterResult(success=False, error="remote ID mismatch")
+        if not uid:
             uid = await self._resolve_numeric_user_id(payload.username, hint=hint)
-
-        if uid is None:
-            if want_disabled:
-                # Remote already gone — treat as successful freeze so Astra
-                # marks ASTRA_QUOTA_FROZEN and stops retrying forever.
-                return AdapterResult(
-                    success=True,
-                    remote_username=payload.username,
-                    raw={"astra_ghost_frozen": True, "mod_error": mod.error},
-                )
-            return mod
+        if not uid:
+            return AdapterResult(success=False, error=mod.error if not freeze_only and mod.error
+                                 else "remote identity not confirmed")
 
         dis = await self._set_disabled_by_id(uid, want_disabled)
         if want_disabled:
