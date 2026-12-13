@@ -205,9 +205,11 @@ async def _live_test_panel(
             elif not quick and attempt == 0:
                 # Single Test: still start clean so the button is authoritative.
                 _clear_adapter_auth_cache(adapter)
+            started = _time.monotonic()
             result = await asyncio.wait_for(
                 adapter.test_connection(), timeout=per_try
             )
+            response_ms = round((_time.monotonic() - started) * 1000)
         except asyncio.TimeoutError:
             last_err = (
                 "پاسخ پنل از سرور Astra طول کشید "
@@ -218,6 +220,7 @@ async def _live_test_panel(
             last_err = str(exc).strip() or exc.__class__.__name__
             result = None
         finally:
+            via_worker = getattr(adapter, "probe_via_worker", via_worker)
             await _close_adapter(adapter)
 
         if result is not None and result.success:
@@ -226,6 +229,7 @@ async def _live_test_panel(
                 "success": True,
                 "error": None,
                 "latency_ms": ms,
+                "response_ms": response_ms,
                 "raw": result.raw if isinstance(result.raw, dict) else {},
                 "via_worker": via_worker,
             }
@@ -1692,13 +1696,29 @@ async def test_panel(
     panel = await db.get(Panel, panel_id)
     if not panel:
         raise HTTPException(status_code=404, detail="Panel not found")
+    probe = await probe_registered_panel(db, panel)
+    if probe["success"]:
+        try:
+            await db.execute(
+                update(Panel)
+                .where(Panel.id == panel_id)
+                .values(last_ok_at=datetime.now(timezone.utc))
+            )
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            logger.exception("test_panel last_ok_at commit failed id=%s", panel_id)
+            await db.rollback()
+    return {key: value for key, value in probe.items() if key != "response_ms"}
+
+
+async def probe_registered_panel(db: AsyncSession, panel: Panel) -> dict:
+    """Run the same live probe used by the panel card, without writing state."""
     wid = getattr(panel, "worker_id", None)
     worker_name: str | None = None
     if wid:
         names = await _seed_worker_routes(db, {int(wid)})
         worker_name = names.get(int(wid))
-    # Detach probe inputs so request session can commit last_ok_at later
-    # without holding the connection during remote/Xray work.
+    # Snapshot probe inputs before releasing the connection for remote work.
     from types import SimpleNamespace
 
     from app.core.database import release_db_txn
@@ -1719,29 +1739,15 @@ async def test_panel(
     )
     await release_db_txn(db)
     probe = await _live_test_panel(probe_panel, overall_timeout=22.0)
-    via_worker = bool(probe.get("via_worker"))
-    if probe.get("success"):
-        try:
-            await db.execute(
-                update(Panel)
-                .where(Panel.id == int(panel_id))
-                .values(last_ok_at=datetime.now(timezone.utc))
-            )
-            await db.commit()
-        except Exception:  # noqa: BLE001
-            logger.exception("test_panel last_ok_at commit failed id=%s", panel_id)
-            try:
-                await db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
     return {
         "success": bool(probe.get("success")),
         "error": probe.get("error"),
         "latency_ms": probe.get("latency_ms"),
+        "response_ms": probe.get("response_ms"),
         "raw": probe.get("raw") or {},
         "worker_id": int(wid) if wid else None,
         "worker_name": worker_name,
-        "via_worker": via_worker,
+        "via_worker": bool(probe.get("via_worker")),
     }
 
 

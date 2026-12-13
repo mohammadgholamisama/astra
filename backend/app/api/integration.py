@@ -5,7 +5,9 @@ Auth: ``X-Api-Key`` or Bearer JWT (same as other admin APIs).
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -15,7 +17,7 @@ from pydantic import BaseModel, Field
 from app.api.deps import get_current_admin
 from app.core.database import get_db
 from app.models.group import Group, GroupCategory, GroupPanel
-from app.models.panel import PanelType
+from app.models.panel import Panel, PanelType
 from app.schemas.group import GroupCreate, GroupOut, GroupPanelLink, GroupUpdate
 from app.schemas.integration import (
     IntegrationCategoryGroupItem,
@@ -344,6 +346,58 @@ async def v1_delete_group(
 async def v1_panel_types(_admin=Depends(get_current_admin)):
     """Return canonical PanelType values for integrators registering panels."""
     return list(_PANEL_TYPE_DOCS)
+
+
+class PanelPingOut(BaseModel):
+    panel_id: int
+    name: str
+    success: bool
+    latency_ms: int | None = Field(description="زمان پاسخ تست موفق به میلی‌ثانیه")
+    duration_ms: int = Field(description="زمان کل آزمون، شامل تلاش مجدد در صورت نیاز")
+    via: Literal["astra", "worker"]
+    worker_name: str | None = None
+    error: str | None = None
+
+
+@router.get(
+    "/api/v1/panels/ping",
+    response_model=PanelPingOut,
+    summary="تست زنده اتصال پنل با نام",
+    description=(
+        "همان تست اتصال صفحهٔ پنل‌ها را برای نام ثبت‌شده اجرا می‌کند. "
+        "زمان پاسخ برحسب میلی‌ثانیه و مسیر تست (آسترا یا ورکر) برمی‌گردد. "
+        "نام ناشناخته ۴۰۴ می‌دهد و شکست تست پنل با success=false گزارش می‌شود."
+    ),
+)
+async def v1_panel_ping(
+    name: Annotated[str, Query(min_length=1, max_length=128, description="نام پنل در آسترا")],
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    from app.api.panels import probe_registered_panel
+
+    lookup = name.strip()
+    if not lookup:
+        raise HTTPException(status_code=422, detail="نام پنل را وارد کنید")
+    panel = await db.scalar(select(Panel).where(Panel.name == lookup))
+    if panel is None:
+        raise HTTPException(status_code=404, detail="پنل با این نام پیدا نشد")
+    panel_id, panel_name = panel.id, panel.name
+    probe = await probe_registered_panel(db, panel)
+    response.headers["Cache-Control"] = "no-store"
+    success = probe["success"]
+    via_worker = probe["via_worker"]
+    return PanelPingOut(
+        panel_id=panel_id,
+        name=panel_name,
+        success=success,
+        latency_ms=probe["response_ms"] if success else None,
+        duration_ms=probe["latency_ms"],
+        via="worker" if via_worker else "astra",
+        worker_name=probe["worker_name"] if via_worker else None,
+        error=probe["error"],
+    )
 
 
 @router.get(
