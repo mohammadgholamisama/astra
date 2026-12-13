@@ -5,7 +5,7 @@ import { api } from "../lib/api";
 import "./resource-alerts.css";
 
 const endpoint = "/api/admin/resource-alerts";
-type Settings = { kinds: string[]; enabled: boolean; chat_id: string; has_token: boolean; cpu: number; ram: number; minutes: number; report_interval_minutes: number };
+type Settings = { kinds: string[]; enabled: boolean; chat_id: string; has_token: boolean; cpu: number; ram: number; minutes: number; report_interval_minutes: number; ping_limit_ms: number };
 type Metric = { sent: boolean; since?: number };
 type Row = {
   key: string; kind: string; name: string; host: string; error?: string; time: number;
@@ -14,6 +14,10 @@ type Row = {
   ping_ms?: number | null;
   ping_port?: number;
   ping_error?: string;
+  worker_ping_ms?: number | null;
+  worker_ping_port?: number;
+  worker_ping_error?: string | null;
+  worker_name?: string;
 };
 type Report = { settings: Settings; rows: Row[]; delivery_error: boolean };
 const groups = { cluster: "کلاستر", worker: "ورکرها", panel: "پنل‌ها" };
@@ -31,6 +35,17 @@ function Usage({ row, field }: { row: Row; field: "cpu" | "ram" }) {
   return <div className="ra-meter" style={{ color: m.sent ? "var(--danger)" : m.since ? "var(--warn)" : "var(--accent)" }}>
     <b>{digits(value)}٪</b><div><i style={{ width: value + "%" }} /></div>
   </div>;
+}
+
+function Ping({ value, port, error, source, high }: {
+  value?: number | null; port?: number; error?: string | null; source: string; high: boolean;
+}) {
+  return <td title={port ? `زمان اتصال TCP به پورت ${port} از ${source}` : undefined}>
+    {value != null
+      ? <><b style={{color: high ? "var(--warn)" : undefined}}>{digits(value)}</b> میلی‌ثانیه
+          {port != null && <small>{source} · پورت {digits(port)}</small>}</>
+      : error ? <small>{error}</small> : "—"}
+  </td>;
 }
 
 export default function ResourceAlerts() {
@@ -172,7 +187,15 @@ export default function ResourceAlerts() {
                 onChange={e => change({ [field]: Number(e.target.value) })}/>
             </div>;
           })}
-          <p>مثلاً با حد CPU روی ۹۰٪ و زمان ۲ دقیقه، اگر CPU دست‌کم ۲ دقیقه روی ۹۰٪ یا بالاتر بماند، ربات یک هشدار می‌فرستد. پایین آمدن مصرف پیش از ۲ دقیقه زمان هشدار را از نو شروع می‌کند.</p>
+          <div className="ra-threshold">
+            <label>
+              حد هشدار پینگ
+              <input type="number" min={0} max={3000} required value={config.ping_limit_ms}
+                onChange={e => change({ ping_limit_ms: Number(e.target.value) })}/>
+              میلی‌ثانیه
+            </label>
+            <p>صفر یعنی خاموش. برای پنل‌ها، پینگ آسترا و ورکر جدا بررسی می‌شوند و هر مسیر که به مدت تعیین‌شده روی حد یا بالاتر بماند، در تلگرام اعلام می‌شود.</p>
+          </div>
           <div className="ra-periodic">
             <label>
               <input type="checkbox" role="switch" checked={config.report_interval_minutes !== 0}
@@ -189,7 +212,7 @@ export default function ResourceAlerts() {
           </div>
         </section>
         <footer>
-          <label><input type="checkbox" role="switch" checked={config.enabled} onChange={e => change({ enabled: e.target.checked })}/>هشدار عبور از حد مصرف</label>
+          <label><input type="checkbox" role="switch" checked={config.enabled} onChange={e => change({ enabled: e.target.checked })}/>هشدار عبور از حد مصرف یا پینگ</label>
           <span role="status" style={{color: notice.error ? "var(--danger)" : "var(--ok)"}}>{notice.text}</span>
           <button className="ra-save"><Save size={17}/>{busy === "save" ? "در حال ذخیره…" : "ذخیره تنظیمات"}</button>
         </footer>
@@ -203,18 +226,20 @@ export default function ResourceAlerts() {
       if (!list.length) return null;
       return <section className="ra-table" key={kind}>
         <h2>{title} · {digits(list.length)}</h2>
-        <div><table><thead><tr><th>سرور</th><th>پینگ از آسترا</th><th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th><th>نمونه‌گیری</th></tr></thead>
+        <div><table><thead><tr><th>سرور</th><th>پینگ از آسترا</th>{kind === "panel" && <th>پینگ از ورکر</th>}<th>پردازنده</th><th>رم</th><th>وضعیت</th><th>آخرین بررسی</th><th>نمونه‌گیری</th></tr></thead>
           <tbody>{list.map(r => <tr key={r.key}>
             <td><bdi>{r.name}</bdi><small dir="ltr">{r.host}</small></td>
-            <td title={r.ping_port ? `زمان اتصال TCP به پورت ${r.ping_port} از سرور آسترا` : undefined}>
-              {r.ping_ms != null
-                ? <><b>{digits(r.ping_ms)}</b> <span>میلی‌ثانیه</span>
-                  {r.ping_port != null && <small>TCP · پورت {digits(r.ping_port)}</small>}</>
-                : r.ping_error ? <small role="status">{r.ping_error}</small> : "—"}
-            </td>
+            <Ping value={r.ping_ms} port={r.ping_port} error={r.ping_error} source="آسترا"
+              high={config.ping_limit_ms > 0 && (r.ping_ms ?? 0) >= config.ping_limit_ms}/>
+            {kind === "panel" && <Ping value={r.worker_ping_ms} port={r.worker_ping_port}
+              error={r.worker_ping_error} source={r.worker_name || "ورکر"}
+              high={config.ping_limit_ms > 0 && (r.worker_ping_ms ?? 0) >= config.ping_limit_ms}/>}
             <td><Usage row={r} field="cpu"/></td>
             <td><Usage row={r} field="ram"/>{r.total != null && <small dir="ltr">{r.used} / {r.total} GiB</small>}</td>
-            <td>{Date.now()/1000-r.time > 100 ? "داده قدیمی" : r.error || (Object.values(r.metrics).some(m => m.sent) ? "هشدار فعال" : (r.cpu ?? 0) >= config.cpu || (r.ram ?? 0) >= config.ram ? "بالای آستانه" : "عادی")}</td>
+            <td>{Date.now()/1000-r.time > 100 ? "داده قدیمی" : Object.values(r.metrics).some(m => m.sent)
+              ? "هشدار فعال" : r.error || ((r.cpu ?? 0) >= config.cpu || (r.ram ?? 0) >= config.ram
+                || config.ping_limit_ms > 0 && Math.max(r.ping_ms ?? 0, r.worker_ping_ms ?? 0) >= config.ping_limit_ms
+                ? "بالای آستانه" : "عادی")}</td>
             <td>{new Date(r.time*1000).toLocaleTimeString("fa-IR")}</td>
             <td>
               <button type="button" className="ra-test" disabled={pendingRows.has(r.key)}

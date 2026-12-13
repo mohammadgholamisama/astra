@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("astra.worker.agent")
@@ -365,6 +365,27 @@ async def resources(panel_id: int | None = None, _auth: None = Depends(_require_
         finally:
             await adapter.close()
     return await asyncio.to_thread(linux_resources)
+
+
+@app.get("/v1/panel-pings")
+async def panel_pings(
+    panel_id: list[int] = Query(..., min_length=1, max_length=32),
+    _auth: None = Depends(_require_token),
+):
+    from app.services.resource_probe import http_target, tcp_latency
+
+    assigned = {int(p["id"]): p["base_url"] for p in _ASSIGNED if p.get("id") and p.get("base_url")}
+    targets = {}
+    for pid in dict.fromkeys(panel_id):
+        if pid not in assigned:
+            continue
+        try:
+            targets[pid] = http_target(assigned[pid])
+        except ValueError:
+            continue
+    unique = list(dict.fromkeys(targets.values()))
+    results = dict(zip(unique, await asyncio.gather(*(tcp_latency(*target) for target in unique))))
+    return {pid: {**results[target], "host": target[0]} for pid, target in targets.items()}
 
 
 @app.get("/health")

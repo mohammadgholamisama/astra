@@ -43,6 +43,7 @@ class Settings(BaseModel):
     ram: int = Field(default=80, ge=1, le=100)
     minutes: int = Field(default=2, ge=1, le=60)
     report_interval_minutes: int = Field(default=0, ge=0, le=1440)
+    ping_limit_ms: int = Field(default=0, ge=0, le=3000)
 
 
 def cipher():
@@ -149,13 +150,24 @@ def evaluate(row, cfg, previous):
     now = row["time"]
     messages = []
     row["metrics"] = {}
-    for key in ("cpu", "ram"):
-        limit = cfg[key]
+    ping_limit = cfg.get("ping_limit_ms", 0)
+    thresholds = [
+        ("cpu", cfg["cpu"], "CPU", "٪"),
+        ("ram", cfg["ram"], "RAM", "٪"),
+    ]
+    if ping_limit:
+        thresholds.append(("ping_ms", ping_limit, "پینگ از آسترا", " ms"))
+        if row.get("kind") == "panel":
+            name = row.get("worker_name") or "ورکر"
+            thresholds.append(("worker_ping_ms", ping_limit, f"پینگ از {name}", " ms"))
+    for key, limit, label, unit in thresholds:
         old = previous.get("metrics", {}).get(key, {})
+        if key == "worker_ping_ms" and previous.get("worker_name") != row.get("worker_name"):
+            old = {}
         active = old.get("sent", False)
         metric = {"sent": active}
         row["metrics"][key] = metric
-        if key not in row:
+        if row.get(key) is None:
             continue
         value = row[key]
         continuous = 0 < now - previous.get("time", 0) <= INTERVAL * 2
@@ -164,12 +176,12 @@ def evaluate(row, cfg, previous):
             metric.update(since=start, peak=max(value, old.get("peak", value) if continuous else value))
             if active or now - start < cfg["minutes"] * 60:
                 continue
-            messages.append((key, True, f"🔴 {key.upper()}  {value:.1f}٪  (حد {limit}٪)"))
+            messages.append((key, True, f"🔴 {label}  {value:.1f}{unit}  (حد {limit}{unit})"))
         elif active:
             low = old.get("low", now) if continuous else now
             metric["low"] = low
             if now - low >= INTERVAL:
-                messages.append((key, False, f"🟢 {key.upper()}  {value:.1f}٪  عادی شد"))
+                messages.append((key, False, f"🟢 {label}  {value:.1f}{unit}  عادی شد"))
     return messages
 
 
@@ -192,10 +204,16 @@ def format_report(kind, batch, minutes=None, *, periodic=False):
             details = row.get("error") or f"CPU  {row['cpu']:.1f}٪    RAM  {row['ram']:.1f}٪"
         else:
             details = "\n".join(message for _, _, message in changes)
-        if "ping_ms" in row:
-            latency = row["ping_ms"]
-            ping = f"{latency:g} ms" if latency is not None else row.get("ping_error", "ناموفق")
-            details += f"\nپینگ TCP از آسترا · {ping}"
+        alert_keys = {key for key, _, _ in changes}
+        paths = (
+            ("ping_ms", "ping_error", "آسترا"),
+            ("worker_ping_ms", "worker_ping_error", row.get("worker_name") or "ورکر"),
+        )
+        for field, error_field, source in paths:
+            if field in row and field not in alert_keys:
+                latency = row[field]
+                ping = f"{latency:g} ms" if latency is not None else row.get(error_field) or "ناموفق"
+                details += f"\nپینگ از {source} · {ping}"
         parts.append(f"{row['name'][:85]}  •  {row['host'][:75]}\n{details}")
     return "\n\n".join(parts)
 
@@ -245,7 +263,8 @@ async def send_periodic_category(cfg, kind):
     snapshot = await read(state_key(kind))
     rows = snapshot.get("rows", [])
     if (snapshot.get("revision") != cfg["revision"] or not rows
-            or any("ping_ms" not in row for row in rows)
+            or any("ping_ms" not in row or kind == "panel" and "worker_ping_ms" not in row
+                   for row in rows)
             or time.time() - min(row["time"] for row in rows) > INTERVAL * 2):
         rows = await collect(kind)
     current = await read(CONFIG)

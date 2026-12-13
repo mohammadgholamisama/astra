@@ -1,7 +1,6 @@
 import asyncio
 import ipaddress
 import shlex
-import socket
 import time
 from urllib.parse import urlsplit
 
@@ -13,7 +12,9 @@ from app.core.database import AsyncSessionLocal
 from app.models import Panel, WorkerNode
 from app.models.tunnel_cluster import TunnelClusterEdge
 from app.services import sub_cluster
-from app.services.resource_probe import MissingResourceStats, linux_resources, panel_resources
+from app.services.resource_probe import (
+    MissingResourceStats, http_target, linux_resources, panel_resources, tcp_latency,
+)
 
 # Average CPU over three seconds in a single SSH connection.
 _EDGE_SAMPLE = r"""
@@ -150,46 +151,7 @@ async def read_panel_metrics(panel, worker_read=None, *, direct_timeout=5):
 def connection_target(kind, item):
     if kind == "cluster":
         return item.ip, next(iter(item.health_ports or (443,)))
-    url = urlsplit(item.base_url)
-    return url.hostname, url.port or (443 if url.scheme == "https" else 80)
-
-
-async def tcp_latency(host, port):
-    """Time a fresh TCP handshake from Astra, excluding DNS and API work."""
-    loop = asyncio.get_running_loop()
-    result = {"ping_ms": None, "ping_port": port}
-    try:
-        async with asyncio.timeout(3):
-            addresses = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-
-            async def connect(info):
-                family, socktype, proto, _, address = info
-                with socket.socket(family, socktype, proto) as sock:
-                    sock.setblocking(False)
-                    start = time.perf_counter()
-                    await loop.sock_connect(sock, address)
-                    return round((time.perf_counter() - start) * 1000, 1)
-
-            attempts = [asyncio.create_task(connect(info)) for info in addresses[:4]]
-            try:
-                for attempt in asyncio.as_completed(attempts):
-                    try:
-                        result["ping_ms"] = await attempt
-                        return result
-                    except OSError:
-                        continue
-                result["ping_error"] = "اتصال TCP برقرار نشد"
-            finally:
-                for attempt in attempts:
-                    attempt.cancel()
-                await asyncio.gather(*attempts, return_exceptions=True)
-    except socket.gaierror:
-        result["ping_error"] = "نام میزبان در DNS پیدا نشد"
-    except TimeoutError:
-        result["ping_error"] = "مهلت اتصال TCP تمام شد"
-    except OSError:
-        result["ping_error"] = "اتصال TCP برقرار نشد"
-    return result
+    return http_target(item.base_url)
 
 
 async def collect_connections(kind, items):
@@ -216,6 +178,63 @@ async def collect_connections(kind, items):
     return {**invalid, **{key: results[target] for key, target in targets.items()}}
 
 
+async def collect_worker_connections(panels, workers):
+    routes = {w.id: w for w in workers}
+    groups = {}
+    results = {}
+    targets = {}
+    for panel in panels:
+        worker = routes.get(panel.worker_id)
+        if worker is None:
+            results[panel.id] = dict(worker_ping_ms=None, worker_ping_error=(
+                "ورکر فعال در دسترس نیست" if panel.worker_id else "ورکر اختصاص داده نشده"
+            ))
+        else:
+            results[panel.id] = dict(worker_name=worker.name, worker_ping_ms=None,
+                                     worker_ping_error="پینگ از ورکر دریافت نشد")
+            try:
+                targets[panel.id] = http_target(panel.base_url)
+            except ValueError:
+                results[panel.id]["worker_ping_error"] = "آدرس اتصال نامعتبر است"
+                continue
+            groups.setdefault(worker.id, []).append(panel.id)
+    if not groups:
+        return results
+    async with httpx.AsyncClient(timeout=5) as client:
+        async def sample(worker, ids):
+            token = (worker.meta or {}).get("agent_token")
+            if not token:
+                return
+            for offset in range(0, len(ids), 32):
+                batch = ids[offset:offset+32]
+                try:
+                    response = await client.get(
+                        worker.base_url.rstrip("/") + "/v1/panel-pings",
+                        params=[("panel_id", pid) for pid in batch],
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    response.raise_for_status()
+                    readings = response.json()
+                except (httpx.HTTPError, ValueError):
+                    continue
+                if not isinstance(readings, dict):
+                    continue
+                for pid in batch:
+                    reading = readings.get(str(pid))
+                    if not isinstance(reading, dict) or "ping_ms" not in reading:
+                        results[pid]["worker_ping_error"] = "پنل در فهرست ورکر نیست"
+                        continue
+                    if (reading.get("host"), reading.get("ping_port")) != targets[pid]:
+                        results[pid]["worker_ping_error"] = "آدرس پنل در ورکر هنوز همگام نشده"
+                        continue
+                    results[pid].update(worker_ping_ms=reading["ping_ms"],
+                                        worker_ping_port=reading.get("ping_port"),
+                                        worker_ping_error=reading.get("ping_error"))
+
+        await asyncio.gather(*(sample(routes[wid], ids) for wid, ids in groups.items()))
+    return results
+
+
 async def collect(kind, *, item_id=None):
     async with AsyncSessionLocal() as db:
         model = {"cluster": TunnelClusterEdge, "worker": WorkerNode, "panel": Panel}[kind]
@@ -232,12 +251,15 @@ async def collect(kind, *, item_id=None):
             ))).all()
         db.expunge_all()
 
-    rows, connections = await asyncio.gather(
+    rows, connections, worker_connections = await asyncio.gather(
         collect_resources(kind, items, workers, item_id=item_id),
         collect_connections(kind, items),
+        collect_worker_connections(items if kind == "panel" else (), workers),
     )
     for row in rows:
         row.update(connections[row["key"]])
+        if kind == "panel":
+            row.update(worker_connections[int(row["key"].removeprefix("panel-"))])
     return rows
 
 

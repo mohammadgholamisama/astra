@@ -7,6 +7,27 @@ from app.services.resource_sources import tcp_latency
 
 
 class AlertTests(unittest.IsolatedAsyncioTestCase):
+    def test_ping_threshold_tracks_paths_independently_without_counting_timeouts(self):
+        cfg = {"cpu": 90, "ram": 80, "minutes": 1, "ping_limit_ms": 180}
+        prior = {}
+        for now, worker_ms in [(100, 200), (120, None), (140, 230), (160, 235)]:
+            row = dict(time=now, kind="panel", worker_name="worker-1",
+                       ping_ms=210, worker_ping_ms=worker_ms)
+            events = alerts.evaluate(row, cfg, prior)
+            prior = row
+            if now < 160:
+                self.assertFalse(events)
+        self.assertEqual([event[0] for event in events], ["ping_ms"])
+        self.assertIn("آسترا", events[0][2])
+        prior["metrics"]["ping_ms"]["sent"] = True
+        for now in (180, 200):
+            row = dict(time=now, kind="panel", worker_name="worker-1",
+                       ping_ms=210, worker_ping_ms=240)
+            events = alerts.evaluate(row, cfg, prior)
+            prior = row
+        self.assertEqual([event[0] for event in events], ["worker_ping_ms"])
+        self.assertIn("worker-1", events[0][2])
+
     async def test_tcp_ping_distinguishes_connection_and_refusal(self):
         async def close_connection(reader, writer):
             writer.close()
