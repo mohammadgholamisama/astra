@@ -1,0 +1,218 @@
+"""Reconcile the same PasarGuard accounts before calculating traffic growth."""
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy import select, text
+
+from app.adapters.factory import _build_local
+from app.core.database import AsyncSessionLocal
+from app.models.panel import Panel, PanelType
+from app.services.panel_comparison import identity
+
+log = logging.getLogger(__name__)
+INTERVAL_SECONDS = 1800
+SCAN_TIMEOUT = 150
+
+
+def install(connection):
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS astra_account_comparison_runs (
+          panel_id integer REFERENCES panels(id) ON DELETE CASCADE,
+          sampled_at timestamptz NOT NULL, started_at timestamptz NOT NULL,
+          identity_key text NOT NULL, previous_at timestamptz,
+          panel_users integer NOT NULL, scanned integer NOT NULL, astra_users integer NOT NULL,
+          matched integer NOT NULL, compared integer NOT NULL, resets integer NOT NULL,
+          remote bigint NOT NULL, raw bigint NOT NULL, weighted bigint NOT NULL,
+          remote_delta bigint NOT NULL, raw_delta bigint NOT NULL,
+          PRIMARY KEY(panel_id, sampled_at)
+        )
+    """)
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS astra_account_comparison_baseline (
+          panel_id integer REFERENCES panels(id) ON DELETE CASCADE,
+          remote_id text NOT NULL, user_id integer NOT NULL,
+          sampled_at timestamptz NOT NULL, remote bigint NOT NULL, raw bigint NOT NULL,
+          PRIMARY KEY(panel_id, remote_id)
+        )
+    """)
+
+
+_RECORD = text("""
+WITH previous AS MATERIALIZED (
+    SELECT sampled_at, identity_key FROM astra_account_comparison_runs
+    WHERE panel_id=:pid ORDER BY sampled_at DESC LIMIT 1
+), remote AS MATERIALIZED (
+    SELECT * FROM jsonb_to_recordset(CAST(:rows AS jsonb))
+        AS r(remote_id text, name text, used bigint)
+), unique_remote AS (
+    SELECT name FROM remote GROUP BY name HAVING count(*)=1
+), accounts AS MATERIALIZED (
+    SELECT pa.id, lower(trim(pa.remote_username)) AS name, pa.user_id,
+           pa.remote_id, coalesce(pa.used_traffic,0) AS raw, pa.status,
+           coalesce(pa.coeff_anchor_weighted,0)
+             + round(greatest(0,pa.used_traffic-coalesce(pa.coeff_anchor_raw,0))
+               * coalesce(pa.applied_coefficient,1))::bigint AS weighted
+    FROM panel_accounts pa
+    WHERE pa.panel_id=:pid AND pa.status IN ('active','pending','error')
+      AND nullif(trim(pa.remote_username),'') IS NOT NULL
+), unique_owner AS (
+    SELECT name FROM accounts GROUP BY name HAVING count(DISTINCT user_id)=1
+), matched AS MATERIALIZED (
+    SELECT DISTINCT ON (r.remote_id) r.remote_id, a.user_id, r.used AS remote,
+           a.raw, a.weighted
+    FROM remote r JOIN unique_remote ru ON ru.name=r.name
+    JOIN unique_owner u ON u.name=r.name
+    JOIN accounts a ON a.name=r.name
+    WHERE r.used IS NOT NULL
+      AND (a.remote_id IS NULL OR a.remote_id !~ '^[0-9]+$' OR a.remote_id=r.remote_id)
+    ORDER BY r.remote_id, a.raw DESC, (a.status='active') DESC, a.id
+), paired AS MATERIALIZED (
+    SELECT m.*, b.remote AS old_remote, b.raw AS old_raw
+    FROM matched m CROSS JOIN previous p
+    JOIN astra_account_comparison_baseline b
+      ON b.panel_id=:pid AND b.remote_id=m.remote_id AND b.user_id=m.user_id
+     AND b.sampled_at=p.sampled_at
+    WHERE p.identity_key=:identity AND p.sampled_at < :sampled
+      AND p.sampled_at >= CAST(:sampled AS timestamptz) - interval '75 minutes'
+), changes AS (
+    SELECT count(*) FILTER(WHERE remote>=old_remote AND raw>=old_raw) AS compared,
+           count(*) FILTER(WHERE remote<old_remote OR raw<old_raw) AS resets,
+           coalesce(sum(remote-old_remote) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS remote,
+           coalesce(sum(raw-old_raw) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS raw
+    FROM paired
+), save_baseline AS (
+    INSERT INTO astra_account_comparison_baseline(panel_id,remote_id,user_id,sampled_at,remote,raw)
+    SELECT :pid,remote_id,user_id,:sampled,remote,raw FROM matched
+    ON CONFLICT(panel_id,remote_id) DO UPDATE SET user_id=excluded.user_id,
+        sampled_at=excluded.sampled_at,remote=excluded.remote,raw=excluded.raw
+), totals AS (
+    SELECT count(*) AS matched, coalesce(sum(remote),0) AS remote,
+           coalesce(sum(raw),0) AS raw, coalesce(sum(weighted),0) AS weighted
+    FROM matched
+)
+INSERT INTO astra_account_comparison_runs(panel_id,sampled_at,started_at,identity_key,
+    previous_at,panel_users,scanned,astra_users,matched,compared,resets,remote,raw,weighted,remote_delta,raw_delta)
+SELECT :pid,:sampled,:started,:identity,
+    (SELECT sampled_at FROM previous WHERE identity_key=:identity),
+    :total,(SELECT count(*) FROM remote),(SELECT count(DISTINCT name) FROM accounts),
+    t.matched,c.compared,c.resets,t.remote,t.raw,t.weighted,c.remote,c.raw
+FROM totals t CROSS JOIN changes c
+RETURNING matched,compared,resets
+""")
+
+
+async def remote_accounts(adapter):
+    """Fetch pages and preserve observed coverage when the remote list moves."""
+    client, headers = await adapter._authed()
+    accounts = {}
+    expected = None
+    offset = 0
+    for _ in range(500):
+        response = await client.get(
+            "/api/users", headers=headers, timeout=9,
+            params={"limit": 500, "offset": offset},
+        )
+        response.raise_for_status()
+        data = response.json()
+        users = data["users"]
+        total = data.get("total", data.get("total_users"))
+        if total is not None:
+            expected = int(total)
+        offset += len(users)
+        for user in users:
+            remote_id = str(int(user["id"]))
+            name = user["username"].strip().lower()
+            used = user.get("used_traffic")
+            prev = accounts.get(remote_id)
+            if prev is not None and prev["name"] != name:
+                # The identity changed between pages. Skip either meter.
+                name, used = "", None
+            used = int(used) if used is not None else -1
+            accounts[remote_id] = dict(remote_id=remote_id, name=name, used=used if used >= 0 else None)
+        if not users or (expected is not None and offset >= expected):
+            reported = max(len(accounts), expected or 0)
+            if len(accounts) < reported * .95:
+                raise ValueError("Remote pagination coverage too low")
+            return list(accounts.values()), reported
+        await asyncio.sleep(.075)
+    raise ValueError("Too many remote pages")
+
+
+async def scan(panel):
+    started = datetime.now(timezone.utc)
+    adapter = _build_local(panel)
+    try:
+        rows, total = await remote_accounts(adapter)
+    finally:
+        await adapter.close()
+    sampled = datetime.now(timezone.utc)
+    async with AsyncSessionLocal() as db:
+        if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(64022674,:pid)"), {"pid": panel.id}):
+            return
+        current = await db.get(Panel, panel.id)
+        if current is None or not current.is_active or identity(current) != identity(panel):
+            return
+        # PostgreSQL estimates JSON recordsets at a fixed small row count.
+        # Use set joins here so a 40k-account scan cannot become a nested loop.
+        await db.execute(text("SET LOCAL enable_nestloop = off"))
+        result = await db.execute(_RECORD, dict(
+            pid=panel.id, rows=json.dumps(rows, separators=(",", ":")),
+            started=started, sampled=sampled, identity=identity(panel), total=total,
+        ))
+        matched, compared, resets = result.one()
+        await db.commit()
+        log.info("Account comparison panel=%s matched=%s compared=%s resets=%s",
+                 panel.id, matched, compared, resets)
+
+
+async def run():
+    while True:
+        try:
+            async with AsyncSessionLocal() as db:
+                panels = (await db.scalars(select(Panel).where(
+                    Panel.type == PanelType.pasarguard, Panel.is_active.is_(True)
+                ).order_by(Panel.id))).all()
+                db.expunge_all()
+            # Stagger scans evenly. The same panel never has parallel requests.
+            slots = asyncio.Semaphore(2)
+
+            async def check(panel, delay):
+                await asyncio.sleep(delay)
+                async with slots:
+                    try:
+                        await asyncio.wait_for(scan(panel), timeout=SCAN_TIMEOUT)
+                    except Exception as exc:
+                        log.warning("Account comparison unavailable panel=%s type=%s",
+                                    panel.id, type(exc).__name__)
+
+            spacing = INTERVAL_SECONDS / max(1, len(panels))
+            await asyncio.gather(asyncio.sleep(INTERVAL_SECONDS), *(
+                check(panel, n * spacing) for n, panel in enumerate(panels)
+            ))
+        except Exception:
+            log.exception("Account comparison cycle failed")
+            await asyncio.sleep(30)
+
+
+async def detail(db, panel):
+    if panel.type != PanelType.pasarguard or db.get_bind().dialect.name != "postgresql":
+        return None
+    rows = (await db.execute(text("""
+        SELECT sampled_at,started_at,previous_at,panel_users,scanned,astra_users,matched,
+               compared,resets,remote,raw,weighted,remote_delta,raw_delta
+        FROM astra_account_comparison_runs
+        WHERE panel_id=:pid AND identity_key=:identity
+          AND sampled_at>=now()-interval '48 hours'
+        ORDER BY sampled_at DESC LIMIT 110
+    """), dict(pid=panel.id, identity=identity(panel)))).mappings().all()
+    if not rows:
+        return None
+    latest = dict(rows[0])
+    return {
+        **latest,
+        "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > 2700,
+        "intervals": [dict(row) for row in rows if row["previous_at"] and row["compared"]],
+    }

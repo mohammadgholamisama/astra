@@ -616,7 +616,7 @@ export default function AnalyticsPage() {
               <section className="an-block">
                 <div className="an-block-head">
                   <h3>مصرف ساعتی — ۴۸ ساعت اخیر</h3>
-                  <span className="muted">با ضریب ساب · زمان محلی دستگاه</span>
+                  <span className="muted">با ضریب ساب · بر اساس زمان ثبت در آسترا</span>
                 </div>
                 <div className="an-bars">
                   {[...ua.hourly].sort((a, b) => b.hour_ts - a.hour_ts).map((h) => (

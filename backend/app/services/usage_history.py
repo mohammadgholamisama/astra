@@ -12,8 +12,9 @@ log = logging.getLogger(__name__)
 def install(connection):
     if connection.dialect.name != "postgresql":
         return
-    from app.services import panel_comparison
+    from app.services import panel_account_comparison, panel_comparison
     panel_comparison.install(connection)
+    panel_account_comparison.install(connection)
     run = connection.exec_driver_sql
     run("""CREATE TABLE IF NOT EXISTS astra_meter_changes (
         id bigserial PRIMARY KEY, user_id integer NOT NULL,
@@ -156,13 +157,17 @@ async def run():
 
 
 async def _worker():
-    from app.services import panel_comparison
-    comparisons = asyncio.create_task(panel_comparison.run(), name="astra-admin-comparison")
+    from app.services import panel_account_comparison, panel_comparison
+    comparisons = [
+        asyncio.create_task(panel_comparison.run(), name="astra-admin-comparison"),
+        asyncio.create_task(panel_account_comparison.run(), name="astra-account-comparison"),
+    ]
     try:
         await _drain_loop()
     finally:
-        comparisons.cancel()
-        await asyncio.gather(comparisons, return_exceptions=True)
+        for task in comparisons:
+            task.cancel()
+        await asyncio.gather(*comparisons, return_exceptions=True)
 
 
 async def _drain_loop():

@@ -1541,6 +1541,8 @@ async def prune_analytics(db: AsyncSession) -> dict[str, int]:
     if db.get_bind().dialect.name == "postgresql":
         from sqlalchemy import text
         await db.execute(text("DELETE FROM astra_admin_samples WHERE sampled_at < now() - interval '7 days'"))
+        await db.execute(text("DELETE FROM astra_account_comparison_runs WHERE sampled_at < now() - interval '7 days'"))
+        await db.execute(text("DELETE FROM astra_account_comparison_baseline WHERE sampled_at < now() - interval '7 days'"))
         for table in ("astra_raw_hours", "astra_panel_weighted_hours", "astra_meter_coverage"):
             await db.execute(text(f"DELETE FROM {table} WHERE hour_ts < :cut"), {"cut": cut_hour})
     r1 = await db.execute(delete(SubFetchEvent).where(SubFetchEvent.ts < cut_fetch))

@@ -117,13 +117,17 @@ type Overview = {
   note?: string;
 };
 
-type Pair = {
-  start: string; end: string; remote: number; raw: number; weighted: number; gap: number;
-};
-type Comparison = {
+type AdminComparison = {
   sampled_at: string; remote: number; lifetime: number; users: number | null;
-  stale: boolean; recent: Pair | null; windows: (Pair & {hours: number})[];
+  stale: boolean; windows: { hours: number; start: string; end: string; remote: number }[];
 };
+
+type AccountInterval = {
+  sampled_at: string; started_at: string; previous_at: string | null;
+  panel_users: number; scanned: number; astra_users: number; matched: number; compared: number; resets: number;
+  remote: number; raw: number; weighted: number; remote_delta: number; raw_delta: number;
+};
+type AccountComparison = AccountInterval & { stale: boolean; intervals: AccountInterval[] };
 
 function stamp(value: string) {
   return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -133,32 +137,61 @@ function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
-function PanelComparison({ data }: { data?: Comparison | null }) {
-  if (!data) return <p className="muted">نمونه‌ای از شمارندهٔ مدیر پاسارگاد در دسترس نیست.</p>;
-  const rows = [...data.windows.map(w => ({ ...w, title: toFaDigits(w.hours) + " ساعت" }))];
-  if (data.recent && !rows.some(r => r.start === data.recent?.start))
-    rows.push({ ...data.recent, hours: 0, title: "بازهٔ موجود" });
-  return <section className="meter-box">
-    <h4>تطبیق مصرف پاسارگاد و آسترا</h4>
-    <div>شمارندهٔ مدیر <b>{formatTraffic(data.remote)}</b>
-      {data.users != null && <> · {toFaDigits(data.users)} حساب</>}
-      {data.lifetime !== data.remote && <> · کل عمر {formatTraffic(data.lifetime)}</>}
-    </div>
-    <small className={data.stale ? "meter-warn" : "muted"}>{data.stale ? "نمونه قدیمی است" : "آخرین نمونه"} · {stamp(data.sampled_at)}</small>
-    {rows.length ? <div className="meter-scroll"><table>
-      <thead><tr><th>تا آخرین نمونه</th><th>پاسارگاد</th><th>آسترا خام</th><th>آسترا با ضریب</th><th>اختلاف خام</th></tr></thead>
-      <tbody>{rows.map(row => <tr key={row.hours}>
-        <td>{row.title}<small>از {stamp(row.start)}</small></td>
-        <td>{formatTraffic(row.remote)}</td><td>{formatTraffic(row.raw)}</td>
-        <td>{formatTraffic(row.weighted)}</td><td title={String(row.gap) + " B"}>{gapText(row.gap)}</td>
-      </tr>)}</tbody>
-    </table></div> : <p>برای محاسبهٔ تغییر مصرف، منتظر نمونهٔ دوم هستیم.</p>}
-    <small className="muted">رشد شمارندهٔ کل عمر مدیر با رشد خام حساب‌های ثبت‌شده در آسترا بین دو نمونه مقایسه می‌شود. حساب‌های خارج از آسترا و تأخیر همگام‌سازی می‌توانند اختلاف ایجاد کنند. بازه‌های ۱، ۲۴ و ۴۸ ساعته با ثبت نمونه‌های کافی نمایش داده می‌شوند.</small>
-  </section>;
+function PanelComparison({ admin, data }: { admin?: AdminComparison | null; data?: AccountComparison | null }) {
+  return <>
+    <section className="meter-box">
+      <h4>مقایسهٔ حساب‌های مشترک در پاسارگاد و آسترا</h4>
+      {!data ? <p className="muted">در انتظار اولین برداشت معتبر از فهرست حساب‌های پاسارگاد.</p> : <>
+        <p className={data.stale ? "meter-warn" : "muted"}>
+          {data.stale ? "نمونه قدیمی است" : "آخرین برداشت"} · {stamp(data.started_at)} تا {stamp(data.sampled_at)}
+        </p>
+        <p>
+          <b>{toFaDigits(data.matched)} حساب مشترک</b> · {toFaDigits(data.panel_users)} حساب در پاسارگاد · {toFaDigits(data.astra_users)} حساب یکتا در آسترا
+        </p>
+        {data.scanned < data.panel_users && <p className="meter-warn">پوشش برداشت پاسارگاد · {toFaDigits(data.scanned)} از {toFaDigits(data.panel_users)} حساب</p>}
+        {data.matched > 0 && <div className="meter-scroll"><table>
+          <thead><tr><th>مصرف دورهٔ جاری</th><th>پاسارگاد خام</th><th>آسترا خام</th><th>آسترا با ضریب</th><th>اختلاف خام</th></tr></thead>
+          <tbody><tr><td>حساب‌های مشترک</td><td>{formatTraffic(data.remote)}</td>
+            <td>{formatTraffic(data.raw)}</td><td>{formatTraffic(data.weighted)}</td>
+            <td>{gapText(data.remote - data.raw)}</td></tr></tbody>
+        </table></div>}
+        {data.intervals.length > 0 ? <details open>
+          <summary>تغییر مصرف بین برداشت‌ها · ۴۸ ساعت اخیر</summary>
+          <div className="meter-scroll"><table>
+            <thead><tr><th>بازهٔ برداشت</th><th>حساب‌های قابل مقایسه</th><th>رشد خام پاسارگاد</th><th>رشد خام آسترا</th><th>اختلاف خام</th></tr></thead>
+            <tbody>{data.intervals.map(row => <tr key={row.sampled_at}>
+              <td>{stamp(row.sampled_at)}<small>از {stamp(row.previous_at!)}</small></td>
+              <td>{toFaDigits(row.compared)} از {toFaDigits(row.matched)}
+                {row.resets > 0 && <small>{toFaDigits(row.resets)} حساب با کاهش شمارنده</small>}</td>
+              <td>{formatTraffic(row.remote_delta)}</td><td>{formatTraffic(row.raw_delta)}</td>
+              <td>{gapText(row.remote_delta - row.raw_delta)}</td>
+            </tr>)}</tbody>
+          </table></div>
+        </details> : <p className="muted">رشد مصرف بعد از دو برداشت معتبر نمایش داده می‌شود.</p>}
+        <small className="muted">هر بازه فقط حساب‌هایی را مقایسه می‌کند که در هر دو برداشت تطبیق داشته‌اند و شمارندهٔ آن‌ها پایین نیامده است. تأخیر همگام‌سازی می‌تواند اختلاف موقت ایجاد کند.</small>
+      </>}
+    </section>
+    {admin && <section className="meter-box">
+      <h4>کل مصرف گزارش‌شده توسط مدیر پاسارگاد</h4>
+      <p><b>{formatTraffic(admin.remote)}</b>
+        {admin.users != null && <> · {toFaDigits(admin.users)} حساب</>}
+        {admin.lifetime !== admin.remote && <> · کل عمر {formatTraffic(admin.lifetime)}</>}
+      </p>
+      <small className={admin.stale ? "meter-warn" : "muted"}>{admin.stale ? "نمونه قدیمی است" : "آخرین نمونه"} · {stamp(admin.sampled_at)}</small>
+      {admin.windows.length > 0 && <div className="meter-scroll"><table>
+        <thead><tr><th>تا آخرین نمونه</th><th>رشد شمارندهٔ مدیر</th></tr></thead>
+        <tbody>{admin.windows.map(row => <tr key={row.hours}>
+          <td>{toFaDigits(row.hours)} ساعت<small>از {stamp(row.start)}</small></td>
+          <td>{formatTraffic(row.remote)}</td>
+        </tr>)}</tbody>
+      </table></div>}
+    </section>}
+  </>;
 }
 
 type Detail = {
-  comparison?: Comparison | null;
+  comparison?: AdminComparison | null;
+  account_comparison?: AccountComparison | null;
   panel_id: number;
   name: string;
   type: string;
@@ -242,7 +275,6 @@ function BarRow({
 }
 
 type HourPoint = {
-  paired?: Pair | null;
   observed?: boolean;
   hour_ts: number;
   raw_bytes: number;
@@ -381,7 +413,6 @@ function HourlyUsageChart({
         )}
       </div>
 
-      {tip?.paired && <small>از {stamp(tip.paired.start)} تا {stamp(tip.paired.end)} · پاسارگاد {formatTraffic(tip.paired.remote)} · خام آسترا {formatTraffic(tip.paired.raw)} · {gapText(tip.paired.gap)}</small>}
       <div className="pan-chart-plot" role="group" aria-label="نمودار مصرف ساعتی">
         <div className="pan-chart-y">
           <span>{formatTraffic(max)}</span>
@@ -498,7 +529,7 @@ function PanelDetailModal({
           </article>
         </div>
 
-        {detail?.type === "pasarguard" && <PanelComparison data={detail.comparison} />}
+        {detail?.type === "pasarguard" && <PanelComparison admin={detail.comparison} data={detail.account_comparison} />}
         {detail && hasHourly && <div className="meter-box meter-scroll">
           <table>
             <thead><tr><th>ثبت آسترا</th><th>خام</th><th>با ضریب</th></tr></thead>
@@ -555,7 +586,8 @@ function PanelDetailModal({
           </div>
         ) : hasHourly ? (
           <div className="pan-modal-chart">
-            <h4>مصرف ساعتی آسترا · ۴۸ ساعت اخیر</h4>
+            <h4>مصرف ثبت‌شده در آسترا · ۴۸ ساعت اخیر</h4>
+            <small className="muted">هر ستون تغییراتی را نشان می‌دهد که آسترا در همان ساعت دریافت و ثبت کرده است.</small>
             <HourlyUsageChart points={hourly} />
           </div>
         ) : null}
@@ -898,7 +930,7 @@ export default function PanelAnalyticsPage() {
             <div className="an-block-head">
               <h3>مصرف کل پنل‌ها — ۲۴ ساعت</h3>
               <span className="muted">
-                به‌روز خودکار هر ۳ دقیقه · زمان محلی
+                بر اساس زمان ثبت در آسترا · به‌روز خودکار هر ۳ دقیقه
                 {data?.generated_at
                   ? ` · ${new Date(data.generated_at).toLocaleTimeString("fa-IR")}`
                   : ""}

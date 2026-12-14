@@ -2895,14 +2895,13 @@ async def build_panel_detail(
         or 0
     )
 
-    from app.services import panel_comparison
+    from app.services import panel_account_comparison, panel_comparison
     comparison = await panel_comparison.detail(db, panel)
     if comparison:
-        for point in hourly:
-            point["paired"] = comparison["intervals"].get(point["hour_ts"])
         comparison.pop("intervals")
     return {
         "comparison": comparison,
+        "account_comparison": await panel_account_comparison.detail(db, panel),
         "panel_id": int(panel.id),
         "name": panel.name,
         "type": getattr(panel.type, "value", panel.type),
