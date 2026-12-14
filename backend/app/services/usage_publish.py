@@ -70,7 +70,9 @@ async def publish_batch():
             return 0, changed, blocked
         users = (await db.scalars(
             select(User).where(User.id.in_(list(pending))).order_by(User.id)
-            .with_for_update(of=User, skip_locked=True)
+            # Only usage/status fields change. Do not block the collector's
+            # foreign-key checks when it queues additional rows for this user.
+            .with_for_update(of=User, skip_locked=True, key_share=True)
         )).all()
         if not users:
             return 0, changed, blocked

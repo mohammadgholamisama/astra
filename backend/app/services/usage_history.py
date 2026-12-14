@@ -125,6 +125,7 @@ SELECT count(*) FROM moved
 async def flush():
     from app.core.database import AsyncSessionLocal
     async with AsyncSessionLocal() as db:
+        await db.execute(text("SET LOCAL lock_timeout='1500ms'"))
         if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(64022670)")):
             return 0
         count = await db.scalar(text(_FLUSH))
