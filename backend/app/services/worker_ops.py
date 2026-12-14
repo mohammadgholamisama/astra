@@ -336,63 +336,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 usage_map,
                 allow_shrink=allow_shrink,
             )
-            # Bulk / cold / full_sync waves prove the panel was scanned — stamp
-            # last_sync_at on remaining live remotes so fleet freshness recovers
-            # even when most meters were unchanged (delta-only payloads).
-            # Threshold 80: cache sync-loop posts ~1200; hot probes stay small.
-            bulk_prove = (
-                full_sync
-                or mode == "cold"
-                or len(usage_map) >= 80
-            )
-            if bulk_prove:
-                try:
-                    # IMPORTANT: do NOT `from datetime import datetime` here —
-                    # that made `datetime` a function-local name and crashed
-                    # warm applies (bulk_prove=False) with UnboundLocalError,
-                    # rolling back every meter in the transaction.
-                    from datetime import timedelta
-
-                    from sqlalchemy import text
-
-                    now_ts = datetime.now(timezone.utc)
-                    cutoff = now_ts - timedelta(minutes=5)
-                    res_stamp = await db.execute(
-                        text(
-                            """
-                            UPDATE panel_accounts
-                            SET last_sync_at = :now
-                            WHERE panel_id = :pid
-                              AND status IN ('active', 'error', 'pending')
-                              AND coalesce(remote_username, '') <> ''
-                              AND (
-                                    last_sync_at IS NULL
-                                 OR last_sync_at < :cutoff
-                              )
-                            """
-                        ),
-                        {
-                            "now": now_ts,
-                            "cutoff": cutoff,
-                            "pid": int(pid),
-                        },
-                    )
-                    try:
-                        stamped = int(getattr(res_stamp, "rowcount", 0) or 0)
-                    except Exception:  # noqa: BLE001
-                        stamped = 0
-                    if stamped:
-                        logger.info(
-                            "bulk last_sync stamp panel=%s rows=%s mode=%s meters=%s",
-                            pid,
-                            stamped,
-                            mode or "-",
-                            len(usage_map),
-                        )
-                except Exception:  # noqa: BLE001
-                    logger.debug(
-                        "cold last_sync stamp soft-fail panel=%s", pid, exc_info=True
-                    )
+            # apply_usage_map_to_panel timestamps only meters in this report.
             # Instant quota flip for users whose weighted total just crossed limit.
             if dirty:
                 from app.models.user import (
@@ -453,6 +397,14 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 worker.status = "online"
                 worker.last_error = None
             await db.commit()
+        if dirty:
+            async with _REPORT_DIRTY_LOCK:
+                _REPORT_DIRTY.update(int(x) for x in dirty)
+                if len(_REPORT_DIRTY) > 2500:
+                    keep = list(_REPORT_DIRTY)[:2000]
+                    _REPORT_DIRTY.clear()
+                    _REPORT_DIRTY.update(keep)
+            _dirty_recount_wake().set()
         _LOCAL_APPLY_TS[pid] = time.monotonic()
         # Near-limit + dirty → Hot via ONE bulk session (not N opens).
         from app.services import usage_priority as uprio
@@ -514,14 +466,6 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 await kick_freeze_user(int(uid), remote_timeout=8.0, force=True)
             except Exception:  # noqa: BLE001
                 pass
-    if dirty:
-        async with _REPORT_DIRTY_LOCK:
-            _REPORT_DIRTY.update(int(x) for x in dirty)
-            if len(_REPORT_DIRTY) > 2500:
-                keep = list(_REPORT_DIRTY)[:2000]
-                _REPORT_DIRTY.clear()
-                _REPORT_DIRTY.update(keep)
-        _dirty_recount_wake().set()
     _REPORT_STATS["applied"] += 1
     wc.mark_worker_health(wid, True, "")
     async with _REPORT_LOCK:

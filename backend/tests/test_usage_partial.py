@@ -1,0 +1,52 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, patch
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from app.core.database import Base
+from app.models import Panel, PanelAccount, PanelType, User, UserStatus
+from app.models.user import PanelAccountStatus
+from app.services import orchestrator as orch
+
+
+class PartialUsageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publish_while_other_panel_stalls(self):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions() as db:
+            db.add(User(id=1, username="alice", status=UserStatus.active, used_traffic=150))
+            for pid in (1, 2):
+                db.add(Panel(id=pid, name=str(pid), type=PanelType.pasarguard,
+                             base_url="https://example.invalid"))
+                db.add(PanelAccount(id=pid, panel_id=pid, user_id=1,
+                                    remote_username="alice", status=PanelAccountStatus.active,
+                                    used_traffic=100 if pid == 1 else 50,
+                                    applied_coefficient=1))
+            await db.commit()
+        release = asyncio.Event()
+        published = asyncio.Event()
+
+        def adapter(panel):
+            async def read(*args, **kwargs):
+                if panel.id == 2:
+                    await release.wait()
+                    return orch.AdapterResult(success=False, error="timeout")
+                return orch.AdapterResult(success=True, used_traffic=250)
+            return AsyncMock(get_usage=AsyncMock(side_effect=read))
+
+        with patch("app.core.database.AsyncSessionLocal", sessions), \
+             patch("app.services.usage_priority.enqueue_user_remotes", AsyncMock()), \
+             patch.object(orch, "get_adapter", side_effect=adapter), \
+             patch("app.api.subscription.invalidate_user_feed_cache", side_effect=lambda uid: published.set()):
+            task = asyncio.create_task(orch._refresh_usage_pool_safe_inner(1, force=True))
+            try:
+                await asyncio.wait_for(published.wait(), 3)
+                async with sessions() as db:
+                    self.assertEqual((await db.get(User, 1)).used_traffic, 300)
+                    self.assertEqual((await db.get(PanelAccount, 2)).used_traffic, 50)
+            finally:
+                release.set()
+                result = await task
+            self.assertEqual(result[0], 300)

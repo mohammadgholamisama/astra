@@ -411,12 +411,8 @@ def _apply_got_to_account(
     if getattr(acc, "applied_coefficient", None) is None:
         acc.applied_coefficient = c
     before_w = int(account_weighted_usage(acc, c))
-    # Current counter × current coeff. Old anchors must not keep billing a
-    # previous (wrong) total after the panel counter is known.
     acc.used_traffic = got_i
     acc.last_remote_raw = got_i
-    acc.coeff_anchor_raw = 0
-    acc.coeff_anchor_weighted = 0
     acc.last_sync_at = now
     after_w = int(account_weighted_usage(acc, c))
     weighted_delta = after_w - before_w
@@ -693,8 +689,13 @@ async def apply_usage_map_to_panel(
                 text(
                     f"""
                     UPDATE panel_accounts AS pa
-                    SET used_traffic = v.used,
-                        last_remote_raw = v.last,
+                    SET used_traffic = GREATEST(pa.used_traffic, v.used),
+                        error_message = CASE
+                            WHEN pa.error_message = :frozen AND v.used > pa.used_traffic
+                            THEN NULL
+                            ELSE pa.error_message
+                        END,
+                        last_remote_raw = GREATEST(pa.last_remote_raw, v.last),
                         last_sync_at = :now,
                         status = CASE
                             -- Keep ASTRA_QUOTA_FROZEN sticky (do not revive error

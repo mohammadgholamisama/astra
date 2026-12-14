@@ -11149,10 +11149,10 @@ async def refresh_usage(
                         and (row.remote_username or "").strip().lower() == rem_key
                     ] or [account]
                 for tgt in group:
-                    tgt.used_traffic = got
+                    if got < int(tgt.used_traffic or 0):
+                        continue
+                    tgt.used_traffic = max(int(tgt.used_traffic or 0), got)
                     tgt.last_remote_raw = got
-                    tgt.coeff_anchor_raw = 0
-                    tgt.coeff_anchor_weighted = 0
                 panel = account.panel
                 # Never replace real share links with raw /sub refs from usage pulls.
                 # Replace when live identity (UUID) changed — stale UUID = dead ping.
@@ -11626,64 +11626,52 @@ async def _refresh_usage_pool_safe_inner(
                     return
                 await _one(aid, panel, uname, rid, aid_gid.get(int(aid)))
 
-        # Process in waves so the loop can serve /health + SSH CPU between them.
-        # admin_check: one wide wave — workers answer from meter_cache fast.
-        wave = max(1, panel_conc if not admin_check else len(pullable))
-        for i in range(0, len(pullable), wave):
-            if time.monotonic() >= t_deadline:
-                break
-            batch = pullable[i : i + wave]
-            await asyncio.gather(
-                *[_gated(item) for item in batch], return_exceptions=True
-            )
-            await asyncio.sleep(0)
-        miss = max(0, len(pullable) - len(results))
-        if miss:
-            # One more pass for the panels that did not answer. Publishing a
-            # half snapshot is what made sub/users flip between two sums.
-            t_deadline = time.monotonic() + 12.0
-            missed_items = [p for p in pullable if int(p[0]) not in results]
-            await asyncio.gather(
-                *[_gated(item) for item in missed_items],
-                return_exceptions=True,
-            )
-            miss = max(0, len(pullable) - len(results))
-        logger.info(
-            "pool-safe usage user=%s pullable=%s ok=%s miss=%s quick=%s "
-            "admin_check=%s conc=%s per_try=%.1f wall=%.0fs",
-            username,
-            len(pullable),
-            len(results),
-            miss,
-            quick,
-            admin_check,
-            panel_conc,
-            per_try,
-            wall,
-        )
-        if miss:
-            async with AsyncSessionLocal() as db:
-                row = (
-                    await db.execute(
-                        select(User.used_traffic, User.status).where(
-                            User.id == int(user_id)
-                        )
-                    )
-                ).one_or_none()
-            if row is None:
-                return (-1, False, False, "")
-            logger.info(
-                "usage snapshot incomplete user=%s miss=%s — keep published %s",
-                username,
-                miss,
-                int(row[0] or 0),
-            )
-            st = getattr(row[1], "value", row[1])
-            return (int(row[0] or 0), False, False, str(st or ""))
+        expected = {aid: (int(panel.id), name, rid, raw)
+                    for aid, panel, name, rid, raw in pullable}
+        pending = {asyncio.create_task(_gated(item)) for item in pullable}
+        published = set()
+        latest = None
+        activated = changed = False
+        try:
+            while pending:
+                left = t_deadline - time.monotonic()
+                if left <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=min(left, 1.5 if published else 0.5)
+                )
+                for task in done:
+                    if not task.cancelled() and task.exception():
+                        logger.debug("usage probe failed uid=%s", user_id)
+                fresh = results.keys() - published
+                if fresh:
+                    batch = {aid: results[aid] for aid in sorted(fresh)}
+                    latest = await _publish_usage_batch(user_id, username, batch, expected)
+                    activated |= latest[1]
+                    changed |= latest[2]
+                    published.update(fresh)
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        if latest is not None:
+            return latest[0], activated, changed, latest[3]
+    return await _publish_usage_batch(user_id, username, {}, {})
+
+
+async def _publish_usage_batch(user_id, username, results, expected):
+    """Merge completed reads with the last known meters of unavailable panels."""
+    from app.core.database import AsyncSessionLocal
 
     for attempt in range(2):
         try:
             async with AsyncSessionLocal() as db:
+                # Lock accounts before reading the total. No network I/O during merge.
+                await db.execute(
+                    select(PanelAccount.id).where(PanelAccount.user_id == user_id)
+                    .order_by(PanelAccount.id).with_for_update()
+                )
                 result = await db.execute(
                     select(User)
                     .where(User.id == int(user_id))
@@ -11711,6 +11699,13 @@ async def _refresh_usage_pool_safe_inner(
                     account = by_id.get(int(aid))
                     if account is None or int(account.id) in snapped:
                         continue
+                    pid, name, rid, previous = expected[aid]
+                    current_name = (account.remote_username or account.remote_id or user.username).strip()
+                    current_id = account.remote_id or current_name
+                    if (account.status == PanelAccountStatus.deleted
+                            or int(account.panel_id) != pid or current_name != name
+                            or str(current_id) != rid or int(account.used_traffic or 0) < previous):
+                        continue
                     got = int(res.used_traffic or 0)
                     rem_key = (account.remote_username or "").strip().lower()
                     group = (
@@ -11719,13 +11714,13 @@ async def _refresh_usage_pool_safe_inner(
                         else [account]
                     )
                     for tgt in group:
-                        if int(tgt.id) in snapped:
+                        if tgt.status == PanelAccountStatus.deleted or int(tgt.id) in snapped:
                             continue
                         snapped.add(int(tgt.id))
-                        tgt.used_traffic = got
+                        if got < int(tgt.used_traffic or 0):
+                            continue
+                        tgt.used_traffic = max(int(tgt.used_traffic or 0), got)
                         tgt.last_remote_raw = got
-                        tgt.coeff_anchor_raw = 0
-                        tgt.coeff_anchor_weighted = 0
                         tgt.last_sync_at = now
                     panel = account.panel
                     from app.adapters.http_utils import should_replace_share_links
