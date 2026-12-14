@@ -126,7 +126,14 @@ type AccountInterval = {
   panel_users: number; scanned: number; matched: number; compared: number; resets: number;
   remote: number; raw: number; remote_delta: number; raw_delta: number; catchup_bytes?: number | null;
 };
+type HourTotals = {
+  start: string; end: string; complete: boolean;
+  remote: (number | null)[]; astra: (number | null)[]; counts: number[];
+  paired_remote: number | null; paired_astra: number | null; resets: number;
+};
+
 type AccountComparison = AccountInterval & {
+  hours?: HourTotals[];
   state?: string;
   stale: boolean; intervals: AccountInterval[];
   remote_total?: number | null; remote_count?: number | null;
@@ -148,6 +155,51 @@ function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
+function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
+  const elapsed = Math.round((Date.parse(hour.end) - Date.parse(hour.start)) / 1000);
+  const duration = toFaDigits(Math.floor(elapsed / 60)) + " دقیقه و " + toFaDigits(elapsed % 60) + " ثانیه";
+  const delta = (pair: (number | null)[]) =>
+    pair[1] == null || pair[0] == null ? null : pair[1] - pair[0];
+  const remote = delta(hour.remote);
+  const astra = delta(hour.astra);
+  const display = (n: number | null) => n == null ? "ناموجود" :
+    n < 0 ? "کاهش " + formatTraffic(-n) : formatTraffic(n);
+  const [p0, p1, a0, a1] = hour.counts;
+  const bytes = (n: number | null) => n == null ? "—" : n.toLocaleString("fa-IR");
+  return <section className="meter-box">
+    {latest && <h4>{elapsed < 3000 ? "آخرین بازهٔ ثبت‌شده" : "مقایسهٔ ساعتی"} · تغییر جمع کل بدون ضریب</h4>}
+    {elapsed < 3000 && <small className="muted">برای مقایسهٔ یک‌ساعته هنوز دو نمونه با فاصلهٔ مناسب نداریم.</small>}
+    <b>از {stamp(hour.start)} تا {stamp(hour.end)}</b>
+    <div className="muted">مدت واقعی · {duration}</div>
+    <div className="pan-modal-stats pan-modal-stats-2">
+      <article><span>پاسارگاد</span><b>{display(remote)}</b></article>
+      <article><span>آسترا</span><b>{display(astra)}</b></article>
+    </div>
+    {!hour.complete ? <p className="meter-warn">برداشت ناقص است. اعداد فقط مربوط به حساب‌های خوانده‌شده‌اند.</p>
+      : remote != null && astra != null && (remote < 0 || astra < 0 ?
+        <p className="meter-warn">جمع شمارنده کاهش یافته و مصرف این بازه قابل تعیین نیست.</p> :
+        <p className="meter-result">اختلاف رشد دو جمع · {gapText(remote - astra)}</p>)}
+    {(p0 !== p1 || a0 !== a1 || hour.resets > 0) &&
+      <small className="meter-warn">تعداد حساب‌ها تغییر کرده یا شمارنده‌ای کاهش یافته است. این تغییر روی جمع کل اثر دارد.</small>}
+    <details>
+      <summary>بررسی محاسبه و تعداد حساب‌ها</summary>
+      <div className="meter-scroll"><table>
+        <thead><tr><th>مجموع بایت</th><th>شروع</th><th>پایان</th><th>تغییر</th></tr></thead>
+        <tbody>{[hour.remote, hour.astra].map((pair, i) => <tr key={i}>
+          <td>{i ? "آسترا" : "پاسارگاد"}</td>
+          <td>{bytes(pair[0])}<small>{toFaDigits(hour.counts[2*i])} حساب</small></td>
+          <td>{bytes(pair[1])}<small>{toFaDigits(hour.counts[2*i+1])} حساب</small></td>
+          <td>{bytes(delta(pair))}</td></tr>)}</tbody>
+      </table></div>
+      {hour.paired_remote != null && hour.paired_astra != null && <>
+        <p>جمع افزایش حساب‌های مشترک در هر دو برداشت متوالی</p>
+        <p>پاسارگاد {display(hour.paired_remote)} · آسترا {display(hour.paired_astra)}</p>
+        <small>هر حساب در هر مرحله یک بار شمرده شده است. موارد کاهش شمارنده کنار گذاشته شده‌اند.</small>
+      </>}
+    </details>
+  </section>;
+}
+
 function PanelComparison({ data, admin }: { data?: AccountComparison | null; admin?: AdminComparison | null }) {
   const status: Record<string, string> = {
     queued: "در صف دریافت آمار",
@@ -163,18 +215,28 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
   };
   const state = data?.state ?? "queued";
   const failed = !["ok", "queued", "reading", "disabled"].includes(state);
-  const rows = data?.intervals.slice(0, 8) ?? [];
+  const hours = data?.hours ?? [];
   const matched = data != null && data.matched > 0;
   const exact = matched && data.ahead != null && data.behind != null ? data.matched - data.ahead - data.behind : null;
   return <>
     <section className="meter-box">
-      <h4>مصرف حساب‌های مشترک</h4>
+      <h4>آخرین بررسی پنل {data?.sampled_at && stamp(data.sampled_at)}</h4>
+      {data?.stale && data.sampled_at && <span className="meter-warn">آمار قدیمی است</span>}
       {state !== "ok" && <p className={failed ? "meter-warn" : "muted"}>
         {status[state] ?? "خطای پاسارگاد " + state.replace("http_", "")}
         {failed && " تلاش مجدد خودکار است."}
       </p>}
       {!matched && data?.sampled_at && <p className="muted">از {toFaDigits(data.scanned)} حساب خوانده‌شده، حساب مشترک با هویت یکتا پیدا نشد.</p>}
-      {matched && <>
+    </section>
+    {hours.length ? <>
+      <HourReport hour={hours[0]} latest />
+      {hours.length > 1 && <details className="meter-box">
+        <summary>ساعت‌های قبل</summary>
+        {hours.slice(1).map(hour => <HourReport key={hour.end} hour={hour} latest={false} />)}
+      </details>}
+    </> : <p className="muted">برای مقایسهٔ ساعتی دو برداشت با فاصلهٔ ۵۰ تا ۷۰ دقیقه لازم است.</p>}
+    <section className="meter-box">
+      {matched && <details><summary>کل مصرف حساب‌های مشترک تا آخرین بررسی</summary>
         <p className={data.stale ? "meter-warn" : "muted"}>
           {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
         </p>
@@ -186,15 +248,9 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
           <b>{exact === data.matched ? "همهٔ حساب‌ها برابرند" : data.remote === data.raw ? "جمع برابر است، بعضی حساب‌ها اختلاف دارند" : "اختلاف خالص · " + gapText(data.remote - data.raw)}</b>
           {exact != null && <small>{toFaDigits(exact)} از {toFaDigits(data.matched)} حساب دقیقاً برابرند</small>}
         </p>
-        {data.missing_bytes != null && <dl className="meter-totals">
-          <div><dt>در همین بررسی به آسترا اضافه شد</dt><dd>{formatTraffic(data.applied_bytes ?? 0)}</dd></div>
-          <div><dt>پاسارگاد بیشتر · {toFaDigits(data.ahead ?? 0)} حساب</dt><dd>{formatTraffic(data.missing_bytes)}</dd></div>
-          {!!data.expired_bytes && <div><dt>از این مقدار، سهم حساب‌های منقضی</dt><dd>{formatTraffic(data.expired_bytes)}</dd></div>}
-          <div><dt>آسترا بیشتر · {toFaDigits(data.behind ?? 0)} حساب</dt><dd>{formatTraffic(data.excess_bytes ?? 0)}</dd></div>
-        </dl>}
         <small className="muted">از {toFaDigits(data.panel_users)} حساب پاسارگاد، {toFaDigits(data.remote_count ?? data.scanned)} حساب خوانده شد. هر حساب مشترک در چند گروه فقط یک بار محاسبه می‌شود.</small>
         <p className="muted">خواندن پاسارگاد از {stamp(data.started_at)} تا {stamp(data.sampled_at)} · اعداد آسترا مربوط به پایان بررسی‌اند.</p>
-      </>}
+      </details>}
     </section>
     {data?.sampled_at ? <details className="meter-box">
       <summary>کل پاسارگاد {data?.remote_total != null ? formatTraffic(data.remote_total) : "—"} · جزئیات جمع کل</summary>
@@ -206,25 +262,6 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
       </dl>
       {data && <small className="muted">{toFaDigits(data.remote_count ?? data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد خوانده شد. دامنهٔ این جمع‌ها می‌تواند متفاوت باشد.</small>}
     </details> : admin ? <p className="muted">شمارندهٔ مدیر پاسارگاد · {formatTraffic(admin.remote)} · مستقل از جمع حساب‌ها</p> : null}
-    {rows.length > 0 && <section className="meter-box">
-      <h4>تغییر مصرف در برداشت‌های اخیر</h4>
-      <div className="meter-scroll"><table>
-        <thead><tr><th>زمان و پوشش</th><th>افزایش پاسارگاد</th><th>افزایش آسترا</th><th>تغییر فاصلهٔ پاسارگاد از آسترا</th></tr></thead>
-        <tbody>{rows.map(row => {
-          const start = row.previous_at!;
-          const change = row.remote_delta - row.raw_delta;
-          return <tr key={row.sampled_at}>
-            <td>{stamp(row.sampled_at)}<small>از {stamp(start)} · {toFaDigits(row.compared)} حساب</small>
-              {row.resets > 0 && <small>{toFaDigits(row.resets)} حساب با کاهش شمارنده کنار گذاشته شد</small>}
-            </td>
-            <td>{formatTraffic(row.remote_delta)}</td>
-            <td>{formatTraffic(row.raw_delta)}</td>
-            <td>{change === 0 ? "بدون تغییر" : formatTraffic(Math.abs(change)) + (change > 0 ? " افزایش" : " کاهش")}</td>
-          </tr>;
-        })}</tbody>
-      </table></div>
-      <small className="muted">هر ردیف تغییر شمارنده‌های همان حساب‌ها را بین دو بررسی نشان می‌دهد. افزایش آسترا می‌تواند شامل مصرف قبلی باشد که دیر ثبت شده است.</small>
-    </section>}
   </>;
 }
 

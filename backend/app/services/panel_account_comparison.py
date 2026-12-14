@@ -365,7 +365,7 @@ async def check(panel):
     async with AsyncSessionLocal() as db:
         await db.execute(text("""
             UPDATE astra_comparison_jobs SET state=:state,
-                due_at=now()+make_interval(secs=>:delay)
+                due_at=(CASE WHEN :state='ok' THEN attempted_at ELSE now() END)+make_interval(secs=>:delay)
             WHERE panel_id=:pid AND attempted_at=:claimed
         """), dict(pid=panel.id, claimed=claimed, state=state,
                    delay=INTERVAL_SECONDS if state=="ok" else 300 if state in
@@ -405,7 +405,7 @@ async def run():
                         if job and job.identity_key==key and job.due_at>now:
                             continue
                         previous = last.sampled_at if last and last.identity_key==key else None
-                        if previous and (now-previous).total_seconds()<INTERVAL_SECONDS:
+                        if not job and previous and (now-previous).total_seconds()<INTERVAL_SECONDS:
                             continue
                         due.append((previous or datetime.min.replace(tzinfo=timezone.utc),panel))
                     for _, panel in sorted(due,key=lambda x:x[0])[:2-len(running)]:
@@ -417,6 +417,47 @@ async def run():
         for task in running.values():
             task.cancel()
         await asyncio.gather(*running.values(), return_exceptions=True)
+
+
+def hourly_totals(rows):
+    """Use actual endpoints only. Never extrapolate or bridge an outage."""
+    rows = [r for r in rows if r["remote_total"] is not None and r["astra_total"] is not None]
+    result = []
+    end = 0
+    while end < len(rows) - 1 and len(result) < 24:
+        last = rows[end]
+        candidates = []
+        for index in range(end + 1, len(rows)):
+            seconds = (last["sampled_at"] - rows[index]["sampled_at"]).total_seconds()
+            if seconds > 4200:
+                break
+            if seconds >= 3000:
+                candidates.append((abs(seconds - 3600), index))
+        if not candidates and end == 0 and index > end and (rows[end]["sampled_at"] - rows[end + 1]["sampled_at"]).total_seconds() < 3000:
+            start = end + 1
+        elif not candidates:
+            end += 1
+            continue
+        else:
+            _, start = min(candidates)
+        first = rows[start]
+        window = rows[end:start + 1]
+        complete = all(r["remote_total"] is not None and r["astra_total"] is not None
+                       and r["remote_count"] == r["panel_users"] for r in (first, last))
+        valid = all(r["previous_at"] == older["sampled_at"] and r["compared"] > 0
+                    for r, older in zip(window, window[1:]))
+        result.append(dict(
+            start=first["sampled_at"], end=last["sampled_at"],
+            remote=[first["remote_total"], last["remote_total"]],
+            astra=[first["astra_total"], last["astra_total"]],
+            counts=[first["panel_users"], last["panel_users"], first["astra_users"], last["astra_users"]],
+            complete=complete,
+            paired_remote=sum(r["remote_delta"] for r in window[:-1]) if valid else None,
+            paired_astra=sum(r["raw_delta"] for r in window[:-1]) if valid else None,
+            resets=sum(r["resets"] for r in window[:-1]),
+        ))
+        end = start
+    return result
 
 
 async def detail(db, panel):
@@ -442,7 +483,7 @@ async def detail(db, panel):
         return {"state":state,"matched":0,"intervals":[],"stale":True}
     latest = dict(rows[0])
     return {
-        **latest, "state": state,
+        **latest, "state": state, "hours": hourly_totals(rows),
         "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 300,
         "intervals": [dict(row) for row in rows if row["previous_at"] and row["compared"]],
     }
