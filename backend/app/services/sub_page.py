@@ -706,15 +706,21 @@ input#sub{{
     var p=location.pathname.replace(/\\/info\\/?$/,'');
     return p.replace(/\\/?$/,'')+'/usage';
   }}
+  var usagePending=false;
   function pollUsage(){{
-    if(document.visibilityState==='hidden') return;
-    fetch(usageUrl(),{{headers:{{'Accept':'application/json'}},credentials:'same-origin',cache:'no-store'}})
+    if(usagePending || document.visibilityState==='hidden') return;
+    usagePending=true;
+    var controller=new AbortController();
+    var timeout=setTimeout(function(){{controller.abort();}},8000);
+    fetch(usageUrl(),{{signal:controller.signal,headers:{{'Accept':'application/json'}},credentials:'same-origin',cache:'no-store'}})
       .then(function(r){{return r.ok?r.json():null;}})
       .then(paintUsage)
-      .catch(function(){{}});
+      .catch(function(){{}})
+      .finally(function(){{clearTimeout(timeout);usagePending=false;}});
   }}
   pollUsage();
-  setInterval(pollUsage,5000);
+  document.addEventListener('visibilitychange',pollUsage);
+  setInterval(pollUsage,2500);
 }})();
 </script>
 <!--/email_off-->

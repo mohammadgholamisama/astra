@@ -50,3 +50,23 @@ class PartialUsageTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 result = await task
             self.assertEqual(result[0], 300)
+
+    async def test_subscription_coalesces_overlapping_refreshes(self):
+        from app.api import subscription
+        release = asyncio.Event()
+        async def hold(uid):
+            await release.wait()
+
+        with patch.object(subscription, "_bg_usage_pull", side_effect=hold) as pull, \
+             patch.object(subscription, "_bg_usage_last", {}), \
+             patch.object(subscription, "_bg_usage_running", set()):
+            subscription._schedule_bg_usage(1)
+            await asyncio.sleep(0)
+            subscription._bg_usage_last.clear()
+            subscription._schedule_bg_usage(1)
+            await asyncio.sleep(0)
+            pull.assert_awaited_once_with(1)
+            release.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            self.assertFalse(subscription._bg_usage_running)

@@ -82,7 +82,8 @@ _bg_usage_last: dict[int, float] = {}
 # 5s single-flight so concurrent /sub Update taps coalesce (was 15s).
 _BG_USAGE_INTERVAL = 5.0
 # Parallel /sub usage pulls — keep under DB pool headroom.
-_bg_usage_sem = asyncio.Semaphore(2)
+_bg_usage_sem = asyncio.Semaphore(3)
+_bg_usage_running: set[int] = set()
 
 # Tiny in-process feed cache — VPN clients often refresh in bursts.
 # Incomplete coverage also caches (shorter TTL) so Iran-edge clients don't
@@ -570,17 +571,8 @@ async def _bg_sub_maintain(user_id: int, *, force: bool = False) -> None:
 
 
 async def _bg_usage_pull(user_id: int) -> None:
-    """Advance quota from meters after /sub — never reuse the request session.
-
-    Always opens its own ``AsyncSessionLocal`` sessions and never holds a DB
-    connection across remote HTTP (that caused InterfaceError after the pool
-    guardian / idle-in-txn timeout closed the backend).
-
-    When a Worker is healthy it owns remote meters — this task only recounts
-    ``users.used_traffic`` from ``panel_accounts`` already written by usage-report.
-    """
+    """Run a bounded live pull. The orchestrator owns the shared pull gate."""
     from app.services.orchestrator import (
-        _USAGE_PULL_GATE,
         mark_live_usage_priority,
         recount_user_usage_pool_safe,
         refresh_usage_pool_safe,
@@ -588,126 +580,114 @@ async def _bg_usage_pull(user_id: int) -> None:
     )
 
     mark_live_usage_priority(int(user_id))
-    # Let the HTTP request finish and release its session first.
-    await asyncio.sleep(0.2)
+    # Queue priority reads even when live HTTP slots are busy.
+    from app.services import usage_priority
+    try:
+        await usage_priority.enqueue_user_remotes(int(user_id), ttl=900.0)
+    except Exception:
+        logger.debug("priority enqueue failed user_id=%s", user_id, exc_info=True)
     async with _bg_usage_sem:
         try:
-            async with _USAGE_PULL_GATE:
-                st = None
-                try:
-                    async with AsyncSessionLocal() as db:
-                        row = (
-                            await db.execute(
-                                select(User.used_traffic, User.status).where(
-                                    User.id == int(user_id)
-                                )
+            st = None
+            try:
+                async with AsyncSessionLocal() as db:
+                    row = (
+                        await db.execute(
+                            select(User.used_traffic, User.status).where(
+                                User.id == int(user_id)
                             )
-                        ).one_or_none()
-                        if row is None:
-                            return
-                        st = row[1]
-                        if st not in (
-                            UserStatus.active,
-                            UserStatus.on_hold,
-                            UserStatus.limited,
-                        ):
-                            return
-                except Exception:  # noqa: BLE001
-                    return
-
-                worker_ok = False
-                try:
-                    from app.services.worker_client import any_worker_healthy
-
-                    worker_ok = bool(any_worker_healthy())
-                except Exception:  # noqa: BLE001
-                    worker_ok = False
-
-                # Worker path: enqueue priority probe, pull via worker (cache-first
-                # / live), then recount. Never recount-only — that left /sub users
-                # stuck on stale panel_accounts while remotes had real traffic.
-                if worker_ok:
-                    try:
-                        from app.services import usage_priority as uprio
-
-                        await uprio.enqueue_user_remotes(int(user_id), ttl=900.0)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    try:
-                        await asyncio.wait_for(
-                            refresh_usage_pool_safe(
-                                int(user_id), force=True, quick=True
-                            ),
-                            timeout=12.0,
                         )
-                    except asyncio.TimeoutError:
-                        try:
-                            await recount_user_usage_pool_safe(int(user_id))
-                        except Exception:  # noqa: BLE001
-                            pass
-                    except Exception as exc:  # noqa: BLE001
-                        if "connection is closed" not in str(exc).lower():
-                            logger.warning(
-                                "bg usage refresh user_id=%s: %s", user_id, exc
-                            )
-                        try:
-                            await recount_user_usage_pool_safe(int(user_id))
-                        except Exception:  # noqa: BLE001
-                            pass
-                    # Let priority-probe reports land, then recount once more.
-                    await asyncio.sleep(2.0)
+                    ).one_or_none()
+                    if row is None:
+                        return
+                    st = row[1]
+                    if st not in (
+                        UserStatus.active,
+                        UserStatus.on_hold,
+                        UserStatus.limited,
+                    ):
+                        return
+            except Exception:  # noqa: BLE001
+                return
+
+            worker_ok = False
+            try:
+                from app.services.worker_client import any_worker_healthy
+
+                worker_ok = bool(any_worker_healthy())
+            except Exception:  # noqa: BLE001
+                worker_ok = False
+
+            if worker_ok:
+                try:
+                    await asyncio.wait_for(
+                        refresh_usage_pool_safe(
+                            int(user_id), force=True, quick=True
+                        ),
+                        timeout=12.0,
+                    )
+                except asyncio.TimeoutError:
                     try:
                         await recount_user_usage_pool_safe(int(user_id))
                     except Exception:  # noqa: BLE001
                         pass
-                    # Quota flip / freeze without holding a request-tied session.
-                    if st == UserStatus.limited:
-                        try:
-                            from app.services.orchestrator import kick_freeze_user
-
-                            # Always force-cut on /sub for limited — cooldown
-                            # must never leave live remotes after اتمام حجم.
-                            await kick_freeze_user(
-                                int(user_id),
-                                remote_timeout=14.0,
-                                force=True,
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
-                    return
-
-                # No worker: light remote refresh (own sessions inside pool-safe).
-                try:
-                    after, _activated, changed, _status = await asyncio.wait_for(
-                        refresh_usage_pool_safe(
-                            int(user_id), force=True, quick=True
-                        ),
-                        timeout=16.0,
-                    )
-                except asyncio.TimeoutError:
-                    after = await recount_user_usage_pool_safe(int(user_id))
-                    changed = False
-                    logger.info(
-                        "bg usage pull timeout user_id=%s — kept recount=%s",
-                        user_id,
-                        after,
-                    )
                 except Exception as exc:  # noqa: BLE001
-                    if "connection is closed" in str(exc).lower():
-                        return
-                    logger.warning("bg usage pull user_id=%s: %s", user_id, exc)
-                    return
-                if after < 0:
-                    return
-                if changed or st == UserStatus.limited:
-                    # Fire-and-forget — opens its own sessions; never pass ours.
+                    if "connection is closed" not in str(exc).lower():
+                        logger.warning(
+                            "bg usage refresh user_id=%s: %s", user_id, exc
+                        )
                     try:
-                        asyncio.create_task(
-                            sync_modify_user_background(int(user_id)),
-                            name=f"astra-sub-sync-{int(user_id)}",
+                        await recount_user_usage_pool_safe(int(user_id))
+                    except Exception:  # noqa: BLE001
+                        pass
+                # Quota flip / freeze without holding a request-tied session.
+                if st == UserStatus.limited:
+                    try:
+                        from app.services.orchestrator import kick_freeze_user
+
+                        # Always force-cut on /sub for limited — cooldown
+                        # must never leave live remotes after اتمام حجم.
+                        await kick_freeze_user(
+                            int(user_id),
+                            remote_timeout=14.0,
+                            force=True,
                         )
                     except Exception:  # noqa: BLE001
                         pass
+                return
+
+            # No worker: light remote refresh (own sessions inside pool-safe).
+            try:
+                after, _activated, changed, _status = await asyncio.wait_for(
+                    refresh_usage_pool_safe(
+                        int(user_id), force=True, quick=True
+                    ),
+                    timeout=16.0,
+                )
+            except asyncio.TimeoutError:
+                after = await recount_user_usage_pool_safe(int(user_id))
+                changed = False
+                logger.info(
+                    "bg usage pull timeout user_id=%s — kept recount=%s",
+                    user_id,
+                    after,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if "connection is closed" in str(exc).lower():
+                    return
+                logger.warning("bg usage pull user_id=%s: %s", user_id, exc)
+                return
+            if after < 0:
+                return
+            if changed or st == UserStatus.limited:
+                # Fire-and-forget — opens its own sessions; never pass ours.
+                try:
+                    asyncio.create_task(
+                        sync_modify_user_background(int(user_id)),
+                        name=f"astra-sub-sync-{int(user_id)}",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception as exc:  # noqa: BLE001
             if "connection is closed" in str(exc).lower():
                 return
@@ -776,28 +756,8 @@ def _schedule_bg_usage(user_id: int) -> None:
         mark_sub_touch(uid)
     except Exception:  # noqa: BLE001
         pass
-    # Always push exact remotes into Worker priority-probe (cheap, deduped)
-    # so meters refresh within ~3s even when the heavier pull is debounced.
-    try:
-        from app.services import usage_priority as uprio
-
-        asyncio.create_task(
-            uprio.enqueue_user_remotes(uid, ttl=900.0),
-            name=f"astra-prio-enqueue-{uid}",
-        )
-    except Exception:  # noqa: BLE001
-        pass
     now = time.monotonic()
-    last = float(_bg_usage_last.get(uid, 0.0) or 0.0)
-    if now - last < _BG_USAGE_INTERVAL:
-        # #region agent log
-        _dbg(
-            "H3",
-            "subscription.py:_schedule_bg_usage",
-            "debounced_skip",
-            {"user_id": uid, "since": round(now - last, 2)},
-        )
-        # #endregion
+    if uid in _bg_usage_running or now - _bg_usage_last.get(uid, -_BG_USAGE_INTERVAL) < _BG_USAGE_INTERVAL:
         return
     _bg_usage_last[uid] = now
     # Cap map size
@@ -806,21 +766,10 @@ def _schedule_bg_usage(user_id: int) -> None:
         for k, ts in list(_bg_usage_last.items()):
             if ts < cutoff:
                 _bg_usage_last.pop(k, None)
-    # #region agent log
-    _dbg(
-        "H3",
-        "subscription.py:_schedule_bg_usage",
-        "scheduled",
-        {"user_id": uid},
-    )
-    # #endregion
-    try:
-        asyncio.create_task(
-            _bg_usage_pull(uid),
-            name=f"astra-sub-usage-{uid}",
-        )
-    except RuntimeError:
-        pass
+    loop = asyncio.get_running_loop()
+    _bg_usage_running.add(uid)
+    task = loop.create_task(_bg_usage_pull(uid), name=f"astra-sub-usage-{uid}")
+    task.add_done_callback(lambda _: _bg_usage_running.discard(uid))
 
 
 def _header_base64(text: str) -> str:
@@ -3052,16 +3001,11 @@ async def _serve_subscription_db(
 
 @router.get("/sub/{token}/usage")
 async def subscription_usage(token: str, db: AsyncSession = Depends(get_db)):
-    """Published usage for the HTML page (poll every few seconds).
-
-    Returns ``users.used_traffic`` only — no per-request recount. Recounting
-    here raced a half-updated meter set and flipped the number on screen.
-    A background pull publishes a new total only after every remote answers.
-    """
+    """Read the published user row and schedule one coalesced live refresh."""
     from fastapi.responses import JSONResponse
 
     try:
-        user = await load_user_by_token(db, token)
+        user = await load_user_by_token_light(db, token)
     except BaseException as exc:  # noqa: BLE001
         if _is_cancel(exc):
             raise

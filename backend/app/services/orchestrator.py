@@ -10207,6 +10207,8 @@ _LAST_LEFTOVER_FPS: dict[int, set[str]] = {}
 # Cap concurrent usage pulls so interactive /sub + admin keep DB headroom.
 # Keep well under DB_POOL_SIZE — /api/users board must stay responsive.
 # 4 is enough with Worker offload; 8 stampeded QueuePool after restart.
+# Fleet sync can include slow quota writes. Reserve pull capacity for open subs.
+_USAGE_SYNC_GATE = asyncio.Semaphore(3)
 _USAGE_PULL_GATE = asyncio.Semaphore(4)
 # Per-user 5s single-flight: concurrent /sub + admin views coalesce.
 _USAGE_FLIGHT: dict[int, asyncio.Future] = {}
@@ -10694,7 +10696,7 @@ async def refresh_users_usage_batch(
             # (2) optional remote push. Never hold a write lock across
             # panel HTTP inside sync_modify together with usage scrape.
             try:
-                async with _USAGE_PULL_GATE:
+                async with _USAGE_SYNC_GATE:
                     used, activated, changed, status_now = (
                         await refresh_usage_pool_safe(
                             uid, force=force, quick=quick
@@ -11254,7 +11256,7 @@ async def refresh_usage_pool_safe(
         existing = _USAGE_FLIGHT.get(uid)
         if existing is not None and not existing.done():
             try:
-                return await existing
+                return await asyncio.shield(existing)
             except Exception:  # noqa: BLE001
                 pass
         last_ts = float(_USAGE_FLIGHT_TS.get(uid, 0.0) or 0.0)
@@ -11282,6 +11284,13 @@ async def refresh_usage_pool_safe(
         if not fut.done():
             fut.set_result(result)
         return result
+    except asyncio.CancelledError:
+        # A timed-out owner must release any callers sharing this pull.
+        if not fut.done():
+            fut.set_result((-1, False, False, "cancelled"))
+        if _USAGE_FLIGHT.get(uid) is fut:
+            _USAGE_FLIGHT.pop(uid, None)
+        raise
     except Exception as exc:  # noqa: BLE001
         if not fut.done():
             fut.set_exception(exc)
@@ -12485,7 +12494,7 @@ async def _quota_pull_users(
         if time.monotonic() > deadline:
             return
         try:
-            async with _USAGE_PULL_GATE:
+            async with _USAGE_SYNC_GATE:
                 used, activated, changed, _st = await refresh_usage_pool_safe(
                     int(uid), force=True, quick=True
                 )
