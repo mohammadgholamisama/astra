@@ -8465,6 +8465,7 @@ async def collect_links_detailed(
         notice_rows_from_groups,
         quota_block_notices,
     )
+    from app.services.sub_links import sanitize_vpn_share_link
     from app.services.site_settings import (
         get_promo_config_texts_for_user,
         get_status_line_template,
@@ -8575,6 +8576,11 @@ async def collect_links_detailed(
     by_link: dict[str, dict] = {}
 
     def _emit(text: str, **fields: object) -> None:
+        if not include_hidden:
+            clean = sanitize_vpn_share_link(text)
+            if not clean:
+                return
+            text = clean
         # Never let loopback / placeholder share links eat the 99-cap slots
         try:
             from app.services.config_locations import extract_link_endpoint
@@ -8592,7 +8598,8 @@ async def collect_links_detailed(
             kind, cost = _kind_cost_for(gid_f, pid_f)
             fields.setdefault("order_kind", kind)
             fields.setdefault("usage_cost", cost)
-        prev = by_link.get(text)
+        link_key = text if include_hidden else text.split("#", 1)[0]
+        prev = by_link.get(link_key)
         if prev is not None:
             new_tag = str(fields.get("config_tag") or "").strip()
             if new_tag and not str(prev.get("config_tag") or "").strip():
@@ -8615,7 +8622,7 @@ async def collect_links_detailed(
             return
         seen.add(text)
         row = {"link": text, **fields}
-        by_link[text] = row
+        by_link[link_key] = row
         rows.append(row)
 
     # Only emit configs for live (panel × group) claims — not merely group membership

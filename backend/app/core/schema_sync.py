@@ -993,22 +993,6 @@ def _ensure_dashboard_perf_indexes(connection: Connection) -> list[str]:
     return created
 
 
-def _enable_full_subscription_by_default(connection: Connection) -> list[str]:
-    if connection.dialect.name != "postgresql":
-        return []
-    connection.exec_driver_sql("SELECT pg_advisory_xact_lock(64022671)")
-    default = next(
-        col["default"]
-        for col in inspect(connection).get_columns("users")
-        if col["name"] == "full_subscription"
-    )
-    if default in ("true", "'true'::boolean"):
-        return []
-    connection.exec_driver_sql("UPDATE users SET full_subscription = true WHERE NOT full_subscription")
-    connection.exec_driver_sql("ALTER TABLE users ALTER COLUMN full_subscription SET DEFAULT true")
-    return ["enable_full_subscription_by_default"]
-
-
 def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     import app.models  # noqa: F401
 
@@ -1026,7 +1010,6 @@ def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     mig4 = _migrate_group_config_hide_nullable_group_id(connection)
     mig5 = _migrate_group_config_tag_widen(connection)
     mig7 = _migrate_group_usage_cost_float(connection)
-    mig8 = _enable_full_subscription_by_default(connection)
     added_idx = _add_missing_indexes(connection)
     perf_idx = _ensure_dashboard_perf_indexes(connection)
     from app.services.usage_history import install
@@ -1034,7 +1017,7 @@ def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     return {
         "added_columns": added_cols,
         "added_indexes": added_idx + perf_idx,
-        "migrations": mig6 + mig_lrr + mig_pref + mig + mig2 + mig3 + mig4 + mig5 + mig7 + mig8,
+        "migrations": mig6 + mig_lrr + mig_pref + mig + mig2 + mig3 + mig4 + mig5 + mig7,
     }
 
 

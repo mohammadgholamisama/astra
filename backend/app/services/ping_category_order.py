@@ -273,6 +273,7 @@ def arrange_by_category_slots(
     leftover_pool_factor: int = 8,
     leftover_avoid: set[str] | frozenset[str] | None = None,
     leftover_id_of: Callable[[T], str] | None = None,
+    fill_head: bool = False,
     # Deprecated kwargs kept so old call sites don't break
     tunnel_per_cost: int | None = None,
     tunnel_budget: int | None = None,
@@ -444,6 +445,11 @@ def arrange_by_category_slots(
         )
         # Re-sort leftover after swaps; keep head order (category + injections)
         leftover.sort(key=segment_key)
+
+    if fill_head and len(head) < head_cap:
+        vacancies = head_cap - len(head)
+        head.extend(leftover[:vacancies])
+        leftover = leftover[vacancies:]
 
     # 4) leftover — from configs NOT already in the sub head (60+18+2).
     lim = max(0, int(leftover_slot))
@@ -663,4 +669,5 @@ def arrange_subscription_rows(
         leftover_pool_factor=8,
         leftover_avoid=leftover_avoid,
         leftover_id_of=_row_id,
+        fill_head=True,
     )

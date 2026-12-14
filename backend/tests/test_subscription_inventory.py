@@ -51,3 +51,22 @@ def test_valid_encoded_and_ipv6_links_are_importable():
     ):
         assert _sanitize_vpn_share_link(link) == link
     assert _sanitize_vpn_share_link("vless://test@[::1]:443") is None
+
+
+def test_normal_subscription_fills_available_slots_after_filtering():
+    links = (
+        [f"vless://test@localhost:443#{i}" for i in range(25)]
+        + [f"vless://test@proxy-{i}.example.org:443" for i in range(125)]
+    )
+    account = SimpleNamespace(
+        panel_id=1, group_id=1, status=PanelAccountStatus.active, links=links,
+        panel=SimpleNamespace(is_active=True, name="Test"),
+    )
+    user = SimpleNamespace(
+        id=1, username="test", status=UserStatus.active, full_subscription=False,
+        used_traffic=0, data_limit=0, groups=[], panel_accounts=[account],
+    )
+    links = asyncio.run(_collect_feed_links(user))
+    proxies = [link for link in links if ".example.org" in link]
+    assert len(proxies) == 100
+    assert all(_sanitize_vpn_share_link(link) == link for link in proxies)
