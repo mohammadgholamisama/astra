@@ -13,7 +13,7 @@ from app.models.panel import Panel, PanelType
 from app.services.panel_comparison import identity
 
 log = logging.getLogger(__name__)
-INTERVAL_SECONDS = 1800
+INTERVAL_SECONDS = 3600
 SCAN_TIMEOUT = 150
 
 
@@ -213,6 +213,6 @@ async def detail(db, panel):
     latest = dict(rows[0])
     return {
         **latest,
-        "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > 2700,
+        "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 900,
         "intervals": [dict(row) for row in rows if row["previous_at"] and row["compared"]],
     }

@@ -2896,11 +2896,8 @@ async def build_panel_detail(
     )
 
     from app.services import panel_account_comparison, panel_comparison
-    comparison = await panel_comparison.detail(db, panel)
-    if comparison:
-        comparison.pop("intervals")
     return {
-        "comparison": comparison,
+        "comparison": await panel_comparison.summary(db, panel),
         "account_comparison": await panel_account_comparison.detail(db, panel),
         "panel_id": int(panel.id),
         "name": panel.name,

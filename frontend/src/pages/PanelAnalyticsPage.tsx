@@ -118,75 +118,56 @@ type Overview = {
 };
 
 type AdminComparison = {
-  sampled_at: string; remote: number; lifetime: number; users: number | null;
-  stale: boolean; windows: { hours: number; start: string; end: string; remote: number }[];
+  sampled_at: string; remote: number; users: number | null; stale: boolean;
 };
 
 type AccountInterval = {
-  sampled_at: string; started_at: string; previous_at: string | null;
-  panel_users: number; scanned: number; astra_users: number; matched: number; compared: number; resets: number;
-  remote: number; raw: number; weighted: number; remote_delta: number; raw_delta: number;
+  sampled_at: string; previous_at: string | null;
+  panel_users: number; scanned: number; matched: number; compared: number; resets: number;
+  remote: number; raw: number; remote_delta: number; raw_delta: number;
 };
 type AccountComparison = AccountInterval & { stale: boolean; intervals: AccountInterval[] };
 
 function stamp(value: string) {
-  return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
-function PanelComparison({ admin, data }: { admin?: AdminComparison | null; data?: AccountComparison | null }) {
-  return <>
-    <section className="meter-box">
-      <h4>مقایسهٔ حساب‌های مشترک در پاسارگاد و آسترا</h4>
-      {!data ? <p className="muted">در انتظار اولین برداشت معتبر از فهرست حساب‌های پاسارگاد.</p> : <>
-        <p className={data.stale ? "meter-warn" : "muted"}>
-          {data.stale ? "نمونه قدیمی است" : "آخرین برداشت"} · {stamp(data.started_at)} تا {stamp(data.sampled_at)}
-        </p>
-        <p>
-          <b>{toFaDigits(data.matched)} حساب مشترک</b> · {toFaDigits(data.panel_users)} حساب در پاسارگاد · {toFaDigits(data.astra_users)} حساب یکتا در آسترا
-        </p>
-        {data.scanned < data.panel_users && <p className="meter-warn">پوشش برداشت پاسارگاد · {toFaDigits(data.scanned)} از {toFaDigits(data.panel_users)} حساب</p>}
-        {data.matched > 0 && <div className="meter-scroll"><table>
-          <thead><tr><th>مصرف دورهٔ جاری</th><th>پاسارگاد خام</th><th>آسترا خام</th><th>آسترا با ضریب</th><th>اختلاف خام</th></tr></thead>
-          <tbody><tr><td>حساب‌های مشترک</td><td>{formatTraffic(data.remote)}</td>
-            <td>{formatTraffic(data.raw)}</td><td>{formatTraffic(data.weighted)}</td>
-            <td>{gapText(data.remote - data.raw)}</td></tr></tbody>
-        </table></div>}
-        {data.intervals.length > 0 ? <details open>
-          <summary>تغییر مصرف بین برداشت‌ها · ۴۸ ساعت اخیر</summary>
-          <div className="meter-scroll"><table>
-            <thead><tr><th>بازهٔ برداشت</th><th>حساب‌های قابل مقایسه</th><th>رشد خام پاسارگاد</th><th>رشد خام آسترا</th><th>اختلاف خام</th></tr></thead>
-            <tbody>{data.intervals.map(row => <tr key={row.sampled_at}>
-              <td>{stamp(row.sampled_at)}<small>از {stamp(row.previous_at!)}</small></td>
-              <td>{toFaDigits(row.compared)} از {toFaDigits(row.matched)}
-                {row.resets > 0 && <small>{toFaDigits(row.resets)} حساب با کاهش شمارنده</small>}</td>
-              <td>{formatTraffic(row.remote_delta)}</td><td>{formatTraffic(row.raw_delta)}</td>
-              <td>{gapText(row.remote_delta - row.raw_delta)}</td>
-            </tr>)}</tbody>
-          </table></div>
-        </details> : <p className="muted">رشد مصرف بعد از دو برداشت معتبر نمایش داده می‌شود.</p>}
-        <small className="muted">هر بازه فقط حساب‌هایی را مقایسه می‌کند که در هر دو برداشت تطبیق داشته‌اند و شمارندهٔ آن‌ها پایین نیامده است. تأخیر همگام‌سازی می‌تواند اختلاف موقت ایجاد کند.</small>
-      </>}
-    </section>
-    {admin && <section className="meter-box">
-      <h4>کل مصرف گزارش‌شده توسط مدیر پاسارگاد</h4>
-      <p><b>{formatTraffic(admin.remote)}</b>
-        {admin.users != null && <> · {toFaDigits(admin.users)} حساب</>}
-        {admin.lifetime !== admin.remote && <> · کل عمر {formatTraffic(admin.lifetime)}</>}
-      </p>
-      <small className={admin.stale ? "meter-warn" : "muted"}>{admin.stale ? "نمونه قدیمی است" : "آخرین نمونه"} · {stamp(admin.sampled_at)}</small>
-      {admin.windows.length > 0 && <div className="meter-scroll"><table>
-        <thead><tr><th>تا آخرین نمونه</th><th>رشد شمارندهٔ مدیر</th></tr></thead>
-        <tbody>{admin.windows.map(row => <tr key={row.hours}>
-          <td>{toFaDigits(row.hours)} ساعت<small>از {stamp(row.start)}</small></td>
-          <td>{formatTraffic(row.remote)}</td>
-        </tr>)}</tbody>
-      </table></div>}
-    </section>}
-  </>;
+function PanelComparison({ data }: { data?: AccountComparison | null }) {
+  if (!data) return <p className="muted">در انتظار اولین برداشت حساب‌های مشترک.</p>;
+  const rows = data.intervals.slice(0, 24);
+  return <section className="meter-box">
+    <h4>مقایسهٔ حساب‌های مشترک</h4>
+    <p className={data.stale ? "meter-warn" : "muted"}>
+      {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
+      {data.scanned < data.panel_users && <> · پوشش {toFaDigits(data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد</>}
+    </p>
+    <div className="meter-scroll"><table>
+      <thead><tr><th>بازه</th><th>پاسارگاد خام</th><th>آسترا خام</th><th>اختلاف</th></tr></thead>
+      <tbody>
+        {data.matched > 0 && <tr><td><b>مصرف فعلی حساب‌های مشترک</b></td>
+          <td>{formatTraffic(data.remote)}</td><td>{formatTraffic(data.raw)}</td>
+          <td>{gapText(data.remote - data.raw)}</td></tr>}
+        {rows.map(row => {
+          const start = row.previous_at!;
+          const minutes = Math.round((Date.parse(row.sampled_at) - Date.parse(start)) / 60_000);
+          return <tr key={row.sampled_at}>
+            <td>{stamp(start)} تا {stamp(row.sampled_at)}
+              <small>{toFaDigits(minutes)} دقیقه · {toFaDigits(row.compared)} حساب{row.resets > 0 && <> · {toFaDigits(row.resets)} کاهش شمارنده</>}</small>
+            </td>
+            <td>{formatTraffic(row.remote_delta)}</td><td>{formatTraffic(row.raw_delta)}</td>
+            <td>{gapText(row.remote_delta - row.raw_delta)}</td>
+          </tr>;
+        })}
+      </tbody>
+    </table></div>
+    <small className="muted">{rows.length
+      ? "ردیف‌های زمانی افزایش مصرف بین دو برداشت را نشان می‌دهند. اختلاف می‌تواند از تأخیر همگام‌سازی باشد."
+      : "مقایسهٔ ساعتی با ثبت برداشت بعدی نمایش داده می‌شود."}</small>
+  </section>;
 }
 
 type Detail = {
@@ -483,8 +464,8 @@ function PanelDetailModal({
       0
   );
   const accounts = Number(detail?.accounts ?? panel.accounts ?? 0);
-  const lastRun = detail?.tests?.last_run ?? panel.tests?.last_run ?? null;
-  const hasTest = Boolean(lastRun && Number(lastRun.tested || 0) > 0);
+  const isPasarguard = panel.type === "pasarguard";
+  const admin = detail?.comparison;
   const hourly = [...(detail?.hourly ?? [])].sort((a, b) => b.hour_ts - a.hour_ts);
   const hasHourly = hourly.length > 0;
 
@@ -517,74 +498,30 @@ function PanelDetailModal({
         </header>
 
         <div className="pan-modal-stats pan-modal-stats-2">
+          {isPasarguard && <article>
+            <span>مصرف کل گزارش‌شدهٔ پاسارگاد</span>
+            <b>{admin ? formatTraffic(admin.remote) : "—"}</b>
+            <small>{admin
+              ? `${admin.users != null ? toFaDigits(admin.users) + " حساب · " : ""}${stamp(admin.sampled_at)}${admin.stale ? " · نمونه قدیمی" : ""}`
+              : "نمونه در دسترس نیست"}</small>
+          </article>}
           <article>
-            <span>مصرف فعلی · بدون ضریب</span>
+            <span>مصرف همین پنل در آسترا · خام</span>
             <b>{formatTraffic(current)}</b>
-            <small>جمع خام حساب‌های همین پنل در آسترا</small>
-          </article>
-          <article>
-            <span>مصرف فعلی · با ضریب</span>
-            <b>{formatTraffic(currentW)}</b>
-            <small>با احتساب ضریب گروه</small>
+            <small>{formatTraffic(currentW)} با ضریب گروه</small>
           </article>
         </div>
 
-        {detail?.type === "pasarguard" && <PanelComparison admin={detail.comparison} data={detail.account_comparison} />}
-        {detail && hasHourly && <div className="meter-box meter-scroll">
-          <table>
-            <thead><tr><th>ثبت آسترا</th><th>خام</th><th>با ضریب</th></tr></thead>
-            <tbody>
-              {(["hour","day"] as const).map(key => {
-                const item = detail.compare[key];
-                return item && <tr key={key}><td>{key === "hour" ? "این ساعت" : "امروز تا الان · تقریبی"}</td>
-                  <td>{formatTraffic(item.current)}</td><td>{item.weighted == null ? "—" : formatTraffic(item.weighted)}</td></tr>;
-              })}
-              {[24,48].map(n => {
-                const part: HourPoint[] = hourly.slice(0, n);
-                const sum = (mode: "raw" | "weighted") => part.reduce((total,h) => total + hourValue(h,mode),0);
-                const count = part.filter(h => h.observed !== false).length;
-                return <tr key={n}><td>{toFaDigits(n)} ستون اخیر {count < n && <small className="meter-warn">{toFaDigits(count)} ساعت ثبت شده</small>}</td>
-                  <td>{count ? formatTraffic(sum("raw")) : "—"}</td><td>{count ? formatTraffic(sum("weighted")) : "—"}</td></tr>;
-              })}
-            </tbody>
-          </table>
-          <small className="muted">ستون آخر از شروع ساعت تا اکنون است. ضریب ساعت‌های قدیمی برآوردی است.</small>
-        </div>}
-        {hasTest ? (
-          <div className="pan-modal-test">
-            <h4>آخرین تست پینگ</h4>
-            <div className="pan-modal-test-grid">
-              <span>
-                تست‌شده: <b>{toFaDigits(lastRun!.tested)}</b>
-              </span>
-              <span>
-                top100: <b>{toFaDigits(lastRun!.in_top100)}</b>
-              </span>
-              <span>
-                خوب: <b>{toFaDigits(lastRun!.good)}</b>
-              </span>
-              {lastRun!.avg_ping > 0 ? (
-                <span dir="ltr">
-                  پینگ: <b>{lastRun!.avg_ping.toFixed(0)} ms</b>
-                </span>
-              ) : null}
-            </div>
-            {lastRun!.ts ? (
-              <small className="muted">
-                {new Date(lastRun!.ts).toLocaleString("fa-IR")}
-              </small>
-            ) : null}
-          </div>
-        ) : null}
+        {isPasarguard && !loading && <PanelComparison data={detail?.account_comparison} />}
 
         {loading ? (
           <div className="an-fresh-loading" style={{ marginTop: 12 }}>
             <Loader2 size={18} className="configs-spin" />
             <div>
-              <b>بارگذاری نمودار…</b>
+              <b>بارگذاری آمار…</b>
             </div>
           </div>
-        ) : hasHourly ? (
+        ) : !isPasarguard && hasHourly ? (
           <div className="pan-modal-chart">
             <h4>مصرف ثبت‌شده در آسترا · ۴۸ ساعت اخیر</h4>
             <small className="muted">هر ستون تغییراتی را نشان می‌دهد که آسترا در همان ساعت دریافت و ثبت کرده است.</small>

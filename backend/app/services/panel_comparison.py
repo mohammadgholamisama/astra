@@ -89,6 +89,22 @@ async def run():
         await asyncio.sleep(90)
 
 
+async def summary(db, panel):
+    """Current administrator total, separate from account-level comparisons."""
+    if panel.type != PanelType.pasarguard or db.get_bind().dialect.name != "postgresql":
+        return None
+    row = (await db.execute(text("""
+        SELECT sampled_at, identity_key, remote_bytes AS remote, remote_users AS users, lifetime
+        FROM astra_admin_samples WHERE panel_id=:pid
+        ORDER BY sampled_at DESC LIMIT 1
+    """), {"pid": panel.id})).mappings().one_or_none()
+    if row is None or not row["identity_key"].startswith(identity(panel) + ":"):
+        return None
+    return dict(sampled_at=row["sampled_at"], remote=row["remote"], users=row["users"],
+                lifetime=row["lifetime"], windows=[],
+                stale=(datetime.now(timezone.utc)-row["sampled_at"]).total_seconds() > 300)
+
+
 async def detail(db, panel):
     if panel.type != PanelType.pasarguard or db.get_bind().dialect.name != "postgresql":
         return None
