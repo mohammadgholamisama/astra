@@ -122,14 +122,19 @@ type AdminComparison = {
 };
 
 type AccountInterval = {
-  sampled_at: string; previous_at: string | null;
+  sampled_at: string; started_at: string; previous_at: string | null;
   panel_users: number; scanned: number; matched: number; compared: number; resets: number;
   remote: number; raw: number; remote_delta: number; raw_delta: number;
 };
-type AccountComparison = AccountInterval & { stale: boolean; intervals: AccountInterval[] };
+type AccountComparison = AccountInterval & {
+  stale: boolean; intervals: AccountInterval[];
+  remote_total?: number | null; remote_count?: number | null;
+  astra_total?: number | null; astra_weighted_total?: number | null;
+  ahead?: number | null; behind?: number | null;
+};
 
 function stamp(value: string) {
-  return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function gapText(n: number) {
@@ -142,9 +147,12 @@ function PanelComparison({ data }: { data?: AccountComparison | null }) {
   return <section className="meter-box">
     <h4>مقایسهٔ حساب‌های مشترک</h4>
     <p className={data.stale ? "meter-warn" : "muted"}>
-      {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
+      {toFaDigits(data.matched)} حساب · {data.stale ? "برداشت قدیمی" : "بازهٔ برداشت"} {stamp(data.started_at)} تا {stamp(data.sampled_at)}
       {data.scanned < data.panel_users && <> · پوشش {toFaDigits(data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد</>}
     </p>
+    {data.ahead != null && data.behind != null && <p className="muted">
+      {toFaDigits(data.matched - data.ahead - data.behind)} برابر · {toFaDigits(data.ahead)} پاسارگاد جلوتر · {toFaDigits(data.behind)} آسترا جلوتر
+    </p>}
     <div className="meter-scroll"><table>
       <thead><tr><th>بازه</th><th>پاسارگاد خام</th><th>آسترا خام</th><th>اختلاف</th></tr></thead>
       <tbody>
@@ -466,6 +474,7 @@ function PanelDetailModal({
   const accounts = Number(detail?.accounts ?? panel.accounts ?? 0);
   const isPasarguard = panel.type === "pasarguard";
   const admin = detail?.comparison;
+  const audit = detail?.account_comparison;
   const hourly = [...(detail?.hourly ?? [])].sort((a, b) => b.hour_ts - a.hour_ts);
   const hasHourly = hourly.length > 0;
 
@@ -499,16 +508,18 @@ function PanelDetailModal({
 
         <div className="pan-modal-stats pan-modal-stats-2">
           {isPasarguard && <article>
-            <span>مصرف کل گزارش‌شدهٔ پاسارگاد</span>
-            <b>{admin ? formatTraffic(admin.remote) : "—"}</b>
+            <span>جمع مصرف حساب‌های خوانده‌شده در پاسارگاد</span>
+            <b>{audit?.remote_total != null ? formatTraffic(audit.remote_total) : "—"}</b>
+            {audit?.remote_count != null && <small>{toFaDigits(audit.remote_count)} از {toFaDigits(audit.panel_users)} حساب · {stamp(audit.sampled_at)}</small>}
             <small>{admin
-              ? `${admin.users != null ? toFaDigits(admin.users) + " حساب · " : ""}${stamp(admin.sampled_at)}${admin.stale ? " · نمونه قدیمی" : ""}`
-              : "نمونه در دسترس نیست"}</small>
+              ? `شمارندهٔ مستقل مدیر ${formatTraffic(admin.remote)} · ${stamp(admin.sampled_at)}${admin.stale ? " · نمونه قدیمی" : ""}`
+              : "شمارندهٔ مدیر در دسترس نیست"}</small>
           </article>}
           <article>
             <span>مصرف همین پنل در آسترا · خام</span>
-            <b>{formatTraffic(current)}</b>
-            <small>{formatTraffic(currentW)} با ضریب گروه</small>
+            <b>{formatTraffic(audit?.astra_total ?? current)}</b>
+            <small>{formatTraffic(audit?.astra_weighted_total ?? currentW)} با ضریب گروه</small>
+            {audit?.astra_total != null && <small>همان برداشت · {stamp(audit.sampled_at)}</small>}
           </article>
         </div>
 

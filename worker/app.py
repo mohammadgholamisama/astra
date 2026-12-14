@@ -40,7 +40,6 @@ _PRIORITY_TASK: asyncio.Task | None = None
 _COMMANDS_TASK: asyncio.Task | None = None
 _ASSIGN_TASK: asyncio.Task | None = None
 _HEARTBEAT_TASK: asyncio.Task | None = None
-_CACHE_SYNC_TASK: asyncio.Task | None = None
 # Separate report gates — priority hot posts must never stall warm/cold waves.
 _REPORT_SEM: asyncio.Semaphore | None = None  # hot / priority-probe
 _COLLECT_REPORT_SEM: asyncio.Semaphore | None = None  # warm + cold
@@ -675,7 +674,7 @@ async def assign_panels(body: AssignBody, _auth: None = Depends(_require_token))
 
 def _ensure_bg_tasks() -> None:
     global _COLLECT_TASK, _PRIORITY_TASK, _COMMANDS_TASK, _ASSIGN_TASK
-    global _HEARTBEAT_TASK, _CACHE_SYNC_TASK
+    global _HEARTBEAT_TASK
     if _COLLECT_TASK is None or _COLLECT_TASK.done():
         _COLLECT_TASK = asyncio.create_task(_collect_loop(), name="usage-collect")
     if _PRIORITY_TASK is None or _PRIORITY_TASK.done():
@@ -693,10 +692,6 @@ def _ensure_bg_tasks() -> None:
     if _HEARTBEAT_TASK is None or _HEARTBEAT_TASK.done():
         _HEARTBEAT_TASK = asyncio.create_task(
             _heartbeat_loop(), name="worker-heartbeat"
-        )
-    if _CACHE_SYNC_TASK is None or _CACHE_SYNC_TASK.done():
-        _CACHE_SYNC_TASK = asyncio.create_task(
-            _cache_sync_loop(), name="usage-cache-sync"
         )
 
 
@@ -1240,15 +1235,15 @@ def _delta_meters(
     *,
     force_full: bool = False,
     replace_map: bool = False,
+    replay_observed: bool = False,
 ) -> list[dict[str, int | str]]:
-    """Send ONLY changed meters — including during Cold / full-sweep waves.
+    """Send changed counters and a rotating slice of freshly observed counters.
 
     Always merge into the remembered map (warm polls are partial). Cold
     ``replace_map=True`` drops names that vanished from the remote list.
     Sqlite ``meter_cache`` survives Worker restarts so we never re-blast
     12k unchanged meters after a restart.
     """
-    _ = force_full
     # Normalize keys so warm get_usage vs cold list_users casing cannot
     # re-fire the same meter every wave.
     norm_map = _canonicalize_meter_map(
@@ -1272,29 +1267,22 @@ def _delta_meters(
         _LAST_MAP[pid] = dict(norm_map)
         _LAST_MAP_TS[pid] = time.monotonic()
         _persist_meters(pid, norm_map, replace=True)
-        if not replace_map and not force_full:
-            return []
-        wave = int(time.time() // 60)
-        seed_items = [
-            (name, used)
-            for name, used in norm_map.items()
-            if (hash(name) + wave) % 3 == 0
-        ]
         return [
             {"remote_username": str(n), "used_traffic": int(u or 0)}
-            for n, u in seed_items
+            for n, u in norm_map.items()
         ]
     items = [
         (name, used)
         for name, used in norm_map.items()
         if int(prev.get(name, -1)) != int(used)
     ]
-    if replace_map or force_full:
+    if replace_map:
         for name, old in prev.items():
             if name not in norm_map and int(old or 0) > 0:
                 items.append((name, 0))
-        # Cold/full: re-send ~33% of unchanged meters each minute so fleet
-        # last_sync_at recovers within ~3 cold cycles without a full blast.
+    if force_full or replace_map or replay_observed:
+        # Replay observations from every cold page, including checkpoint pages.
+        # Worker observation cache and Master commit are separate milestones.
         wave = int(time.time() // 60)
         for name, used in norm_map.items():
             if int(prev.get(name, -1)) != int(used):
@@ -1322,95 +1310,6 @@ def _delta_meters(
         {"remote_username": name, "used_traffic": used}
         for name, used in out.items()
     ]
-
-
-async def _cache_sync_loop() -> None:
-    """POST rotating meter slices only when the in-memory map is still fresh.
-
-    Previously this loop re-posted hours-old sqlite rows and master stamped
-    ``last_sync_at`` as "now" — hiding dead cold sweeps and blocking inflation
-    reconcile (looked fresh, meters were stale).
-    """
-    await asyncio.sleep(8)
-    rr = 0
-    while True:
-        try:
-            panels = [p for p in list(_ASSIGNED) if p.get("id")]
-            if panels:
-                # ~4 panels per tick → full fleet coverage in a few minutes.
-                n = max(3, min(6, len(panels)))
-                batch = []
-                for _ in range(n):
-                    batch.append(panels[rr % len(panels)])
-                    rr += 1
-                for p in batch:
-                    pid = int(p.get("id") or 0)
-                    if not pid:
-                        continue
-                    map_age = time.monotonic() - float(
-                        _LAST_MAP_TS.get(pid, 0.0) or 0.0
-                    )
-                    # Only prove remotes we actually refreshed recently.
-                    if map_age > 180.0 or pid not in _LAST_MAP:
-                        continue
-                    try:
-                        sent = await _post_cache_sync_touch(
-                            pid, mode="cold", limit=1200
-                        )
-                        if sent:
-                            logger.info(
-                                "cache sync-loop panel=%s sent=%s", pid, sent
-                            )
-                    except Exception:  # noqa: BLE001
-                        logger.debug(
-                            "cache sync-loop fail panel=%s", pid, exc_info=True
-                        )
-                    await asyncio.sleep(0.4)
-        except Exception:  # noqa: BLE001
-            logger.debug("cache sync-loop wave failed", exc_info=True)
-        await asyncio.sleep(45.0)
-
-
-async def _post_cache_sync_touch(
-    pid: int, *, mode: str = "warm", limit: int = 2500
-) -> int:
-    """POST a rotating meter_cache slice so master can stamp last_sync_at.
-
-    Used when live panel fetch times out / returns empty — cache still proves
-    the remotes we already know, unblocking fleet freshness recovery.
-    """
-    prev = _load_prev_meters(pid) or {}
-    if not prev:
-        return 0
-    wave = int(time.time() // 45)
-    items: list[dict[str, int | str]] = []
-    for name, used in prev.items():
-        key = str(name).strip().lower()
-        if not key:
-            continue
-        if (hash(key) + wave) % 2 != 0:
-            continue
-        items.append({"remote_username": key, "used_traffic": int(used or 0)})
-        if len(items) >= int(limit):
-            break
-    if not items:
-        # Fallback: first N keys if hash slice empty
-        for name, used in list(prev.items())[:limit]:
-            key = str(name).strip().lower()
-            if key:
-                items.append(
-                    {"remote_username": key, "used_traffic": int(used or 0)}
-                )
-    if not items:
-        return 0
-    return await _post_meter_chunks(
-        pid=pid,
-        meters=items,
-        listed=len(prev),
-        dt_ms=0,
-        full_sync=True,
-        mode=mode,
-    )
 
 
 async def _post_meter_chunks(
@@ -1624,20 +1523,6 @@ async def _collect_one(
             "cold" if cold else "warm",
             int(_COLD_OFFSET.get(pid, 0) or 0),
         )
-        # Live fetch stalled — still push cache so master last_sync_at moves.
-        try:
-            n = await _post_cache_sync_touch(
-                pid, mode="cold" if cold else "warm"
-            )
-            if n:
-                logger.info(
-                    "cache sync-touch panel=%s mode=%s sent=%s after-timeout",
-                    pid,
-                    "cold" if cold else "warm",
-                    n,
-                )
-        except Exception:  # noqa: BLE001
-            logger.debug("cache sync-touch failed panel=%s", pid, exc_info=True)
         return
 
 
@@ -1677,7 +1562,9 @@ async def _collect_one_inner(
             mode = "cold"
             # Any completed cold wave (incl. checkpoint finish) rotates
             # unchanged meters so master can refresh last_sync_at.
-            replace_map = bool(complete)
+            # A resumed scan finishing only covers the tail. It must not
+            # replace the cached meters from earlier pages of that scan.
+            replace_map = bool(complete and start_off == 0)
         else:
             tier = _TIERS.get(pid) or {}
             names = list(
@@ -1717,6 +1604,7 @@ async def _collect_one_inner(
             usage_map,
             force_full=bool(cold and cold_complete),
             replace_map=replace_map,
+            replay_observed=cold,
         )
         listed = len(usage_map)
         changed = len(meters)

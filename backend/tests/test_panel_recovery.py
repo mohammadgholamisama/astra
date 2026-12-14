@@ -80,8 +80,14 @@ class PanelRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 panel_id=1, worker_id=1, usage_map={"a": 400}, mode="cold", full_sync=True
             )
             row = worker_ops._REPORT_PENDING[1]
-            self.assertEqual(row["live_names"], {"b"})
-            self.assertEqual(row["usage_map"], {"a": 400, "b": 300})
+            self.assertEqual(row["live_names"], {"a", "b"})
+            self.assertEqual(row["usage_map"], {"a": 500, "b": 300})
+            await worker_ops.enqueue_usage_report(
+                panel_id=1, worker_id=1, usage_map={"a": 600, "c": 900},
+                mode="cold", dt_ms=350, full_sync=True,
+            )
+            self.assertEqual(row["live_names"], {"a", "b", "c"})
+            self.assertEqual(row["usage_map"], {"a": 600, "b": 300, "c": 900})
 
     def test_partial_and_recovered_readings(self):
         now = datetime.now(timezone.utc)

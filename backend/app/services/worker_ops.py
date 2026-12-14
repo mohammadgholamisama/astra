@@ -115,11 +115,17 @@ async def enqueue_usage_report(
             _REPORT_STATS["merged"] += 1
         umap: dict[str, int] = row["usage_map"]
         live_names = row.setdefault("live_names", set())
-        live_probe = mode == "hot" and not full_sync
+        # Agents report dt_ms=0 for cache replays and a measured duration for
+        # a fresh remote scan. Fresh bulk readings are authoritative too.
+        live_probe = bool(mode in ("hot", "warm", "cold") and (
+            (mode == "hot" and not full_sync) or (dt_ms or 0) > 0
+        ))
         shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
         for k, v in (usage_map or {}).items():
             name = str(k).strip()
             if not name:
+                continue
+            if not live_probe and name in live_names:
                 continue
             nv = max(0, int(v or 0))
             # Last write wins so remote resets reach high-water apply intact.
@@ -159,12 +165,12 @@ async def _usage_report_consumer() -> None:
             async with _REPORT_LOCK:
                 if not _REPORT_PENDING:
                     break
-                # Prefer priority-probe (tiny) maps, then largest bulk maps.
-                def _rank(p: int) -> tuple[int, int]:
+                # Serve probes first, then the oldest bulk panel.
+                def _rank(p: int) -> tuple[int, float]:
                     r = _REPORT_PENDING[p]
                     n = len(r.get("usage_map") or {})
                     pri = 1 if r.get("priority") or n <= 120 else 0
-                    return (pri, -n if pri else n)
+                    return (pri, -float(r["enqueued_at"]))
 
                 pid = max(_REPORT_PENDING.keys(), key=_rank)
                 row = _REPORT_PENDING.pop(pid)
@@ -177,6 +183,7 @@ async def _usage_report_consumer() -> None:
                 "allow_shrink": bool(row.get("allow_shrink")),
                 "full_sync": bool(row.get("full_sync")),
                 "mode": row.get("mode"),
+                "retries": int(row.get("retries") or 0),
                 "priority": bool(row.get("priority"))
                 or len(row.get("usage_map") or {}) <= 120,
             }
@@ -191,6 +198,15 @@ async def _usage_report_consumer() -> None:
                 logger.exception(
                     "usage-report job failed panel=%s", job.get("panel_id")
                 )
+                if job["retries"] < 3 and not job.get("committed"):
+                    async with _REPORT_LOCK:
+                        _requeue_usage_job(
+                            pid, job["worker_id"], job["usage_map"],
+                            allow_shrink=job["allow_shrink"], full_sync=job["full_sync"],
+                            mode=job["mode"], priority=job["priority"],
+                            live_names=job["live_names"], retries=job["retries"] + 1,
+                        )
+                    await asyncio.sleep(.8)
             # Let API / create breathe between heavy applies.
             await asyncio.sleep(0.35)
 
@@ -249,6 +265,7 @@ def _requeue_usage_job(
     mode: str | None = None,
     priority: bool = False,
     live_names: set[str] | None = None,
+    retries: int = 0,
 ) -> None:
     """Merge meters back into the pending coalesce map."""
     # Called under/without lock — take the async lock at call sites when needed.
@@ -277,6 +294,7 @@ def _requeue_usage_job(
     row["worker_id"] = wid
     row["allow_shrink"] = shrink
     row["full_sync"] = bool(row.get("full_sync")) or bool(full_sync)
+    row["retries"] = max(int(row.get("retries") or 0), retries)
     if mode:
         row["mode"] = str(mode)
     if priority:
@@ -313,6 +331,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 mode=mode or None,
                 priority=priority,
                 live_names=live_names,
+                retries=int(job.get("retries") or 0),
             )
         await asyncio.sleep(1.0)
         _report_wake().set()
@@ -330,6 +349,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 mode=mode or None,
                 priority=priority,
                 live_names=live_names,
+                retries=int(job.get("retries") or 0),
             )
         await asyncio.sleep(0.8)
         _report_wake().set()
@@ -414,6 +434,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 worker.status = "online"
                 worker.last_error = None
             await db.commit()
+            job["committed"] = True
         if dirty:
             async with _REPORT_DIRTY_LOCK:
                 _REPORT_DIRTY.update(int(x) for x in dirty)
@@ -1197,6 +1218,10 @@ async def apply_usage_report(
     except Exception:  # noqa: BLE001
         pass
     if not usage_map:
+        return {"dirty": 0, "listed": 0, "queued": False}
+    if report.full_sync and report.mode in ("cold", "warm") and (report.dt_ms or 0) <= 0:
+        # A cache replay can keep the worker heartbeat alive, but cannot prove
+        # the panel counters were read. Do not refresh account watermarks.
         return {"dirty": 0, "listed": 0, "queued": False}
     # High-water mark handles remote resets; never shrink accumulated raw
     # just because full_sync reported a lower remote counter.

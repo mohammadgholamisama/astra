@@ -38,6 +38,15 @@ def install(connection):
           PRIMARY KEY(panel_id, remote_id)
         )
     """)
+    connection.exec_driver_sql("""
+        ALTER TABLE astra_account_comparison_runs
+          ADD COLUMN IF NOT EXISTS remote_total bigint,
+          ADD COLUMN IF NOT EXISTS remote_count integer,
+          ADD COLUMN IF NOT EXISTS astra_total bigint,
+          ADD COLUMN IF NOT EXISTS astra_weighted_total bigint,
+          ADD COLUMN IF NOT EXISTS ahead integer,
+          ADD COLUMN IF NOT EXISTS behind integer
+    """)
 
 
 _RECORD = text("""
@@ -50,7 +59,7 @@ WITH previous AS MATERIALIZED (
 ), unique_remote AS (
     SELECT name FROM remote GROUP BY name HAVING count(*)=1
 ), accounts AS MATERIALIZED (
-    SELECT pa.id, lower(trim(pa.remote_username)) AS name, pa.user_id,
+    SELECT pa.id, lower(trim(pa.remote_username)) AS name, pa.user_id, pa.last_sync_at,
            pa.remote_id, coalesce(pa.used_traffic,0) AS raw, pa.status,
            coalesce(pa.coeff_anchor_weighted,0)
              + round(greatest(0,pa.used_traffic-coalesce(pa.coeff_anchor_raw,0))
@@ -62,7 +71,7 @@ WITH previous AS MATERIALIZED (
     SELECT name FROM accounts GROUP BY name HAVING count(DISTINCT user_id)=1
 ), matched AS MATERIALIZED (
     SELECT DISTINCT ON (r.remote_id) r.remote_id, a.user_id, r.used AS remote,
-           a.raw, a.weighted
+           a.raw, a.weighted, a.name, a.last_sync_at
     FROM remote r JOIN unique_remote ru ON ru.name=r.name
     JOIN unique_owner u ON u.name=r.name
     JOIN accounts a ON a.name=r.name
@@ -83,6 +92,13 @@ WITH previous AS MATERIALIZED (
            coalesce(sum(remote-old_remote) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS remote,
            coalesce(sum(raw-old_raw) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS raw
     FROM paired
+), to_probe AS (
+    SELECT m.name
+    FROM matched m JOIN users u ON u.id=m.user_id
+    WHERE m.remote > m.raw AND u.status IN ('active','on_hold','limited')
+      AND (m.last_sync_at IS NULL OR m.last_sync_at < :sampled - interval '5 minutes')
+    ORDER BY m.remote-m.raw DESC, m.remote_id
+    LIMIT 60
 ), save_baseline AS (
     INSERT INTO astra_account_comparison_baseline(panel_id,remote_id,user_id,sampled_at,remote,raw)
     SELECT :pid,remote_id,user_id,:sampled,remote,raw FROM matched
@@ -90,17 +106,26 @@ WITH previous AS MATERIALIZED (
         sampled_at=excluded.sampled_at,remote=excluded.remote,raw=excluded.raw
 ), totals AS (
     SELECT count(*) AS matched, coalesce(sum(remote),0) AS remote,
-           coalesce(sum(raw),0) AS raw, coalesce(sum(weighted),0) AS weighted
+           coalesce(sum(raw),0) AS raw, coalesce(sum(weighted),0) AS weighted,
+           count(*) FILTER(WHERE remote>raw) AS ahead,
+           count(*) FILTER(WHERE raw>remote) AS behind
     FROM matched
+), astra_total AS (
+    SELECT DISTINCT ON (user_id,name) raw, weighted
+    FROM accounts ORDER BY user_id,name,raw DESC,(status='active') DESC,id
 )
 INSERT INTO astra_account_comparison_runs(panel_id,sampled_at,started_at,identity_key,
-    previous_at,panel_users,scanned,astra_users,matched,compared,resets,remote,raw,weighted,remote_delta,raw_delta)
+    previous_at,panel_users,scanned,astra_users,matched,compared,resets,remote,raw,weighted,remote_delta,raw_delta,
+    remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind)
 SELECT :pid,:sampled,:started,:identity,
     (SELECT sampled_at FROM previous WHERE identity_key=:identity),
     :total,(SELECT count(*) FROM remote),(SELECT count(DISTINCT name) FROM accounts),
-    t.matched,c.compared,c.resets,t.remote,t.raw,t.weighted,c.remote,c.raw
+    t.matched,c.compared,c.resets,t.remote,t.raw,t.weighted,c.remote,c.raw,
+    (SELECT sum(used) FROM remote),(SELECT count(used) FROM remote),
+    (SELECT coalesce(sum(raw),0) FROM astra_total),(SELECT coalesce(sum(weighted),0) FROM astra_total),
+    t.ahead,t.behind
 FROM totals t CROSS JOIN changes c
-RETURNING matched,compared,resets
+RETURNING matched,compared,resets,(SELECT array_agg(name) FROM to_probe) AS probe_names
 """)
 
 
@@ -148,7 +173,6 @@ async def scan(panel):
         rows, total = await remote_accounts(adapter)
     finally:
         await adapter.close()
-    sampled = datetime.now(timezone.utc)
     async with AsyncSessionLocal() as db:
         if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(64022674,:pid)"), {"pid": panel.id}):
             return
@@ -158,12 +182,23 @@ async def scan(panel):
         # PostgreSQL estimates JSON recordsets at a fixed small row count.
         # Use set joins here so a 40k-account scan cannot become a nested loop.
         await db.execute(text("SET LOCAL enable_nestloop = off"))
+        sampled = await db.scalar(text("SELECT clock_timestamp()"))
+        worker_id = current.worker_id
         result = await db.execute(_RECORD, dict(
             pid=panel.id, rows=json.dumps(rows, separators=(",", ":")),
             started=started, sampled=sampled, identity=identity(panel), total=total,
         ))
-        matched, compared, resets = result.one()
+        matched, compared, resets, probe_names = result.one()
         await db.commit()
+    if worker_id and probe_names:
+        from app.services.usage_priority import enqueue_probe
+
+        def enqueue():
+            for name in probe_names:
+                enqueue_probe(worker_id=worker_id, panel_id=panel.id,
+                              remote_username=name, ttl=180.0, boost=True)
+
+        await asyncio.to_thread(enqueue)
         log.info("Account comparison panel=%s matched=%s compared=%s resets=%s",
                  panel.id, matched, compared, resets)
 
@@ -202,7 +237,8 @@ async def detail(db, panel):
         return None
     rows = (await db.execute(text("""
         SELECT sampled_at,started_at,previous_at,panel_users,scanned,astra_users,matched,
-               compared,resets,remote,raw,weighted,remote_delta,raw_delta
+               compared,resets,remote,raw,weighted,remote_delta,raw_delta,
+               remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind
         FROM astra_account_comparison_runs
         WHERE panel_id=:pid AND identity_key=:identity
           AND sampled_at>=now()-interval '48 hours'
