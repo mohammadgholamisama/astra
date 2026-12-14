@@ -45,7 +45,8 @@ def install(connection):
           ADD COLUMN IF NOT EXISTS astra_total bigint,
           ADD COLUMN IF NOT EXISTS astra_weighted_total bigint,
           ADD COLUMN IF NOT EXISTS ahead integer,
-          ADD COLUMN IF NOT EXISTS behind integer
+          ADD COLUMN IF NOT EXISTS behind integer,
+          ADD COLUMN IF NOT EXISTS catchup_bytes bigint
     """)
 
 
@@ -90,13 +91,22 @@ WITH previous AS MATERIALIZED (
     SELECT count(*) FILTER(WHERE remote>=old_remote AND raw>=old_raw) AS compared,
            count(*) FILTER(WHERE remote<old_remote OR raw<old_raw) AS resets,
            coalesce(sum(remote-old_remote) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS remote,
-           coalesce(sum(raw-old_raw) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS raw
+           coalesce(sum(raw-old_raw) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS raw,
+           -- Only the increase beyond new remote traffic, bounded by the
+           -- prior deficit, can be identified as catch-up by these snapshots.
+           sum(least(greatest(old_remote-old_raw,0),
+                     greatest((raw-old_raw)-(remote-old_remote),0)))
+               FILTER(WHERE remote>=old_remote AND raw>=old_raw) AS catchup
     FROM paired
 ), to_probe AS (
     SELECT m.name
     FROM matched m JOIN users u ON u.id=m.user_id
+    LEFT JOIN paired p ON p.remote_id=m.remote_id
     WHERE m.remote > m.raw AND u.status IN ('active','on_hold','limited')
-      AND (m.last_sync_at IS NULL OR m.last_sync_at < :sampled - interval '5 minutes')
+      AND (
+        m.last_sync_at IS NULL OR m.last_sync_at < :sampled - interval '5 minutes'
+        OR (p.old_remote>p.old_raw AND m.last_sync_at < :sampled - interval '1 minute')
+      )
     ORDER BY m.remote-m.raw DESC, m.remote_id
     LIMIT 60
 ), save_baseline AS (
@@ -116,14 +126,14 @@ WITH previous AS MATERIALIZED (
 )
 INSERT INTO astra_account_comparison_runs(panel_id,sampled_at,started_at,identity_key,
     previous_at,panel_users,scanned,astra_users,matched,compared,resets,remote,raw,weighted,remote_delta,raw_delta,
-    remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind)
+    remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes)
 SELECT :pid,:sampled,:started,:identity,
     (SELECT sampled_at FROM previous WHERE identity_key=:identity),
     :total,(SELECT count(*) FROM remote),(SELECT count(DISTINCT name) FROM accounts),
     t.matched,c.compared,c.resets,t.remote,t.raw,t.weighted,c.remote,c.raw,
     (SELECT sum(used) FROM remote),(SELECT count(used) FROM remote),
     (SELECT coalesce(sum(raw),0) FROM astra_total),(SELECT coalesce(sum(weighted),0) FROM astra_total),
-    t.ahead,t.behind
+    t.ahead,t.behind,c.catchup
 FROM totals t CROSS JOIN changes c
 RETURNING matched,compared,resets,(SELECT array_agg(name) FROM to_probe) AS probe_names
 """)
@@ -238,7 +248,7 @@ async def detail(db, panel):
     rows = (await db.execute(text("""
         SELECT sampled_at,started_at,previous_at,panel_users,scanned,astra_users,matched,
                compared,resets,remote,raw,weighted,remote_delta,raw_delta,
-               remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind
+               remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes
         FROM astra_account_comparison_runs
         WHERE panel_id=:pid AND identity_key=:identity
           AND sampled_at>=now()-interval '48 hours'

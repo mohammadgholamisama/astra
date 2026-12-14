@@ -124,7 +124,7 @@ type AdminComparison = {
 type AccountInterval = {
   sampled_at: string; started_at: string; previous_at: string | null;
   panel_users: number; scanned: number; matched: number; compared: number; resets: number;
-  remote: number; raw: number; remote_delta: number; raw_delta: number;
+  remote: number; raw: number; remote_delta: number; raw_delta: number; catchup_bytes?: number | null;
 };
 type AccountComparison = AccountInterval & {
   stale: boolean; intervals: AccountInterval[];
@@ -141,41 +141,59 @@ function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
-function PanelComparison({ data }: { data?: AccountComparison | null }) {
-  if (!data) return <p className="muted">در انتظار اولین برداشت حساب‌های مشترک.</p>;
-  const rows = data.intervals.slice(0, 24);
-  return <section className="meter-box">
-    <h4>مقایسهٔ حساب‌های مشترک</h4>
-    <p className={data.stale ? "meter-warn" : "muted"}>
-      {toFaDigits(data.matched)} حساب · {data.stale ? "برداشت قدیمی" : "بازهٔ برداشت"} {stamp(data.started_at)} تا {stamp(data.sampled_at)}
-      {data.scanned < data.panel_users && <> · پوشش {toFaDigits(data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد</>}
-    </p>
-    {data.ahead != null && data.behind != null && <p className="muted">
-      {toFaDigits(data.matched - data.ahead - data.behind)} برابر · {toFaDigits(data.ahead)} پاسارگاد جلوتر · {toFaDigits(data.behind)} آسترا جلوتر
-    </p>}
-    <div className="meter-scroll"><table>
-      <thead><tr><th>بازه</th><th>پاسارگاد خام</th><th>آسترا خام</th><th>اختلاف</th></tr></thead>
-      <tbody>
-        {data.matched > 0 && <tr><td><b>مصرف فعلی حساب‌های مشترک</b></td>
-          <td>{formatTraffic(data.remote)}</td><td>{formatTraffic(data.raw)}</td>
-          <td>{gapText(data.remote - data.raw)}</td></tr>}
-        {rows.map(row => {
+function PanelComparison({ data, admin }: { data?: AccountComparison | null; admin?: AdminComparison | null }) {
+  const rows = data?.intervals.slice(0, 8) ?? [];
+  const matched = data != null && data.matched > 0;
+  const exact = matched && data.ahead != null && data.behind != null ? data.matched - data.ahead - data.behind : null;
+  return <>
+    <section className="meter-box">
+      <h4>مصرف حساب‌های مشترک</h4>
+      {!matched ? <p className="muted">هنوز نمونهٔ قابل مقایسه‌ای از هر دو پنل در دسترس نیست.</p> : <>
+        <p className={data.stale ? "meter-warn" : "muted"}>
+          {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
+        </p>
+        <div className="pan-modal-stats pan-modal-stats-2">
+          <article><span>پاسارگاد</span><b>{formatTraffic(data.remote)}</b></article>
+          <article><span>آسترا · خام</span><b>{formatTraffic(data.raw)}</b></article>
+        </div>
+        <p className="meter-result">
+          <b>{exact === data.matched ? "همهٔ حساب‌ها برابرند" : data.remote === data.raw ? "جمع مصرف دو پنل برابر است" : gapText(data.remote - data.raw)}</b>
+          {exact != null && <small>{toFaDigits(exact)} از {toFaDigits(data.matched)} حساب دقیقاً برابرند</small>}
+        </p>
+      </>}
+    </section>
+    <details className="meter-box">
+      <summary>کل پاسارگاد {data?.remote_total != null ? formatTraffic(data.remote_total) : "—"} · جزئیات جمع کل</summary>
+      <dl className="meter-totals">
+        <div><dt>جمع حساب‌های خوانده‌شده در پاسارگاد</dt><dd>{data?.remote_total != null ? formatTraffic(data.remote_total) : "—"}</dd></div>
+        <div><dt>جمع حساب‌های همین پنل در آسترا · خام</dt><dd>{data?.astra_total != null ? formatTraffic(data.astra_total) : "—"}</dd></div>
+        <div><dt>جمع آسترا با ضریب</dt><dd>{data?.astra_weighted_total != null ? formatTraffic(data.astra_weighted_total) : "—"}</dd></div>
+        <div><dt>شمارندهٔ مستقل مدیر پاسارگاد</dt><dd>{admin ? formatTraffic(admin.remote) : "—"}</dd></div>
+      </dl>
+      {data && <small className="muted">{toFaDigits(data.remote_count ?? data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد خوانده شد. دامنهٔ این جمع‌ها می‌تواند متفاوت باشد.</small>}
+    </details>
+    {rows.length > 0 && <section className="meter-box">
+      <h4>تغییر مصرف در برداشت‌های اخیر</h4>
+      <div className="meter-scroll"><table>
+        <thead><tr><th>زمان و پوشش</th><th>مصرف تازهٔ پاسارگاد</th><th>ثبت آسترا پس از کسر جبران</th><th>جبران مصرف قبلی</th></tr></thead>
+        <tbody>{rows.map(row => {
           const start = row.previous_at!;
-          const minutes = Math.round((Date.parse(row.sampled_at) - Date.parse(start)) / 60_000);
+          const catchup = row.catchup_bytes;
           return <tr key={row.sampled_at}>
-            <td>{stamp(start)} تا {stamp(row.sampled_at)}
-              <small>{toFaDigits(minutes)} دقیقه · {toFaDigits(row.compared)} حساب{row.resets > 0 && <> · {toFaDigits(row.resets)} کاهش شمارنده</>}</small>
+            <td>{stamp(row.sampled_at)}<small>از {stamp(start)} · {toFaDigits(row.compared)} حساب</small>
+              {row.resets > 0 && <small>{toFaDigits(row.resets)} حساب با کاهش شمارنده کنار گذاشته شد</small>}
             </td>
-            <td>{formatTraffic(row.remote_delta)}</td><td>{formatTraffic(row.raw_delta)}</td>
-            <td>{gapText(row.remote_delta - row.raw_delta)}</td>
+            <td>{formatTraffic(row.remote_delta)}</td>
+            <td title={`کل ثبت آسترا ${formatTraffic(row.raw_delta)}`}>
+              {catchup == null ? "—" : formatTraffic(row.raw_delta - catchup)}
+            </td>
+            <td>{catchup == null ? "تفکیک نشده" : formatTraffic(catchup)}</td>
           </tr>;
-        })}
-      </tbody>
-    </table></div>
-    <small className="muted">{rows.length
-      ? "ردیف‌های زمانی افزایش مصرف بین دو برداشت را نشان می‌دهند. اختلاف می‌تواند از تأخیر همگام‌سازی باشد."
-      : "مقایسهٔ ساعتی با ثبت برداشت بعدی نمایش داده می‌شود."}</small>
-  </section>;
+        })}</tbody>
+      </table></div>
+      <small className="muted">جبران، حداقل مصرف قبلیِ قابل تشخیص در ثبت آستراست. نمونه‌های قدیمی برای این تفکیک دادهٔ کافی ندارند.</small>
+    </section>}
+  </>;
 }
 
 type Detail = {
@@ -492,7 +510,7 @@ function PanelDetailModal({
             <h3>{panel.name}</h3>
             <p className="modal-sub">
               {panel.type}
-              {accounts > 0 ? ` · ${toFaDigits(accounts)} اکانت` : ""}
+              {!isPasarguard && accounts > 0 ? ` · ${toFaDigits(accounts)} حساب` : ""}
               {!panel.is_active ? " · خاموش" : ""}
             </p>
           </div>
@@ -506,24 +524,14 @@ function PanelDetailModal({
           </button>
         </header>
 
-        <div className="pan-modal-stats pan-modal-stats-2">
-          {isPasarguard && <article>
-            <span>جمع مصرف حساب‌های خوانده‌شده در پاسارگاد</span>
-            <b>{audit?.remote_total != null ? formatTraffic(audit.remote_total) : "—"}</b>
-            {audit?.remote_count != null && <small>{toFaDigits(audit.remote_count)} از {toFaDigits(audit.panel_users)} حساب · {stamp(audit.sampled_at)}</small>}
-            <small>{admin
-              ? `شمارندهٔ مستقل مدیر ${formatTraffic(admin.remote)} · ${stamp(admin.sampled_at)}${admin.stale ? " · نمونه قدیمی" : ""}`
-              : "شمارندهٔ مدیر در دسترس نیست"}</small>
-          </article>}
-          <article>
-            <span>مصرف همین پنل در آسترا · خام</span>
-            <b>{formatTraffic(audit?.astra_total ?? current)}</b>
-            <small>{formatTraffic(audit?.astra_weighted_total ?? currentW)} با ضریب گروه</small>
-            {audit?.astra_total != null && <small>همان برداشت · {stamp(audit.sampled_at)}</small>}
-          </article>
-        </div>
-
-        {isPasarguard && !loading && <PanelComparison data={detail?.account_comparison} />}
+        {isPasarguard ? (
+          !loading && <PanelComparison data={audit} admin={admin} />
+        ) : (
+          <div className="pan-modal-stats pan-modal-stats-2">
+            <article><span>مصرف آسترا · خام</span><b>{formatTraffic(current)}</b></article>
+            <article><span>مصرف آسترا · با ضریب</span><b>{formatTraffic(currentW)}</b></article>
+          </div>
+        )}
 
         {loading ? (
           <div className="an-fresh-loading" style={{ marginTop: 12 }}>

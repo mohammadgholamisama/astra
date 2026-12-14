@@ -7,6 +7,19 @@
   border-radius: 14px;
 }
 .meter-box h4 { margin: 0 0 6px; }
+.meter-box summary { cursor: pointer; font-weight: 650; }
+.meter-result {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px;
+  margin: 0; padding: 8px 10px; border-radius: 8px;
+  background: rgba(120,150,180,.1);
+}
+.meter-result small { color: var(--muted); }
+.meter-totals { margin: 10px 0; }
+.meter-totals > div {
+  display: flex; flex-wrap: wrap; justify-content: space-between;
+  gap: 4px 12px; padding: 4px 0; border-bottom: 1px solid rgba(120,150,180,.18);
+}
+.meter-totals dd { margin: 0; font-weight: 650; }
 .meter-scroll { overflow-x: auto; }
 .meter-scroll table { width: 100%; font-size: .83rem; border-collapse: collapse; }
 .meter-scroll th, .meter-scroll td {
