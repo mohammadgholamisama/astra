@@ -739,7 +739,7 @@ export default function UsersPage() {
   const [days, setDays] = useState("30");
   const [startOnFirstUse, setStartOnFirstUse] = useState(false);
   const [includePromoFirst, setIncludePromoFirst] = useState(true);
-  const [fullSubscription, setFullSubscription] = useState(false);
+  const [fullSubscription, setFullSubscription] = useState(true);
   const [editFullSubscription, setEditFullSubscription] = useState(false);
   const [groupIds, setGroupIds] = useState<number[]>([]);
   const [groupSearch, setGroupSearch] = useState("");
@@ -762,7 +762,7 @@ export default function UsersPage() {
   const [bulkDays, setBulkDays] = useState("30");
   const [bulkStartOnFirstUse, setBulkStartOnFirstUse] = useState(false);
   const [bulkIncludePromoFirst, setBulkIncludePromoFirst] = useState(true);
-  const [bulkFullSubscription, setBulkFullSubscription] = useState(false);
+  const [bulkFullSubscription, setBulkFullSubscription] = useState(true);
   const [bulkGroupIds, setBulkGroupIds] = useState<number[]>([]);
   const [bulkGroupSearch, setBulkGroupSearch] = useState("");
   const [bulkCatTab, setBulkCatTab] = useState<
@@ -1118,7 +1118,7 @@ export default function UsersPage() {
       setDays("30");
       setStartOnFirstUse(false);
       setIncludePromoFirst(true);
-      setFullSubscription(false);
+      setFullSubscription(true);
       setGroupIds([]);
       setGroupSearch("");
       setCreateCatTab(null);
@@ -1207,7 +1207,7 @@ export default function UsersPage() {
       setBulkDays("30");
       setBulkStartOnFirstUse(false);
       setBulkIncludePromoFirst(true);
-      setBulkFullSubscription(false);
+      setBulkFullSubscription(true);
       setBulkGroupIds([]);
       setBulkGroupSearch("");
       setBulkCatTab("all");

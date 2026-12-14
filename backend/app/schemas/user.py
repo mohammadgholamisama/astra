@@ -37,7 +37,7 @@ class UserCreate(BaseModel):
         default=True, description="اگر true، کانفیگ‌های پرومو اول ساب می‌آیند."
     )
     full_subscription: bool = Field(
-        default=False,
+        default=True,
         description=(
             "اگر true، بعد از ۱۰۰ کانفیگ مرتب‌شدهٔ استاندارد، بقیهٔ کانفیگ‌ها "
             "هم در ساب می‌آیند (بدون سقف ۱۰۰)."
@@ -185,7 +185,7 @@ class UserBulkCreate(BaseModel):
     expire: int | None = 0
     on_hold_expire_duration: int = 0
     include_promo_first: bool = True
-    full_subscription: bool = False
+    full_subscription: bool = True
     note: str | None = None
     group_ids: list[int] = Field(default_factory=list)
     category_id: int | None = None

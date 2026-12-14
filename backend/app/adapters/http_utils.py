@@ -186,6 +186,7 @@ SHARE_LINK_PREFIXES = (
     "shadowsocks://",
     "tuic://",
     "hysteria://",
+    "hysteria2://",
     "hy2://",
 )
 

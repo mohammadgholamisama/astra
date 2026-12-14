@@ -1090,8 +1090,6 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
     raw = (text or "").strip()
     if not raw:
         return None
-    if len(raw) > _MAX_VPN_SHARE_URI:
-        return None
     # Status / promo / empty-text rows — keep for apps (host is notice.invalid).
     try:
         from app.services.link_remark import is_info_placeholder_link
@@ -1102,11 +1100,7 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
             return raw
     except Exception:  # noqa: BLE001
         pass
-    if "@[" in raw or _looks_like_ipv6_host(raw):
-        return None
     low = raw.lower()
-    if "127.0.0.1" in low or "localhost" in low or "@[::1]" in low:
-        return None
     # Strip huge ``extra=`` JSON that blows URI size / breaks OkHttp parsers.
     if "extra=" in low:
         try:
@@ -1128,8 +1122,6 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
             raw = f"{main}#{frag}" if frag else main
         except Exception:  # noqa: BLE001
             return None
-        if len(raw) > _MAX_VPN_SHARE_URI:
-            return None
     # Non-standard vless encryption (must be ``none`` for almost all clients).
     if raw.lower().startswith("vless://") and "encryption=" in low:
         try:
@@ -1144,13 +1136,12 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
     # Drop clearly broken placeholder hosts that produce dead configs in clients.
     try:
         import ipaddress
-        from urllib.parse import urlsplit
+        from app.services.config_locations import extract_link_endpoint
 
-        main = raw.split("#", 1)[0]
-        parts = urlsplit(main)
-        host = (parts.hostname or "").strip().strip(".").lower()
-        if not host:
+        endpoint = extract_link_endpoint(raw)
+        if not endpoint:
             return None
+        host, _port = endpoint
         if host in {
             "info",
             "localhost",
@@ -1187,7 +1178,7 @@ def _sanitize_vpn_share_link(text: str) -> str | None:
 
 
 def _filter_emergency_link_texts(
-    raw_links: list, *, cap: int, seen: set[str] | None = None
+    raw_links: list, *, cap: int | None, seen: set[str] | None = None
 ) -> list[str]:
     """Filter raw DB link strings into a capped emergency share list."""
     from app.adapters.http_utils import is_share_link
@@ -1206,7 +1197,7 @@ def _filter_emergency_link_texts(
             continue
         seen.add(text)
         out.append(text)
-        if len(out) >= cap:
+        if cap is not None and len(out) >= cap:
             break
     return out
 
@@ -1292,10 +1283,10 @@ def _emergency_links_from_accounts(
     from app.services.ping_category_order import SUB_MAX_CONFIGS
 
     if max_n is None and bool(getattr(user, "full_subscription", False)):
-        cap = 50_000
+        cap = None
     else:
         cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
-    if cap <= 0:
+    if cap is not None and cap <= 0:
         cap = int(SUB_MAX_CONFIGS)
 
     # panel_id → first non-empty group tag (fallback when account.group_id empty)
@@ -1339,7 +1330,9 @@ def _emergency_links_from_accounts(
         if not tag and pid:
             tag = panel_tags.get(pid, "")
         chunk = _filter_emergency_link_texts(
-            list(account.links or []), cap=max(0, cap - len(tagged)), seen=seen
+            list(account.links or []),
+            cap=None if cap is None else cap - len(tagged),
+            seen=seen,
         )
         for link in chunk:
             tagged.append(
@@ -1350,7 +1343,7 @@ def _emergency_links_from_accounts(
                     "config_tag": tag,
                 }
             )
-            if len(tagged) >= cap:
+            if cap is not None and len(tagged) >= cap:
                 return _stamp_group_tags_on_links(
                     user, tagged, rank_operator=rank_operator
                 )
@@ -1373,12 +1366,12 @@ async def _sql_emergency_share_links(
 
     user_id = int(getattr(user, "id", 0) or 0)
     if max_n is None and bool(getattr(user, "full_subscription", False)):
-        cap = 50_000
+        cap = None
     else:
         cap = int(max_n if max_n is not None else SUB_MAX_CONFIGS)
-    if cap <= 0:
+    if cap is not None and cap <= 0:
         cap = int(SUB_MAX_CONFIGS)
-    fetch_n = max(cap * 4, 200)
+    fetch_n = None if cap is None else max(cap * 4, 200)
     try:
         result = await db.execute(
             text(
@@ -1422,7 +1415,7 @@ async def _sql_emergency_share_links(
                 LIMIT :lim
                 """
             ),
-            {"uid": user_id, "lim": int(fetch_n)},
+            {"uid": user_id, "lim": fetch_n},
         )
         raw_rows = result.fetchall()
     except Exception as exc:  # noqa: BLE001
@@ -1449,27 +1442,11 @@ async def _sql_emergency_share_links(
                 "config_tag": str(config_tag or "").strip(),
             }
         )
-        if len(tagged) >= cap:
+        if cap is not None and len(tagged) >= cap:
             break
     return _stamp_group_tags_on_links(
         user, tagged, rank_operator=rank_operator
     )
-
-
-def _looks_like_ipv6_host(link: str) -> bool:
-    """True when the share URL host is an IPv6 literal (with or without brackets)."""
-    raw = (link or "").strip()
-    if not raw or "://" not in raw:
-        return False
-    if "@[" in raw:
-        return True
-    try:
-        body = raw.split("://", 1)[1].split("#", 1)[0].split("?", 1)[0]
-        hostport = body.split("@", 1)[-1]
-        host = hostport.rsplit(":", 1)[0]
-        return ":" in host and "." not in host
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _feed_response(
@@ -3078,13 +3055,13 @@ async def subscription_page(
     accept = (request.headers.get("accept") or "").lower()
     wants_html = "text/html" in accept or not accept
     is_vpn_ua = any(m in ua for m in vpn_markers)
-    if is_vpn_ua and not wants_html:
+    if not _wants_html_page(request) and not wants_html:
         return RedirectResponse(
             url=f"/sub/{token}",
             status_code=302,
             headers={"cache-control": "no-store"},
         )
-    if is_vpn_ua and "text/html" not in accept and "mozilla" not in ua:
+    if is_vpn_ua and "text/html" not in accept:
         return RedirectResponse(
             url=f"/sub/{token}",
             status_code=302,

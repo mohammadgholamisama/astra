@@ -8860,6 +8860,7 @@ async def collect_links_detailed(
         pick_random_leftover,
     )
 
+    full_sub = bool(getattr(user, "full_subscription", False))
     # Probe / AstraPing (include_hidden): keep every distinct share URI so the
     # app can test/clean the full inventory. Normal clients still fingerprint-
     # collapse identical endpoints so the curated 100 feed stays clean.
@@ -8878,7 +8879,10 @@ async def collect_links_detailed(
             link = str(row.get("link") or "")
             ep = extract_link_endpoint(link)
             key: tuple | None = None
-            if ep:
+            if full_sub:
+                # The same endpoint can have multiple valid transports or credentials.
+                key = (link.split("#", 1)[0],)
+            elif ep:
                 mh = extract_link_match_host(link) or ""
                 norm = try_normalize_endpoint(ep[0], ep[1], mh)
                 if norm:
@@ -8943,7 +8947,6 @@ async def collect_links_detailed(
     #   • full_subscription → same curated 100 first, then append the rest.
     _rank_op = to_ping_operator(rank_operator) or None
     _uid = int(getattr(user, "id", 0) or 0)
-    _full_sub = bool(getattr(user, "full_subscription", False))
     _prev_leftover = frozenset()
     if _uid and not include_hidden:
         try:
@@ -8953,7 +8956,7 @@ async def collect_links_detailed(
 
     def _link_fp(row: dict) -> str:
         link = str(row.get("link") or "").strip()
-        return link.split("#", 1)[0].lower() if link else ""
+        return link.split("#", 1)[0] if link else ""
 
     inventory = list(rows)
     head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
@@ -9010,7 +9013,7 @@ async def collect_links_detailed(
                         _LAST_LEFTOVER_FPS.pop(k, None)
             except Exception:  # noqa: BLE001
                 pass
-        if _full_sub:
+        if full_sub:
             kept = {_link_fp(r) for r in curated if _link_fp(r)}
             kept_ids = {id(r) for r in curated}
 
