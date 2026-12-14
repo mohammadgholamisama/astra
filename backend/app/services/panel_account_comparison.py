@@ -3,9 +3,12 @@
 import asyncio
 import json
 import logging
+
+import httpx
 from datetime import datetime, timezone
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from app.adapters.factory import _build_local
 from app.core.database import AsyncSessionLocal
@@ -13,11 +16,18 @@ from app.models.panel import Panel, PanelType
 from app.services.panel_comparison import identity
 
 log = logging.getLogger(__name__)
-INTERVAL_SECONDS = 3600
-SCAN_TIMEOUT = 150
+INTERVAL_SECONDS = 900
+SCAN_TIMEOUT = 220
 
 
 def install(connection):
+    connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS astra_comparison_jobs (
+          panel_id integer PRIMARY KEY REFERENCES panels(id) ON DELETE CASCADE,
+          identity_key text NOT NULL, state text NOT NULL,
+          attempted_at timestamptz NOT NULL, due_at timestamptz NOT NULL
+        )
+    """)
     connection.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS astra_account_comparison_runs (
           panel_id integer REFERENCES panels(id) ON DELETE CASCADE,
@@ -146,6 +156,22 @@ RETURNING matched,compared,resets,(SELECT array_agg(name) FROM to_probe) AS prob
 """)
 
 
+async def read_page(client, headers, offset):
+    for attempt in range(3):
+        try:
+            response = await client.get("/api/users", headers=headers, timeout=12,
+                                        params={"limit": 500, "offset": offset})
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as exc:
+            if attempt == 2 or exc.response.status_code not in (502, 503, 504):
+                raise
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+        await asyncio.sleep(1 + attempt)
+
+
 async def remote_accounts(adapter):
     """Fetch pages and preserve observed coverage when the remote list moves."""
     client, headers = await adapter._authed()
@@ -153,12 +179,7 @@ async def remote_accounts(adapter):
     expected = None
     offset = 0
     for _ in range(500):
-        response = await client.get(
-            "/api/users", headers=headers, timeout=9,
-            params={"limit": 500, "offset": offset},
-        )
-        response.raise_for_status()
-        data = response.json()
+        data = await read_page(client, headers, offset)
         users = data["users"]
         total = data.get("total", data.get("total_users"))
         if total is not None:
@@ -266,6 +287,16 @@ async def scan(panel):
         rows, total = await remote_accounts(adapter)
     finally:
         await adapter.close()
+    for attempt in range(2):
+        try:
+            return await save_scan(panel, started, before, rows, total)
+        except DBAPIError as exc:
+            if attempt or getattr(exc.orig, "sqlstate", None) not in {"40P01","40001","55P03","57014"}:
+                raise
+            await asyncio.sleep(1)
+
+
+async def save_scan(panel, started, before, rows, total):
     async with AsyncSessionLocal() as db:
         if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(64022674,:pid)"), {"pid": panel.id}):
             return
@@ -275,10 +306,11 @@ async def scan(panel):
         last = await db.scalar(text("SELECT max(sampled_at) FROM astra_account_comparison_runs WHERE panel_id=:pid"), {"pid": panel.id})
         if last and last >= started:
             return
-        applied = await reconcile(db, panel.id, rows, before)
         # PostgreSQL estimates JSON recordsets at a fixed small row count.
         # Use set joins here so a 40k-account scan cannot become a nested loop.
         await db.execute(text("SET LOCAL enable_nestloop = off"))
+        await db.execute(text("SET LOCAL statement_timeout = '20s'"))
+        applied = await reconcile(db, panel.id, rows, before)
         sampled = await db.scalar(text("SELECT clock_timestamp()"))
         worker_id = current.worker_id
         result = await db.execute(_RECORD, dict(
@@ -300,37 +332,91 @@ async def scan(panel):
                  panel.id, matched, compared, resets)
 
 
+async def check(panel):
+    params = dict(pid=panel.id, key=identity(panel), lease=SCAN_TIMEOUT + 20)
+    async with AsyncSessionLocal() as db:
+        claimed = await db.scalar(text("""
+            INSERT INTO astra_comparison_jobs AS j
+            VALUES (:pid,:key,'reading',now(),now()+make_interval(secs=>:lease))
+            ON CONFLICT(panel_id) DO UPDATE SET
+                identity_key=excluded.identity_key,state='reading',
+                attempted_at=excluded.attempted_at,due_at=excluded.due_at
+            WHERE j.identity_key<>excluded.identity_key OR j.due_at<=now()
+            RETURNING attempted_at
+        """), params)
+        await db.commit()
+    if not claimed:
+        return
+    state = "ok"
+    try:
+        await asyncio.wait_for(scan(panel), timeout=SCAN_TIMEOUT)
+    except Exception as exc:
+        state = "failed"
+        if isinstance(exc, httpx.HTTPStatusError):
+            state = "http_" + str(exc.response.status_code)
+        elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+            state = "timeout"
+        elif isinstance(exc, httpx.TransportError):
+            state = "connection"
+        elif isinstance(exc, (ValueError, KeyError)):
+            state = "invalid"
+        log.warning("Account comparison unavailable panel=%s type=%s state=%s",
+                    panel.id, type(exc).__name__, state)
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("""
+            UPDATE astra_comparison_jobs SET state=:state,
+                due_at=now()+make_interval(secs=>:delay)
+            WHERE panel_id=:pid AND attempted_at=:claimed
+        """), dict(pid=panel.id, claimed=claimed, state=state,
+                   delay=INTERVAL_SECONDS if state=="ok" else 300 if state in
+                   ("http_401","http_403","http_429") else 90))
+        await db.commit()
+
+
 async def run():
-    while True:
-        try:
-            async with AsyncSessionLocal() as db:
-                panels = (await db.scalars(select(Panel).where(
-                    Panel.type == PanelType.pasarguard, Panel.is_active.is_(True)
-                ).order_by(Panel.id))).all()
-                ages = dict((await db.execute(text("""
-                    SELECT panel_id,max(sampled_at) FROM astra_account_comparison_runs GROUP BY 1
-                """))).all())
-                panels.sort(key=lambda p: ages.get(p.id, datetime.min.replace(tzinfo=timezone.utc)))
-                db.expunge_all()
-            # Stagger scans evenly. The same panel never has parallel requests.
-            slots = asyncio.Semaphore(2)
-
-            async def check(panel, delay):
-                await asyncio.sleep(delay)
-                async with slots:
-                    try:
-                        await asyncio.wait_for(scan(panel), timeout=SCAN_TIMEOUT)
-                    except Exception as exc:
-                        log.warning("Account comparison unavailable panel=%s type=%s",
-                                    panel.id, type(exc).__name__)
-
-            spacing = INTERVAL_SECONDS / max(1, len(panels))
-            await asyncio.gather(asyncio.sleep(INTERVAL_SECONDS), *(
-                check(panel, n * spacing) for n, panel in enumerate(panels)
-            ))
-        except Exception:
-            log.exception("Account comparison cycle failed")
-            await asyncio.sleep(30)
+    running = {}
+    try:
+        while True:
+            try:
+                for pid, task in list(running.items()):
+                    if task.done():
+                        del running[pid]
+                        task.result()
+                if len(running)<2:
+                    async with AsyncSessionLocal() as db:
+                        panels = (await db.scalars(select(Panel).where(
+                            Panel.type == PanelType.pasarguard, Panel.is_active.is_(True)
+                        ).order_by(Panel.id))).all()
+                        jobs = {r.panel_id:r for r in (await db.execute(text("""
+                            SELECT j.panel_id,j.identity_key,j.due_at FROM astra_comparison_jobs j
+                        """)))}
+                        latest = {r.panel_id:r for r in (await db.execute(text("""
+                            SELECT DISTINCT ON (panel_id) panel_id,identity_key,sampled_at
+                            FROM astra_account_comparison_runs ORDER BY panel_id,sampled_at DESC
+                        """)))}
+                        db.expunge_all()
+                    now = datetime.now(timezone.utc)
+                    due = []
+                    for panel in panels:
+                        if panel.id in running:
+                            continue
+                        job, last = jobs.get(panel.id), latest.get(panel.id)
+                        key = identity(panel)
+                        if job and job.identity_key==key and job.due_at>now:
+                            continue
+                        previous = last.sampled_at if last and last.identity_key==key else None
+                        if previous and (now-previous).total_seconds()<INTERVAL_SECONDS:
+                            continue
+                        due.append((previous or datetime.min.replace(tzinfo=timezone.utc),panel))
+                    for _, panel in sorted(due,key=lambda x:x[0])[:2-len(running)]:
+                        running[panel.id] = asyncio.create_task(check(panel))
+            except Exception:
+                log.exception("Account comparison cycle failed")
+            await asyncio.sleep(8)
+    finally:
+        for task in running.values():
+            task.cancel()
+        await asyncio.gather(*running.values(), return_exceptions=True)
 
 
 async def detail(db, panel):
@@ -342,14 +428,21 @@ async def detail(db, panel):
                remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes,applied_bytes,missing_bytes,excess_bytes,expired_bytes
         FROM astra_account_comparison_runs
         WHERE panel_id=:pid AND identity_key=:identity
-          AND sampled_at>=now()-interval '48 hours'
+
         ORDER BY sampled_at DESC LIMIT 110
     """), dict(pid=panel.id, identity=identity(panel)))).mappings().all()
+    state = await db.scalar(text("""
+        SELECT CASE WHEN due_at<=now() THEN 'queued' ELSE state END
+        FROM astra_comparison_jobs WHERE panel_id=:pid AND identity_key=:key
+    """), dict(pid=panel.id,key=identity(panel)))
+    if not state and rows and (datetime.now(timezone.utc)-rows[0]["sampled_at"]).total_seconds()<INTERVAL_SECONDS:
+        state = "ok"
+    state = (state or "queued") if panel.is_active else "disabled"
     if not rows:
-        return None
+        return {"state":state,"matched":0,"intervals":[],"stale":True}
     latest = dict(rows[0])
     return {
-        **latest,
-        "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 900,
+        **latest, "state": state,
+        "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 300,
         "intervals": [dict(row) for row in rows if row["previous_at"] and row["compared"]],
     }

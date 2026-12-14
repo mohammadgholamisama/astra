@@ -127,6 +127,7 @@ type AccountInterval = {
   remote: number; raw: number; remote_delta: number; raw_delta: number; catchup_bytes?: number | null;
 };
 type AccountComparison = AccountInterval & {
+  state?: string;
   stale: boolean; intervals: AccountInterval[];
   remote_total?: number | null; remote_count?: number | null;
   astra_total?: number | null; astra_weighted_total?: number | null;
@@ -148,13 +149,32 @@ function gapText(n: number) {
 }
 
 function PanelComparison({ data, admin }: { data?: AccountComparison | null; admin?: AdminComparison | null }) {
+  const status: Record<string, string> = {
+    queued: "در صف دریافت آمار",
+    reading: "در حال خواندن حساب‌های پاسارگاد…",
+    disabled: "بررسی این پنل خاموش است.",
+    connection: "ارتباط با پاسارگاد قطع شد.",
+    timeout: "زمان دریافت آمار تمام شد.",
+    invalid: "فهرست دریافتی کامل یا معتبر نبود.",
+    failed: "ذخیره یا دریافت آمار موفق نبود.",
+    http_401: "ورود به پاسارگاد ناموفق بود.",
+    http_403: "دسترسی به فهرست حساب‌ها رد شد.",
+    http_429: "پاسارگاد تعداد درخواست‌ها را محدود کرده است.",
+  };
+  const state = data?.state ?? "queued";
+  const failed = !["ok", "queued", "reading", "disabled"].includes(state);
   const rows = data?.intervals.slice(0, 8) ?? [];
   const matched = data != null && data.matched > 0;
   const exact = matched && data.ahead != null && data.behind != null ? data.matched - data.ahead - data.behind : null;
   return <>
     <section className="meter-box">
       <h4>مصرف حساب‌های مشترک</h4>
-      {!matched ? <p className="muted">هنوز نمونهٔ قابل مقایسه‌ای از هر دو پنل در دسترس نیست.</p> : <>
+      {state !== "ok" && <p className={failed ? "meter-warn" : "muted"}>
+        {status[state] ?? "خطای پاسارگاد " + state.replace("http_", "")}
+        {failed && " تلاش مجدد خودکار است."}
+      </p>}
+      {!matched && data?.sampled_at && <p className="muted">از {toFaDigits(data.scanned)} حساب خوانده‌شده، حساب مشترک با هویت یکتا پیدا نشد.</p>}
+      {matched && <>
         <p className={data.stale ? "meter-warn" : "muted"}>
           {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
         </p>
@@ -172,10 +192,11 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
           {!!data.expired_bytes && <div><dt>از این مقدار، سهم حساب‌های منقضی</dt><dd>{formatTraffic(data.expired_bytes)}</dd></div>}
           <div><dt>آسترا بیشتر · {toFaDigits(data.behind ?? 0)} حساب</dt><dd>{formatTraffic(data.excess_bytes ?? 0)}</dd></div>
         </dl>}
-        <small className="muted">خواندن پاسارگاد از {stamp(data.started_at)} تا {stamp(data.sampled_at)} · اعداد آسترا مربوط به پایان بررسی‌اند.</small>
+        <small className="muted">از {toFaDigits(data.panel_users)} حساب پاسارگاد، {toFaDigits(data.remote_count ?? data.scanned)} حساب خوانده شد. هر حساب مشترک در چند گروه فقط یک بار محاسبه می‌شود.</small>
+        <p className="muted">خواندن پاسارگاد از {stamp(data.started_at)} تا {stamp(data.sampled_at)} · اعداد آسترا مربوط به پایان بررسی‌اند.</p>
       </>}
     </section>
-    <details className="meter-box">
+    {data?.sampled_at ? <details className="meter-box">
       <summary>کل پاسارگاد {data?.remote_total != null ? formatTraffic(data.remote_total) : "—"} · جزئیات جمع کل</summary>
       <dl className="meter-totals">
         <div><dt>جمع حساب‌های خوانده‌شده در پاسارگاد</dt><dd>{data?.remote_total != null ? formatTraffic(data.remote_total) : "—"}</dd></div>
@@ -184,7 +205,7 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
         <div><dt>شمارندهٔ مستقل مدیر پاسارگاد</dt><dd>{admin ? formatTraffic(admin.remote) : "—"}</dd></div>
       </dl>
       {data && <small className="muted">{toFaDigits(data.remote_count ?? data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد خوانده شد. دامنهٔ این جمع‌ها می‌تواند متفاوت باشد.</small>}
-    </details>
+    </details> : admin ? <p className="muted">شمارندهٔ مدیر پاسارگاد · {formatTraffic(admin.remote)} · مستقل از جمع حساب‌ها</p> : null}
     {rows.length > 0 && <section className="meter-box">
       <h4>تغییر مصرف در برداشت‌های اخیر</h4>
       <div className="meter-scroll"><table>
@@ -591,7 +612,7 @@ export default function PanelAnalyticsPage() {
         timeoutMs: 12_000,
       }),
     enabled: focusId != null,
-    refetchInterval: 60_000,
+    refetchInterval: query => query.state.data?.account_comparison?.state === "reading" ? 15_000 : 60_000,
   });
 
   const liveRefresh = useMutation({

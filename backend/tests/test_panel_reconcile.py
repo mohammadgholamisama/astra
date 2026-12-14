@@ -1,12 +1,27 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
+import httpx
 
-from app.services.panel_account_comparison import reconcile
+from app.services.panel_account_comparison import reconcile, remote_accounts
 
 
 class ReconcileTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_retries_only_the_failed_page(self):
+        client = AsyncMock()
+        def page(number):
+            return httpx.Response(200, request=httpx.Request("GET", "https://example.invalid"),
+                                  json={"total": 2, "users": [{"id": number, "username": str(number),
+                                                              "used_traffic": 100}]})
+        client.get.side_effect = [page(1), httpx.RemoteProtocolError("disconnect"), page(2)]
+        adapter = SimpleNamespace(_authed=AsyncMock(return_value=(client, {})))
+        with patch("app.services.panel_account_comparison.asyncio.sleep", new_callable=AsyncMock):
+            rows, total = await remote_accounts(adapter)
+        self.assertEqual((len(rows), total), (2, 2))
+        self.assertEqual([call.kwargs["params"]["offset"] for call in client.get.await_args_list],
+                         [0, 1, 1])
+
     async def probe(self, *, key="42", name="alice", rev="10", used=120, duplicate=False):
         account = SimpleNamespace(id=7, rev=rev, uid=1, user_rev="5", username="alice",
                                   remote_username=name, remote_id=key, used_traffic=100)
