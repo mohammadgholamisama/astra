@@ -10,14 +10,16 @@ from datetime import datetime, timezone
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
+from app.adapters.base import coerce_unix_ts
 from app.adapters.factory import _build_local
 from app.core.database import AsyncSessionLocal
 from app.models.panel import Panel, PanelType
 from app.services.panel_comparison import identity
 
 log = logging.getLogger(__name__)
-INTERVAL_SECONDS = 900
+INTERVAL_SECONDS = 600
 SCAN_TIMEOUT = 220
+MAX_CONCURRENT_SCANS = 3
 
 
 def install(connection):
@@ -81,7 +83,7 @@ WITH previous AS MATERIALIZED (
     WHERE panel_id=:pid ORDER BY sampled_at DESC LIMIT 1
 ), remote AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset(CAST(:rows AS jsonb))
-        AS r(remote_id text, name text, used bigint)
+        AS r(remote_id text, name text, used bigint, online_at bigint)
 ), unique_remote AS (
     SELECT name FROM remote GROUP BY name HAVING count(*)=1
 ), accounts AS MATERIALIZED (
@@ -97,7 +99,7 @@ WITH previous AS MATERIALIZED (
     SELECT name FROM accounts GROUP BY name HAVING count(DISTINCT user_id)=1
 ), matched AS MATERIALIZED (
     SELECT DISTINCT ON (r.remote_id) r.remote_id, a.user_id, r.used AS remote,
-           a.raw, a.weighted, a.name, a.last_sync_at, u2.status AS user_status
+           a.raw, a.weighted, a.name, a.last_sync_at, r.online_at, u2.status AS user_status
     FROM remote r JOIN unique_remote ru ON ru.name=r.name
     JOIN unique_owner u ON u.name=r.name
     JOIN accounts a ON a.name=r.name JOIN users u2 ON u2.id=a.user_id
@@ -138,12 +140,17 @@ WITH previous AS MATERIALIZED (
     SELECT m.name
     FROM matched m JOIN users u ON u.id=m.user_id
     LEFT JOIN paired p ON p.remote_id=m.remote_id
-    WHERE m.remote > m.raw AND u.status IN ('active','on_hold','limited')
+    WHERE u.status IN ('active','on_hold','limited')
       AND (
-        m.last_sync_at IS NULL OR m.last_sync_at < :sampled - interval '5 minutes'
-        OR (p.old_remote>p.old_raw AND m.last_sync_at < :sampled - interval '1 minute')
+        m.online_at BETWEEN extract(epoch FROM CAST(:sampled AS timestamptz))-120
+                        AND extract(epoch FROM CAST(:sampled AS timestamptz))+5
+        OR (m.remote > m.raw AND (
+            m.last_sync_at IS NULL OR m.last_sync_at < :sampled - interval '5 minutes'
+            OR (p.old_remote>p.old_raw AND m.last_sync_at < :sampled - interval '1 minute')
+        ))
       )
-    ORDER BY m.remote-m.raw DESC, m.remote_id
+    ORDER BY coalesce(m.online_at >= extract(epoch FROM CAST(:sampled AS timestamptz))-120,false) DESC,
+             m.remote-m.raw DESC, m.remote_id
     LIMIT 60
 ), save_baseline AS (
     INSERT INTO astra_account_comparison_baseline(panel_id,remote_id,user_id,sampled_at,remote,raw)
@@ -216,7 +223,9 @@ async def remote_accounts(adapter):
                 # The identity changed between pages. Skip either meter.
                 name, used = "", None
             used = int(used) if used is not None else -1
-            accounts[remote_id] = dict(remote_id=remote_id, name=name, used=used if used >= 0 else None)
+            online_at = coerce_unix_ts(user.get("online_at") or user.get("last_online_at"))
+            accounts[remote_id] = dict(remote_id=remote_id, name=name,
+                                       used=used if used >= 0 else None, online_at=online_at)
         if not users or (expected is not None and offset >= expected):
             reported = max(len(accounts), expected or 0)
             if len(accounts) < reported * .95:
@@ -404,7 +413,7 @@ async def run():
                     if task.done():
                         del running[pid]
                         task.result()
-                if len(running)<2:
+                if len(running) < MAX_CONCURRENT_SCANS:
                     async with AsyncSessionLocal() as db:
                         panels = (await db.scalars(select(Panel).where(
                             Panel.type == PanelType.pasarguard, Panel.is_active.is_(True)
@@ -430,7 +439,7 @@ async def run():
                         if not job and previous and (now-previous).total_seconds()<INTERVAL_SECONDS:
                             continue
                         due.append((previous or datetime.min.replace(tzinfo=timezone.utc),panel))
-                    for _, panel in sorted(due,key=lambda x:x[0])[:2-len(running)]:
+                    for _, panel in sorted(due,key=lambda x:x[0])[:MAX_CONCURRENT_SCANS - len(running)]:
                         running[panel.id] = asyncio.create_task(check(panel))
             except Exception:
                 log.exception("Account comparison cycle failed")

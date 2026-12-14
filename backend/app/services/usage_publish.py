@@ -62,17 +62,18 @@ async def publish_batch():
         await db.execute(text("SET LOCAL lock_timeout='900ms'"))
         if not await db.scalar(text("SELECT pg_try_advisory_xact_lock(64022677)")):
             return 0, changed, blocked
+        # Apply the batch limit after skipping locked users, so a busy head
+        # of the queue cannot starve independent accounts.
         pending = dict((await db.execute(text("""
-            SELECT user_id,revision FROM astra_usage_publish_pending
-            ORDER BY queued_at,user_id LIMIT :lim
+            SELECT q.user_id,q.revision FROM astra_usage_publish_pending q
+            JOIN users u ON u.id=q.user_id
+            ORDER BY q.queued_at,q.user_id LIMIT :lim
+            FOR NO KEY UPDATE OF u SKIP LOCKED
         """), {"lim": _BATCH})).all())
         if not pending:
             return 0, changed, blocked
         users = (await db.scalars(
             select(User).where(User.id.in_(list(pending))).order_by(User.id)
-            # Only usage/status fields change. Do not block the collector's
-            # foreign-key checks when it queues additional rows for this user.
-            .with_for_update(of=User, skip_locked=True, key_share=True)
         )).all()
         if not users:
             return 0, changed, blocked

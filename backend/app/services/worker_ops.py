@@ -123,7 +123,7 @@ async def enqueue_usage_report(
         ))
         shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
         for k, v in (usage_map or {}).items():
-            name = str(k).strip()
+            name = str(k).strip().lower()
             if not name:
                 continue
             if not live_probe and name in live_names:
@@ -283,13 +283,14 @@ def _requeue_usage_job(
     confirmed = row.setdefault("live_names", set())
     shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
     for k, v in usage_map.items():
-        name = str(k)
+        name = str(k).strip().lower()
         nv = max(0, int(v or 0))
         # A newly queued reading supersedes this deferred job.
-        if name in umap:
+        is_live = bool(live_names and name in live_names)
+        if name in umap and (not is_live or name in confirmed):
             continue
         umap[name] = nv
-        if live_names and name in live_names:
+        if is_live:
             confirmed.add(name)
     row["usage_map"] = umap
     row["worker_id"] = wid

@@ -73,6 +73,7 @@ type Overview = {
   show_online?: boolean;
   online: {
     available?: boolean;
+    source?: string;
     total_online: number;
     panel_online_total: number;
     operators: Record<string, { count: number; label: string }>;
@@ -179,7 +180,6 @@ function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
         <article><span>آسترا · پس از کسر ثبت دیرهنگام</span><b>{display(adjusted)}</b></article>
       </div>
       <p className="meter-result">اختلاف برآوردی بازه · {gapText(hour.paired_remote! - adjusted!)}</p>
-      <small className="muted">از {display(hour.paired_astra)} ثبت آسترا، حداقل {display(hour.catchup)} مربوط به مصرف عقب‌مانده بود.</small>
     </> : <p className="muted">دادهٔ کافی برای تفکیک مصرف این بازه و ثبت دیرهنگام وجود ندارد.</p>}
     {!hour.complete && <p className="meter-warn">فهرست پاسارگاد در یکی از برداشت‌ها ناقص بود.</p>}
     {(p0 !== p1 || a0 !== a1 || hour.resets > 0) &&
@@ -902,19 +902,17 @@ export default function PanelAnalyticsPage() {
           ) : null}
 
           <div className="an-stat-grid pan-stat-accurate">
-            {data.show_online &&
-            Number(data.online?.total_online || 0) > 0 ? (
+            {data.show_online ? (
               <article
                 className="an-stat"
-                title="جمع آنلاین یکتای هاست پنل‌ها از /api/system"
+                title="تعداد گزارش‌شده در پنل‌ها"
               >
                 <span>
-                  <Users size={13} /> آنلاین الان
+                  <Users size={13} /> {data.online?.source === "remote_system" ? "آنلاین گزارش‌شده" : "فعال بر اساس ترافیک"}
                 </span>
                 <strong>
                   {toFaDigits(Number(data.online?.total_online || 0))}
                 </strong>
-                <small>گزارش زنده پنل‌ها · ۲ دقیقه</small>
               </article>
             ) : null}
             <article
@@ -922,31 +920,28 @@ export default function PanelAnalyticsPage() {
               title="Σ PanelAccount.used_traffic از اکانت‌های Astra"
             >
               <span>
-                <Zap size={13} /> مصرف کل · بدون ضریب
+                <Zap size={13} /> مصرف پنل‌ها · بدون ضریب
               </span>
               <strong>
                 {formatTraffic(Number(data.totals?.raw_current || 0))}
               </strong>
-              <small>جمع خام اکانت‌ها</small>
             </article>
             <article
               className="an-stat"
-              title="همان ترافیک مصرفی داشبورد = Σ User.used_traffic"
+              title="مصرف ثبت‌شده کاربران در داشبورد"
             >
               <span>
-                <Zap size={13} /> مصرف کل · با ضریب
+                <Zap size={13} /> مصرف کاربران · با ضریب
               </span>
               <strong>
                 {formatTraffic(Number(data.totals?.weighted_current || 0))}
               </strong>
-              <small>مثل داشبورد</small>
             </article>
             <article className="an-stat">
               <span>
                 <Server size={13} /> پنل‌ها
               </span>
               <strong>{toFaDigits(data.totals?.panels || 0)}</strong>
-              <small>{toFaDigits(panelsView.length)} در لیست</small>
             </article>
           </div>
 

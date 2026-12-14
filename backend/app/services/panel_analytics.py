@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.panel import Panel
@@ -1921,7 +1921,7 @@ async def unified_online_snapshot(
     """
     _ = with_attrs
     now = _utc_now()
-    stale_limit = max(float(max_age_sec) * 4, 600.0)
+    stale_limit = min(float(max_age_sec) + 30.0, 120.0)
 
     def _collect(panels_in: list[Panel]) -> tuple[
         list[dict[str, Any]], dict[str, tuple[int, int, str]], datetime | None
@@ -1929,6 +1929,7 @@ async def unified_online_snapshot(
         out: list[dict[str, Any]] = []
         hosts: dict[str, tuple[int, int, str]] = {}
         freshest_ts: datetime | None = None
+        host_age: dict[str, float] = {}
         for pan in panels_in:
             meta = pan.meta if isinstance(pan.meta, dict) else {}
             if meta.get("sys_online_users") is None:
@@ -1938,7 +1939,7 @@ async def unified_online_snapshot(
             except (TypeError, ValueError):
                 continue
             age = _meta_sys_age_sec(meta, now=now)
-            if age is not None and age > stale_limit:
+            if age is None or age > stale_limit:
                 # Ignore ancient meta (e.g. Nov-era leftovers).
                 continue
             host = _panel_host_key(str(pan.base_url or ""))
@@ -1953,8 +1954,9 @@ async def unified_online_snapshot(
                 }
             )
             prev = hosts.get(host)
-            if prev is None or online >= prev[0]:
+            if prev is None or age < host_age[host]:
                 hosts[host] = (online, int(pan.id), str(pan.name or ""))
+                host_age[host] = age
             try:
                 ts = datetime.fromisoformat(
                     str(meta.get("sys_online_at") or "").replace("Z", "+00:00")
@@ -1990,7 +1992,7 @@ async def unified_online_snapshot(
                 timeout=17.0,
             )
             # Re-read after commit so ORM sees new meta JSON.
-            await db.expire_all()
+            db.expire_all()
             panels = list(
                 (
                     await db.execute(
@@ -2577,8 +2579,12 @@ async def build_panel_overview(
             except Exception:  # noqa: BLE001
                 pass
 
-    # Weighted totals for Astra panels only (not whole-dashboard scaling)
-    dash_weighted = int(total_weighted)
+    # Match the effective user consumption shown on the dashboard.
+    dash_weighted = int(await db.scalar(text("""
+        SELECT coalesce(sum(CASE WHEN data_limit > 0 AND used_traffic > data_limit
+                                 THEN data_limit ELSE used_traffic END),0)
+        FROM users
+    """)) or 0)
 
     # Chart current bar must equal «این ساعت» = Σ Astra (live − mark) since grid hour
     raw_by_ts[grid_hour] = int(total_hour)
