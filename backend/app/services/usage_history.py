@@ -12,9 +12,10 @@ log = logging.getLogger(__name__)
 def install(connection):
     if connection.dialect.name != "postgresql":
         return
-    from app.services import panel_account_comparison, panel_comparison
+    from app.services import panel_account_comparison, panel_comparison, usage_publish
     panel_comparison.install(connection)
     panel_account_comparison.install(connection)
+    usage_publish.install(connection)
     run = connection.exec_driver_sql
     run("""CREATE TABLE IF NOT EXISTS astra_meter_changes (
         id bigserial PRIMARY KEY, user_id integer NOT NULL,
@@ -80,6 +81,12 @@ WITH moved AS (
     DELETE FROM astra_meter_changes WHERE id IN
         (SELECT id FROM astra_meter_changes ORDER BY id LIMIT 20000)
     RETURNING *
+), publish AS (
+    INSERT INTO astra_usage_publish_pending(user_id)
+    SELECT DISTINCT m.user_id FROM moved m
+    JOIN users u ON u.id=m.user_id WHERE m.panel_id IS NOT NULL
+    ORDER BY m.user_id
+    ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision
 ), users_written AS (
     INSERT INTO usage_hour_buckets(user_id,hour_ts,raw_bytes,active_seconds,sample_count,peak_bps)
     SELECT m.user_id,m.hour_ts,sum(m.bytes),0,count(*),0 FROM moved m
@@ -157,10 +164,11 @@ async def run():
 
 
 async def _worker():
-    from app.services import panel_account_comparison, panel_comparison
+    from app.services import panel_account_comparison, panel_comparison, usage_publish
     comparisons = [
         asyncio.create_task(panel_comparison.run(), name="astra-admin-comparison"),
         asyncio.create_task(panel_account_comparison.run(), name="astra-account-comparison"),
+        asyncio.create_task(usage_publish.run(), name="astra-usage-publish"),
     ]
     try:
         await _drain_loop()
@@ -177,7 +185,7 @@ async def _drain_loop():
         except Exception:
             log.exception("Meter rollup failed, pending rows retained")
             n = 0
-        await asyncio.sleep(0.5 if n == 20000 else 8)
+        await asyncio.sleep(0.5 if n == 20000 else 2)
 
 
 

@@ -259,17 +259,8 @@ def _token_feed_get(
             _token_feed_cache.pop(key, None)
         else:
             return body, meta
-    # Shared Redis L2 — hits across uvicorn workers without DB.
-    try:
-        from app.core.redis_cache import sub_cache_get
-
-        rbody = sub_cache_get(token, _op_bucket(rank_operator))
-        if rbody:
-            meta = {"complete": True, "from": "redis"}
-            _token_feed_cache[key] = (time.monotonic(), rbody, meta)
-            return rbody, meta
-    except Exception:  # noqa: BLE001
-        pass
+    # Only use a cached body when its matching usage and quota metadata exists.
+    # A body-only Redis hit used to fabricate zero counters in the app headers.
     disk = _token_disk_get(token, rank_operator)
     if disk:
         body, meta = disk
@@ -302,21 +293,6 @@ def _token_feed_put(
         payload,
     )
     _token_disk_put(token, body, payload, rank_operator=rank_operator)
-    # Redis L2 — short TTL only (leftover-20 must rotate every Update).
-    if bool(payload.get("complete", True)):
-        try:
-            from app.core.redis_cache import sub_cache_set
-
-            uid = payload.get("user_id")
-            sub_cache_set(
-                token,
-                body,
-                op_bucket=_op_bucket(rank_operator),
-                user_id=int(uid) if uid is not None else None,
-                ttl=max(2, int(_FEED_CACHE_TTL + 0.99)),
-            )
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def invalidate_user_feed_cache(*user_ids: int) -> None:

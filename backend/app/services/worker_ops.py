@@ -61,14 +61,15 @@ def _report_wake() -> asyncio.Event:
 
 async def ensure_usage_report_worker() -> None:
     """Start background consumer once (call from lifespan)."""
+    from app.core.database import _IS_SQLITE
+
     global _REPORT_TASK
-    if _REPORT_TASK is not None and not _REPORT_TASK.done():
+    if _REPORT_TASK is None or _REPORT_TASK.done():
+        _REPORT_TASK = asyncio.create_task(
+            _usage_report_consumer(), name="worker-usage-report-q"
+        )
+    if _IS_SQLITE:
         await ensure_dirty_recount_worker()
-        return
-    _REPORT_TASK = asyncio.create_task(
-        _usage_report_consumer(), name="worker-usage-report-q"
-    )
-    await ensure_dirty_recount_worker()
 
 
 async def enqueue_usage_report(
@@ -303,7 +304,7 @@ def _requeue_usage_job(
 
 
 async def _apply_usage_report_job(job: dict[str, Any]) -> None:
-    from app.core.database import AsyncSessionLocal
+    from app.core.database import AsyncSessionLocal, _IS_SQLITE
     from app.services.panel_usage_bulk import apply_usage_map_to_panel
 
     pid = int(job["panel_id"])
@@ -435,13 +436,9 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 worker.last_error = None
             await db.commit()
             job["committed"] = True
-        if dirty:
+        if dirty and _IS_SQLITE:
             async with _REPORT_DIRTY_LOCK:
                 _REPORT_DIRTY.update(int(x) for x in dirty)
-                if len(_REPORT_DIRTY) > 2500:
-                    keep = list(_REPORT_DIRTY)[:2000]
-                    _REPORT_DIRTY.clear()
-                    _REPORT_DIRTY.update(keep)
             _dirty_recount_wake().set()
         _LOCAL_APPLY_TS[pid] = time.monotonic()
         # Near-limit + dirty → Hot via ONE bulk session (not N opens).
@@ -581,6 +578,8 @@ async def _dirty_recount_consumer() -> None:
                 time.monotonic() - t0,
                 len(_REPORT_DIRTY),
             )
+            if _REPORT_DIRTY:
+                wake.set()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

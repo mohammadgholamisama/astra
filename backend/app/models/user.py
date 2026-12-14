@@ -99,7 +99,10 @@ class User(Base):
 @event.listens_for(User, "before_update")
 def _keep_published_usage_floor(mapper, connection, user):
     """Serialize competing meter increases. Explicit quota resets can decrease usage."""
-    history = inspect(user).attrs.used_traffic.history
+    state = inspect(user)
+    if state.session is not None and user.id in state.session.info.get("locked_usage_users", ()):
+        return
+    history = state.attrs.used_traffic.history
     if not history.added or not history.deleted:
         return
     previous = int(history.deleted[0] or 0)

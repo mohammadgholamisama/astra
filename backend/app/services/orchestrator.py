@@ -10260,6 +10260,7 @@ async def recount_user_used_traffic(
     accounts: list[PanelAccount] | None = None,
     *,
     allow_shrink: bool = False,
+    account_coeffs: dict[int, float] | None = None,
 ) -> int:
     """Recompute ``user.used_traffic`` from current panel accounts (no remote I/O).
 
@@ -10338,7 +10339,8 @@ async def recount_user_used_traffic(
             )
         )
     ]
-    account_coeffs = await account_coefficients_for_user(db, user, accounts)
+    if account_coeffs is None:
+        account_coeffs = await account_coefficients_for_user(db, user, accounts)
     total = await _weighted_total(sum_accounts, account_coeffs)
     return _assign_user_used_traffic(user, total, allow_shrink=allow_shrink)
 
@@ -11909,7 +11911,7 @@ async def _publish_usage_batch(user_id, username, results, expected):
     return (-1, False, False, "")
 
 
-async def enforce_user_quota(db: AsyncSession, user: User) -> bool:
+async def enforce_user_quota(db: AsyncSession, user: User, *, schedule_kill: bool = True) -> bool:
     """Apply expire / data-limit status. Returns True if status changed.
 
     When used_astra (sum of all panels × coeffs) hits data_limit → limited.
@@ -11990,6 +11992,7 @@ async def enforce_user_quota(db: AsyncSession, user: User) -> bool:
                 getattr(user, "username", None),
                 exc_info=True,
             )
+    if schedule_kill and new in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
         try:
             uid = int(user.id)
 
