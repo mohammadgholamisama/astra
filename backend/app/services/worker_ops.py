@@ -114,6 +114,8 @@ async def enqueue_usage_report(
         else:
             _REPORT_STATS["merged"] += 1
         umap: dict[str, int] = row["usage_map"]
+        live_names = row.setdefault("live_names", set())
+        live_probe = mode == "hot" and not full_sync
         shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
         for k, v in (usage_map or {}).items():
             name = str(k).strip()
@@ -122,6 +124,10 @@ async def enqueue_usage_report(
             nv = max(0, int(v or 0))
             # Last write wins so remote resets reach high-water apply intact.
             umap[name] = nv
+            if live_probe:
+                live_names.add(name)
+            else:
+                live_names.discard(name)
         row["allow_shrink"] = shrink
         row["worker_id"] = int(worker_id)
         row["listed"] = max(int(row.get("listed") or 0), int(listed or 0))
@@ -166,6 +172,7 @@ async def _usage_report_consumer() -> None:
                 "panel_id": int(pid),
                 "worker_id": int(row["worker_id"]),
                 "usage_map": row.get("usage_map") or {},
+                "live_names": row.get("live_names") or set(),
                 "listed": int(row.get("listed") or 0),
                 "allow_shrink": bool(row.get("allow_shrink")),
                 "full_sync": bool(row.get("full_sync")),
@@ -241,6 +248,7 @@ def _requeue_usage_job(
     full_sync: bool = False,
     mode: str | None = None,
     priority: bool = False,
+    live_names: set[str] | None = None,
 ) -> None:
     """Merge meters back into the pending coalesce map."""
     # Called under/without lock — take the async lock at call sites when needed.
@@ -254,12 +262,17 @@ def _requeue_usage_job(
         "enqueued_at": time.monotonic(),
     }
     umap: dict[str, int] = row["usage_map"]
+    confirmed = row.setdefault("live_names", set())
     shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
     for k, v in usage_map.items():
         name = str(k)
         nv = max(0, int(v or 0))
-        # Last write wins — high-water apply detects remote resets when got drops.
+        # A newly queued reading supersedes this deferred job.
+        if name in umap:
+            continue
         umap[name] = nv
+        if live_names and name in live_names:
+            confirmed.add(name)
     row["usage_map"] = umap
     row["worker_id"] = wid
     row["allow_shrink"] = shrink
@@ -278,6 +291,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
     pid = int(job["panel_id"])
     wid = int(job["worker_id"])
     usage_map: dict[str, int] = job.get("usage_map") or {}
+    live_names = job.get("live_names") or set()
     allow_shrink = bool(job.get("allow_shrink"))
     priority = bool(job.get("priority")) or len(usage_map) <= 120
     if not usage_map:
@@ -298,6 +312,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 full_sync=full_sync,
                 mode=mode or None,
                 priority=priority,
+                live_names=live_names,
             )
         await asyncio.sleep(1.0)
         _report_wake().set()
@@ -314,6 +329,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 full_sync=full_sync,
                 mode=mode or None,
                 priority=priority,
+                live_names=live_names,
             )
         await asyncio.sleep(0.8)
         _report_wake().set()
@@ -335,6 +351,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 pid,
                 usage_map,
                 allow_shrink=allow_shrink,
+                live_names=live_names,
             )
             # apply_usage_map_to_panel timestamps only meters in this report.
             # Instant quota flip for users whose weighted total just crossed limit.

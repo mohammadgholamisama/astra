@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from typing import Any
@@ -104,12 +105,13 @@ class PasarGuardAdapter(MarzbanAdapter):
             ]
         return None
 
+    def _cache_key(self) -> str:
+        credentials = f"{self.password or ''}\0{self.api_token or ''}"
+        digest = hashlib.sha256(credentials.encode()).hexdigest()
+        return f"{super()._cache_key()}|{digest}"
+
     def _groups_cache_key(self) -> str:
-        return (
-            f"{(self.base_url or '').rstrip('/')}"
-            f"|{(self.username or '').strip()}"
-            f"|{(self.api_token or '')[:12]}"
-        )
+        return self._cache_key()
 
     def _store_groups_cache(
         self, cache_key: str, groups: list[dict[str, Any]]

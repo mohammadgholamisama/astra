@@ -1478,47 +1478,21 @@ export default function UsersPage() {
   };
 
   const retryAll = useMutation({
-    mutationFn: () =>
-      api<RetryAllResult>("/api/users/retry-errors", {
-        method: "POST",
-        // Instant sweep + bg waves — never wait on thousands of remotes.
-        timeoutMs: 45_000,
-      }),
-    onSuccess: (r) => {
-      qc.invalidateQueries({ queryKey: ["users"] });
-      qc.invalidateQueries({ queryKey: ["users", "counts"] });
-      setErrorsUser(null);
-      let text = r.message || "خطای فعالی برای تلاش مجدد نبود";
-      if (r.remote_bg) {
-        text =
-          r.message ||
-          (r.remaining > 0
-            ? `پاک‌سازی انجام شد — رفع ${toFaDigits(r.remaining)} مورد در پس‌زمینه ادامه دارد`
-            : "پاک‌سازی انجام شد");
-      } else if (r.recovered > 0 && r.remaining <= 0) {
-        text = `همه خطاها برطرف شد (${toFaDigits(r.recovered)} مورد)`;
-      } else if (r.recovered > 0) {
-        text = `${toFaDigits(r.recovered)} مورد درست شد — ${toFaDigits(r.remaining)} خطای واقعی باقی ماند`;
-      } else if (r.dropped > 0 && r.remaining <= 0) {
-        text = `خطاهای پنل خاموش پاک شد (${toFaDigits(r.dropped)})`;
-      } else if (r.remaining > 0) {
-        const names = (r.panels_down || []).slice(0, 3).join("، ");
-        text = names
-          ? `${toFaDigits(r.remaining)} خطا باقی ماند (پنل قطع: ${names})`
-          : `${toFaDigits(r.remaining)} خطای واقعی پنل باقی ماند`;
-      } else if ((r.panels_down || []).length > 0) {
-        const names = (r.panels_down || []).slice(0, 3).join("، ");
-        text = `پنل قطع است: ${names}`;
+    mutationFn: async () => {
+      const r = await api<RetryAllResult>("/api/users/retry-errors", {method:"POST", timeoutMs:45000});
+      if (!r.remote_bg) return r.message;
+      setActionMsg({type:"ok", text:r.message || "بررسی حساب‌ها شروع شد"});
+      for (;;) {
+        await new Promise(resolve=>window.setTimeout(resolve,5000));
+        const status = await api<{running:boolean;message?:string}>("/api/users/retry-errors/status");
+        void qc.invalidateQueries({queryKey:["users","counts"]});
+        if (!status.running) return status.message;
       }
-      setActionMsg({
-        type: "ok",
-        text,
-      });
-      // Refresh board after bg waves start recovering.
-      window.setTimeout(() => {
-        void qc.invalidateQueries({ queryKey: ["users"] });
-        void qc.invalidateQueries({ queryKey: ["users", "counts"] });
-      }, 12_000);
+    },
+    onSuccess: (message) => {
+      void qc.invalidateQueries({queryKey:["users"]});
+      setErrorsUser(null);
+      setActionMsg({type:"ok",text:message || "بررسی تمام شد"});
     },
     onError: (e: Error) => {
       const msg = e.message || "تلاش مجدد ناموفق بود";
@@ -2412,8 +2386,7 @@ export default function UsersPage() {
         <div className="users-retry-banner">
           <AlertTriangle size={16} />
           <p>
-            {toFaDigits(stats.withError)} کاربر فعال با خطای واقعی پنل — سیستم در پس‌زمینه
-            درست می‌کند؛ برای تسریع همین حالا هم می‌توانید بزنید.
+            {toFaDigits(stats.withError)} کاربر فعال با خطای ثبت‌شده در پنل‌های روشن. برای بررسی دوباره از مسیر ورکرهای تعیین‌شده، تلاش مجدد را بزنید.
           </p>
           <button
             type="button"

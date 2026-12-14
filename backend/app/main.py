@@ -370,6 +370,28 @@ async def _empty_user_coverage_heal_loop() -> None:
         await asyncio.sleep(8 if healed else 18)
 
 
+async def _retry_unconfirmed_freezes_loop() -> None:
+    """Revisit every blocked user, including those behind persistently offline panels."""
+    from app.services.orchestrator import _freeze_quota_users
+    from app.services.panel_usage_bulk import find_unfrozen_blocked_user_ids
+
+    cursor = 0
+    await asyncio.sleep(20)
+    while True:
+        try:
+            ids = await find_unfrozen_blocked_user_ids(limit=6, after_id=cursor)
+            if ids:
+                cursor = ids[-1]
+                await _freeze_quota_users(
+                    ids, concurrency=6, remote_timeout=10, wall=40, pending_only=True
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("quota freeze retry failed after user_id=%s", cursor)
+        await asyncio.sleep(8)
+
+
 async def _exhausted_remote_kill_loop() -> None:
     """Never leave limited/expired users with live remotes after اتمام حجم.
 
@@ -1315,6 +1337,11 @@ async def lifespan(_app: FastAPI):
             asyncio.create_task(
                 _empty_user_coverage_heal_loop(),
                 name="astra-empty-coverage-heal",
+            )
+        )
+        bg_tasks.append(
+            asyncio.create_task(
+                _retry_unconfirmed_freezes_loop(), name="astra-freeze-retry"
             )
         )
         bg_tasks.append(

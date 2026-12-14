@@ -469,7 +469,14 @@ export default function PanelsPage() {
     setGroupsErr("");
     try {
       let list: RemoteGroupInfo[];
-      if (isEdit && editing) {
+      if (isEdit && editing && !form.password.trim() && !form.api_token.trim()) {
+        if (
+          normalizeBaseUrl(form.base_url) !== normalizeBaseUrl(editing.base_url) ||
+          form.username.trim() !== (editing.username || "").trim()
+        ) {
+          setGroupsErr("برای دریافت گروه‌ها با آدرس یا نام کاربری جدید، رمز عبور را وارد کنید");
+          return;
+        }
         list = await api<RemoteGroupInfo[]>(`/api/admin/panels/${editing.id}/groups`);
       } else {
         if (!form.base_url.trim() || !form.username.trim() || !form.password.trim()) {
@@ -999,16 +1006,38 @@ export default function PanelsPage() {
     [data]
   );
 
+  const [tested, setTested] = useState(0);
+  const [missing, setMissing] = useState<number[]>([]);
   const testAll = useMutation({
-    mutationFn: () => {
-      // Every active panel (all tabs), never خاموش — tab filter was hiding
-      // dead Astra outbounds while uncategorized Sanaei looked «همه وصل».
-      const ids = allActivePanels.map((p) => p.id);
-      return api<PanelTestAll>("/api/admin/panels/test-all", {
-        method: "POST",
-        body: JSON.stringify({ panel_ids: ids }),
-        timeoutMs: 180_000,
-      });
+    mutationFn: async (): Promise<PanelTestAll> => {
+      setTested(0);
+      setMissing([]);
+      setTestAllOpen(false);
+      const start = Date.now(), ids = allActivePanels.map(p=>p.id);
+      const results: PanelTestAll["results"] = [];
+      const run = async () => {
+        while (ids.length) {
+          const batch = ids.splice(0,2);
+          try {
+            const r = await api<PanelTestAll>("/api/admin/panels/test-all", {
+              method:"POST", body:JSON.stringify({panel_ids:batch}), timeoutMs:85000,
+            });
+            results.push(...r.results);
+          } catch { /* Missing results are shown separately below. */ }
+          setTested(n => n + batch.length);
+        }
+      };
+      await Promise.all([run(),run(),run()]);
+      setMissing(allActivePanels.filter(p=>!results.some(r=>r.id===p.id)).map(p=>p.id));
+      results.sort((a,b)=>Number(a.success)-Number(b.success)||a.id-b.id);
+      const ok=results.filter(r=>r.success).length, fail=results.length-ok;
+      const t=results.flatMap(r=>r.success && r.latency_ms!=null?[r.latency_ms]:[]).sort((a,b)=>a-b);
+      const n=t.length, count=(grade:string)=>results.filter(r=>r.grade===grade).length;
+      return { results,ok,fail,stats:{ total:results.length,ok,fail,active_ok:ok,active_fail:fail,inactive_ok:0,inactive_fail:0,
+        fast:count("fast"),normal:count("ok"),slow:count("slow"),
+        avg_latency_ms:n?Math.round(t.reduce((a,b)=>a+b,0)/n):null,
+        median_latency_ms:n?Math.round((t[Math.floor(n/2)]+t[Math.floor((n-1)/2)])/2):null,
+        best_latency_ms:t[0]??null,worst_latency_ms:t[n-1]??null,duration_ms:Date.now()-start }};
     },
     onSuccess: (res) => {
       setTestAllFilter("all");
@@ -1020,7 +1049,9 @@ export default function PanelsPage() {
           ? ` · میانگین ${formatLatency(st.avg_latency_ms)}`
           : "";
       const total = res.stats?.total ?? res.results?.length ?? res.ok + res.fail;
-      if (res.fail === 0) {
+      if (total < allActivePanels.length) {
+        showTestToast(false, `نتیجه برای ${toFaDigits(total)} پنل دریافت شد`);
+      } else if (res.fail === 0) {
         showTestToast(
           true,
           `همه ${toFaDigits(res.ok)} پنل روشن وصل‌اند${avg}`
@@ -1348,6 +1379,10 @@ export default function PanelsPage() {
         </div>
       )}
 
+      {testAll.isPending && <p role="status">بررسی {toFaDigits(tested)} از {toFaDigits(allActivePanels.length)} پنل</p>}
+      {testAllOpen && missing.length > 0 && (
+        <p role="status">بدون پاسخ (وضعیت نامشخص) {allActivePanels.filter(p=>missing.includes(p.id)).map(p=>p.name).join("، ")}</p>
+      )}
       {testAllOpen && testAll.data && (
         <div className="panels-test-all">
           <div className="panels-test-all-head">

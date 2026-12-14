@@ -322,7 +322,7 @@ def _high_water_delta(
     del allow_shrink
     got_i = max(0, int(got or 0))
     accumulated = int(acc.used_traffic or 0)
-    return got_i - accumulated, got_i, True
+    return max(0, got_i - accumulated), max(got_i, accumulated), got_i >= accumulated
 
 
 def _account_lookup_keys(
@@ -376,31 +376,33 @@ def _apply_got_to_account(
     *,
     now: datetime,
     dirty: set[int],
+    live_read: bool = False,
     allow_shrink: bool = False,
     coeff: float = 1.0,
     user_weighted_deltas: dict[int, int] | None = None,
 ) -> int:
-    """Snap one account to the live remote counter. Returns weighted_delta.
-
-    Weighted delta may be negative when a sticky inflated meter collapses to
-    the panel's real current usage.
-    """
+    """Keep the peak and reject stale worker cache jumps after a reset."""
     from app.services.orchestrator import _norm_coeff, account_weighted_usage
 
     got_i = max(0, int(got or 0))
     before_raw = int(acc.used_traffic or 0)
+    if got_i < before_raw:
+        return 0
     last_raw = getattr(acc, "last_remote_raw", None)
     last_i = int(last_raw) if last_raw is not None else None
     # Stale revive guard: we already synced a low watermark, then a cached
     # pre-reset peak arrives (worker sqlite / cache-sync). Keep the low value.
     # First-ever sync (last_sync_at is None) still accepts any live reading.
     if (
-        getattr(acc, "last_sync_at", None) is not None
+        not live_read
+        and getattr(acc, "last_sync_at", None) is not None
         and last_i is not None
         and last_i <= _STALE_REVIVE_FLOOR
         and got_i >= last_i + _STALE_REVIVE_JUMP
         and got_i > before_raw
     ):
+        # Trigger a fresh, exact-name hot probe before accepting a cache jump.
+        dirty.add(int(acc.user_id))
         acc.last_sync_at = now
         return 0
     c = _norm_coeff(
@@ -440,6 +442,8 @@ async def apply_usage_map_to_panel(
     usage_map: dict[str, int],
     *,
     allow_shrink: bool = False,
+    live_read: bool = False,
+    live_names: set[str] | None = None,
 ) -> set[int]:
     """High-water delta apply + period-locked user increment. Returns dirty ids.
 
@@ -657,6 +661,9 @@ async def apply_usage_map_to_panel(
                 got,
                 now=now,
                 dirty=dirty,
+                live_read=live_read or bool(
+                    is_exact and live_names and name in live_names
+                ),
                 allow_shrink=allow_shrink,
                 coeff=c,
                 user_weighted_deltas=user_weighted if ti == 0 else None,
@@ -984,7 +991,7 @@ async def _recount_one_user(uid: int) -> int | None:
                 if exp > 0 and exp <= int(time.time()):
                     return None
                 await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 activated = await activate_on_hold_if_used(db, user)
                 changed = bool(activated) or await enforce_user_quota(db, user)
@@ -1091,7 +1098,7 @@ async def sync_one_panel_bulk(
     matched_dirty = 0
     if usage_map:
         async with AsyncSessionLocal() as db:
-            dirty = await apply_usage_map_to_panel(db, pid, usage_map)
+            dirty = await apply_usage_map_to_panel(db, pid, usage_map, live_read=True)
             matched_dirty = len(dirty)
             await db.commit()
     # Per-account heal is expensive (1 HTTP each). Only for sparse map / small miss
@@ -1611,7 +1618,9 @@ async def find_exhausted_user_ids(*, limit: int = 200) -> list[int]:
         return [int(x) for (x,) in result.all()]
 
 
-async def find_unfrozen_blocked_user_ids(*, limit: int = 500) -> list[int]:
+async def find_unfrozen_blocked_user_ids(
+    *, limit: int = 500, after_id: int = 0
+) -> list[int]:
     """limited/expired users that still have live remotes needing KILL_USER.
 
     Matches accounts still ``active``/``error``/``pending`` without the
@@ -1626,21 +1635,21 @@ async def find_unfrozen_blocked_user_ids(*, limit: int = 500) -> list[int]:
             await db.execute(
                 text(
                     """
-                    SELECT DISTINCT u.id
+                    SELECT u.id
                     FROM users u
-                    JOIN panel_accounts pa ON pa.user_id = u.id
                     WHERE u.status IN ('limited', 'expired', 'disabled')
-                      AND pa.status IN ('active', 'error', 'pending')
-                      AND (
-                        pa.error_message IS NULL
-                        OR pa.error_message = ''
-                        OR pa.error_message <> :mark
+                      AND EXISTS (
+                        SELECT 1 FROM panel_accounts pa
+                        JOIN panels p ON p.id = pa.panel_id AND p.is_active IS TRUE
+                        WHERE pa.user_id = u.id
+                          AND pa.status IN ('active', 'error', 'pending')
+                          AND COALESCE(pa.error_message, '') <> :mark
                       )
-                    ORDER BY u.id DESC
+                    ORDER BY CASE WHEN u.id > :after_id THEN 0 ELSE 1 END, u.id
                     LIMIT :lim
                     """
                 ),
-                {"lim": max(1, int(limit)), "mark": mark},
+                {"lim": max(1, int(limit)), "mark": mark, "after_id": after_id},
             )
         ).all()
     return [int(r[0]) for r in rows]
@@ -1678,7 +1687,7 @@ async def heal_exhausted_and_unfrozen(*, limit: int = 400) -> dict[str, int]:
                 # Shrink allowed: candidates came from stored used>=limit which
                 # may be inflated vs Σ panel meters.
                 await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 if await enforce_user_quota(db, user):
                     flipped += 1
@@ -1831,7 +1840,7 @@ async def recount_and_flip_exhausted(
                 if user is None:
                     continue
                 await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 if await enforce_user_quota(db, user):
                     extra += 1
@@ -2293,7 +2302,7 @@ async def heal_nx_meter_inflation(*, limit: int = 20000) -> dict[str, int]:
                     {"uid": int(uid), "mark": QUOTA_FROZEN_MARK},
                 )
                 after = await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 if after < before:
                     shrunk += 1
@@ -2384,7 +2393,7 @@ async def reconcile_inflated_used_traffic(
                     skipped_stale += 1
                     continue
                 after = await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 changed = await enforce_user_quota(db, user)
                 if user.status == UserStatus.active:
@@ -2523,7 +2532,7 @@ async def heal_over_quota_usage_truth(
                     continue
                 before = int(user.used_traffic or 0)
                 after = await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 await db.commit()
                 if after < before:
@@ -2550,7 +2559,7 @@ async def heal_over_quota_usage_truth(
                 if user is None:
                     continue
                 await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 await enforce_user_quota(db, user)
                 exp = int(user.expire or 0)

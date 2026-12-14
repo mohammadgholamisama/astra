@@ -393,6 +393,7 @@ def _is_transient_worker_err(err: str | None) -> bool:
 
 
 class WorkerRoutedAdapter:
+    require_worker = False
     """Proxy adapter: try remote worker, fall back to local adapter."""
 
     def __init__(
@@ -428,7 +429,7 @@ class WorkerRoutedAdapter:
 
     async def _via_worker(self, op: str, args: dict[str, Any]) -> AdapterResult | None:
         cached, _err = worker_health_cached(self._worker_id)
-        if cached is False:
+        if cached is False and not self.require_worker:
             return None
         res = await exec_on_worker(
             base_url=self._base_url,
@@ -475,6 +476,7 @@ class WorkerRoutedAdapter:
         return res
 
     async def test_connection(self) -> AdapterResult:
+        self.probe_via_worker = True
         # Probe must not sit behind the default 40s mutate budget. Keep the
         # worker hop short (~3s) so a congested tunnel still leaves time for
         # master→panel failover — otherwise test-all stamps «قطع» when the
@@ -490,6 +492,7 @@ class WorkerRoutedAdapter:
         # Worker unreachable OR panel timeout from worker path — try master.
         # (Tunnel worker lag ≠ panel dead from Astra's network.)
         try:
+            self.probe_via_worker = False
             local = await self._local.test_connection()
         except Exception as exc:  # noqa: BLE001
             if got is not None:
@@ -498,6 +501,7 @@ class WorkerRoutedAdapter:
                 success=False,
                 error=str(exc).strip() or exc.__class__.__name__,
             )
+        self.probe_via_worker = not local.success and got is not None
         if local.success:
             return local
         return got if got is not None else local
@@ -523,6 +527,8 @@ class WorkerRoutedAdapter:
             got = await self._via_worker(op, args)
         finally:
             self._op_timeout = prev_to
+        if self.require_worker:
+            return got if got is not None else AdapterResult(success=False, error="worker unreachable")
         if got is not None and got.success:
             return got
         if got is not None and not _is_transient_worker_err(got.error):

@@ -2046,183 +2046,80 @@ async def fix_user_subscription(
     )
 
 
+_retry_tasks: set[asyncio.Task] = set()
+
+
+def _retry_file():
+    from pathlib import Path
+    return Path(__file__).resolve().parents[3] / "data" / "retry-errors.lock"
+
+
+@router.get("/api/users/retry-errors/status")
+async def retry_status(_admin=Depends(get_current_admin)):
+    import fcntl
+    with _retry_file().open("a+") as fp:
+        try:
+            fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"running": True}
+        fp.seek(0)
+        return {"running": False, "message": fp.read() or "اجرای قبلی متوقف شد"}
+
+
 @router.post("/api/users/retry-errors", response_model=UserRetryErrorsResponse)
-async def retry_all_errors(
-    db: AsyncSession = Depends(get_db),
-    _admin=Depends(get_current_admin),
-):
-    """Start a fleet-wide error heal — never await remotes on the HTTP path.
-
-    Waiting on thousands of panel creates caused Cloudflare/browser
-    ``Failed to fetch``. Instant local sweep + background waves instead.
-    """
+async def retry_all_errors(db: AsyncSession = Depends(get_db), _admin=Depends(get_current_admin)):
+    import fcntl
     import logging
+    from app.core.database import AsyncSessionLocal
+    from app.services.worker_ops import bootstrap_worker_routes
 
-    from app.core.database import AsyncSessionLocal, release_db_txn
-    from sqlalchemy import text
-
-    log = logging.getLogger("astra.users")
-
-    # 1) Instant local cleanup (no remote HTTP) — shrinks the scary banner.
-    sweep = await orchestrator.sweep_stale_panel_errors(db)
+    query = (select(PanelAccount.id, User.id)
+             .join(Panel, Panel.id == PanelAccount.panel_id)
+             .join(User, User.id == PanelAccount.user_id)
+             .where(_actionable_account(), _active_user_clause(int(time.time())))
+             .order_by(PanelAccount.id))
+    rows = (await db.execute(query)).all()
+    ids = [row[0] for row in rows]
+    if not ids:
+        return UserRetryErrorsResponse(message="خطای قابل تلاش مجدد پیدا نشد")
+    fp = _retry_file().open("a+")
     try:
-        await db.commit()
-    except Exception:  # noqa: BLE001
+        fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fp.close()
+        return UserRetryErrorsResponse(remote_bg=True, message="تلاش مجدد در حال اجراست")
+    fp.truncate(0)
+
+    async def run():
+        attempted = recovered = skipped = 0
         try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
+            for i in range(0, len(ids), 80):
+                async with AsyncSessionLocal() as session:
+                    await bootstrap_worker_routes(session)
+                    batch = (await session.execute(query.where(PanelAccount.id.in_(ids[i:i+80])))).all()
+                    if not batch:
+                        continue
+                    stats = await orchestrator.retry_all_failed_accounts(
+                        session, account_ids=[r[0] for r in batch], limit_accounts=80,
+                        overall_timeout=240, concurrency=6, per_remote_timeout=24)
+                    await session.commit()
+                    attempted += stats["attempted"]
+                    recovered += stats["recovered"]
+                    skipped += stats["skipped_unreachable"] + stats["skipped_capacity"]
+            async with AsyncSessionLocal() as session:
+                left = len({r[1] for r in (await session.execute(query)).all()})
+            fp.write(f"تلاش برای {attempted} حساب، موفق {recovered}، ردشده {skipped}، کاربران دارای خطا {left}")
+        except Exception:
+            logging.getLogger("astra.users").exception("manual retry failed")
+            fp.write("اجرای تلاش مجدد کامل نشد. وضعیت ورکرها را بررسی کنید")
+        finally:
+            fp.close()
 
-    # Remaining actionable error/pending rows (for UI feedback).
-    try:
-        remaining = int(
-            (
-                await db.execute(
-                    text(
-                        """
-                        SELECT count(*) FROM panel_accounts pa
-                        JOIN panels p ON p.id = pa.panel_id
-                        JOIN users u ON u.id = pa.user_id
-                        WHERE pa.status IN ('error', 'pending')
-                          AND p.is_active IS TRUE
-                          AND u.status = 'active'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%user limit reached%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%limit reached%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%ظرفیت%'
-                        """
-                    )
-                )
-            ).scalar()
-            or 0
-        )
-    except Exception:  # noqa: BLE001
-        remaining = 0
-
-    await release_db_txn(db)
-
-    # 2) Heavy remote work in background — batch waves under the bulk lock.
-    async def _bg_retry_waves() -> None:
-        try:
-            async with AsyncSessionLocal() as sdb:
-                # First wave: fair batch so healthy panels recover fast.
-                await orchestrator.retry_all_failed_accounts(
-                    sdb,
-                    overall_timeout=240.0,
-                    per_remote_timeout=18.0,
-                    probe_timeout=6.0,
-                    concurrency=28,
-                    limit_accounts=800,
-                )
-                try:
-                    await sdb.commit()
-                except Exception:  # noqa: BLE001
-                    try:
-                        await sdb.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-            # Coverage heal for users missing group×panel slots.
-            try:
-                await orchestrator.heal_users_missing_panel_accounts(
-                    limit_users=200
-                )
-            except Exception:  # noqa: BLE001
-                log.debug("retry-errors bg coverage soft-fail", exc_info=True)
-            # Drain pending/error slots fast and cleanly across all active panels.
-            try:
-                await orchestrator.drain_pending_panel_accounts(
-                    limit_accounts=2500, prefer_partial_users=True
-                )
-            except Exception:  # noqa: BLE001
-                log.debug("retry-errors bg drain soft-fail", exc_info=True)
-            # Drain actionable rows first (errors + pending-with-message),
-            # then a capped empty-pending wave — never stampede 50k at once.
-            try:
-                from sqlalchemy import case, func
-
-                async with AsyncSessionLocal() as sdb:
-                    prio = case(
-                        (PanelAccount.status == PanelAccountStatus.error, 0),
-                        (
-                            func.coalesce(PanelAccount.error_message, "") != "",
-                            1,
-                        ),
-                        else_=2,
-                    )
-                    rows = await sdb.execute(
-                        select(PanelAccount.id)
-                        .where(
-                            PanelAccount.status.in_(
-                                (
-                                    PanelAccountStatus.pending,
-                                    PanelAccountStatus.error,
-                                )
-                            )
-                        )
-                        .order_by(prio.asc(), PanelAccount.id.asc())
-                        .limit(5000)
-                    )
-                    ids = [int(r[0]) for r in rows.all() if r[0]]
-                    await sdb.rollback()
-                if ids:
-                    # Chunk so event loop stays responsive
-                    for i in range(0, len(ids), 500):
-                        orchestrator.start_account_provisions(ids[i : i + 500])
-                        await asyncio.sleep(0.05)
-            except Exception:  # noqa: BLE001
-                log.debug("retry-errors bg enqueue soft-fail", exc_info=True)
-            # Second wave if backlog remains.
-            try:
-                async with AsyncSessionLocal() as sdb:
-                    await orchestrator.retry_all_failed_accounts(
-                        sdb,
-                        overall_timeout=300.0,
-                        per_remote_timeout=20.0,
-                        probe_timeout=6.0,
-                        concurrency=24,
-                        limit_accounts=1200,
-                    )
-                    try:
-                        await sdb.commit()
-                    except Exception:  # noqa: BLE001
-                        try:
-                            await sdb.rollback()
-                        except Exception:  # noqa: BLE001
-                            pass
-            except Exception:  # noqa: BLE001
-                log.debug("retry-errors second wave soft-fail", exc_info=True)
-        except Exception:  # noqa: BLE001
-            log.exception("retry-errors background failed")
-
-    already = orchestrator.bulk_retry_in_progress()
-    if not already:
-        try:
-            asyncio.create_task(
-                _bg_retry_waves(), name="astra-retry-errors-bg"
-            )
-        except Exception:  # noqa: BLE001
-            log.exception("retry-errors schedule failed")
-
-    swept = (
-        int(sweep.get("swept_active") or 0)
-        + int(sweep.get("swept_pending") or 0)
-        + int(sweep.get("swept_inactive") or 0)
-    )
-    msg = (
-        "پاک‌سازی فوری انجام شد — ساخت/رفع روی پنل‌ها در پس‌زمینه با سرعت بالا ادامه دارد"
-        if not already
-        else "یک تلاش مجدد از قبل در جریان است — همان موج ادامه دارد"
-    )
-    return UserRetryErrorsResponse(
-        attempted=0,
-        recovered=int(sweep.get("swept_active") or 0),
-        remaining=int(remaining),
-        dropped=int(sweep.get("swept_inactive") or 0),
-        swept_active=int(sweep.get("swept_active") or 0),
-        swept_pending=int(sweep.get("swept_pending") or 0),
-        swept_inactive=int(sweep.get("swept_inactive") or 0),
-        remote_bg=True,
-        message=msg if (remaining > 0 or swept > 0 or already) else "خطای فعالی برای تلاش مجدد نبود",
-    )
+    task = asyncio.create_task(run(), name="astra-manual-retry")
+    _retry_tasks.add(task)
+    task.add_done_callback(_retry_tasks.discard)
+    return UserRetryErrorsResponse(remote_bg=True, remaining=len({r[1] for r in rows}),
+                                   message=f"بررسی {len(ids)} حساب شروع شد")
 
 
 def _like_escape(term: str) -> str:
@@ -2330,12 +2227,37 @@ def _db_busy_error_sql():
     """Postgres/pool saturation on master or node — transient, not a panel fault."""
     msg = PanelAccount.error_message
     return or_(
+        msg.ilike("%timeout waiting for panel response%"),
+        msg.ilike("%connecttimeout%"),
+        msg.ilike("%pooltimeout%"),
+        msg.ilike("%worker unreachable%"),
         msg.ilike("%too many clients%"),
         msg.ilike("%remaining connection slots%"),
         msg.ilike("%queuepool%"),
         msg.ilike("%Too many open files%"),
         msg.ilike("%connection is closed%"),
         msg.ilike("%PendingRollback%"),
+    )
+
+
+def _actionable_account():
+    from sqlalchemy import not_
+    return and_(
+        PanelAccount.status == PanelAccountStatus.error,
+        Panel.is_active.is_(True),
+        # Sticky «error but already has links» is not incomplete.
+        or_(
+            PanelAccount.links.is_(None),
+            PanelAccount.links == [],
+        ),
+        or_(
+            PanelAccount.error_message.is_(None),
+            PanelAccount.error_message == "",
+            and_(
+                PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
+                not_(_db_busy_error_sql()),
+            ),
+        ),
     )
 
 
@@ -2355,21 +2277,7 @@ def _error_user_clause(now_ts: int | None = None):
             .join(Panel, Panel.id == PanelAccount.panel_id)
             .where(
                 PanelAccount.user_id == User.id,
-                PanelAccount.status == PanelAccountStatus.error,
-                Panel.is_active.is_(True),
-                # Sticky «error but already has links» is not incomplete.
-                or_(
-                    PanelAccount.links.is_(None),
-                    PanelAccount.links == [],
-                ),
-                or_(
-                    PanelAccount.error_message.is_(None),
-                    PanelAccount.error_message == "",
-                    and_(
-                        PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
-                        not_(_db_busy_error_sql()),
-                    ),
-                ),
+                _actionable_account(),
             )
         ),
     )
@@ -2490,21 +2398,7 @@ async def _users_list_chip_counts(
         .join(Panel, Panel.id == PanelAccount.panel_id)
         .join(User, User.id == PanelAccount.user_id)
         .where(
-            PanelAccount.status == PanelAccountStatus.error,
-            Panel.is_active.is_(True),
-            active_c,
-            or_(
-                PanelAccount.links.is_(None),
-                PanelAccount.links == [],
-            ),
-            or_(
-                PanelAccount.error_message.is_(None),
-                PanelAccount.error_message == "",
-                and_(
-                    PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
-                    not_(_db_busy_error_sql()),
-                ),
-            ),
+            active_c, _actionable_account(),
         )
     )
     if needs_group_join:

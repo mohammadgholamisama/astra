@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -111,11 +112,46 @@ async def _set_setting(db: AsyncSession, key: str, value: str) -> None:
         row.value = val
 
 
+@contextmanager
+def _delivery_guard():
+    # Linux releases this lock even when a worker dies mid-upload.
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+    _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with _STATE_FILE.with_suffix(".lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Telegram backup already running") from exc
+        yield
+
+
+@asynccontextmanager
+async def _async_delivery_guard():
+    with _delivery_guard():
+        yield
+
+
+def _delivery_active() -> bool:
+    if _send_lock.locked():
+        return True
+    try:
+        with _delivery_guard():
+            return False
+    except (RuntimeError, OSError):
+        return True
+
+
 def _read_state() -> dict[str, Any]:
     try:
         if _STATE_FILE.is_file():
             raw = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                if raw.get("sending") and not _delivery_active():
+                    raw.update(sending=False, progress_phase="idle", progress_pct=0,
+                               progress_label="")
                 return raw
     except Exception:  # noqa: BLE001
         pass
@@ -378,7 +414,7 @@ async def send_backup_to_telegram(
     if _send_lock.locked():
         raise RuntimeError("ارسال بک‌آپ تلگرام در حال اجراست — کمی صبر کنید")
 
-    async with _send_lock:
+    async with _send_lock, _async_delivery_guard():
         _progress(phase="prepare", pct=2, label="آماده‌سازی…", last_error=None)
         try:
             async with AsyncSessionLocal() as db:

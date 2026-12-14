@@ -691,26 +691,8 @@ def _assign_user_used_traffic(
 def _assign_usage_after_meter_update(
     user: User, total: int, *, live_pull: bool = False
 ) -> int:
-    """Assign weighted total after meters changed.
-
-    ``live_pull=True`` means panel counters were just snapped absolute — set
-    ``users.used_traffic`` exactly to Σ(raw×coeff). Keeping a sticky higher
-    total (or a 50MB grace gap) made the sub/users page flicker between two
-    nearby readings (e.g. 836MB vs 841MB) whenever one sibling remote updated
-    a beat later than another.
-    """
-    truth = max(0, int(total or 0))
-    if live_pull:
-        stored = int(user.used_traffic or 0)
-        if stored != truth:
-            logger.info(
-                "live-pull usage snap user=%s stored=%s truth=%s",
-                getattr(user, "username", "?"),
-                stored,
-                truth,
-            )
-        return _assign_user_used_traffic(user, truth, allow_shrink=True)
-    return _assign_user_used_traffic(user, truth)
+    """A live pull can be partial. Only a deliberate reset may refund usage."""
+    return _assign_user_used_traffic(user, total)
 
 
 def apply_coefficient_period(account: PanelAccount, new_coeff: float) -> bool:
@@ -5172,6 +5154,11 @@ async def _remount_freeze_marks(
     if not account_flags:
         return
     async with AsyncSessionLocal() as sdb:
+        status = await sdb.scalar(
+            select(User.status).where(User.id == user_id).with_for_update()
+        )
+        if status not in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
+            return
         result = await sdb.execute(
             select(PanelAccount).where(PanelAccount.user_id == int(user_id))
         )
@@ -5488,7 +5475,7 @@ async def sync_modify_user(
                     and got > before
                 )
                 if not stale_revive:
-                    account.used_traffic = got
+                    account.used_traffic = max(int(account.used_traffic or 0), got)
                     if hasattr(account, "last_remote_raw"):
                         account.last_remote_raw = got
             account.error_message = QUOTA_FROZEN_MARK if blocked else None
@@ -5531,20 +5518,15 @@ async def sync_modify_user(
                     account.links_by_group = None
                 except Exception:  # noqa: BLE001
                     pass
-            # Not-found orphans are already offline — mark frozen so watch
-            # does not keep retrying forever and leave the user half-cut.
-            if _is_not_found_err(res.error):
-                account.status = PanelAccountStatus.active
-                account.error_message = QUOTA_FROZEN_MARK
-            else:
-                account.status = PanelAccountStatus.error
-                account.error_message = msg
-                logger.warning(
-                    "failed to freeze remote user=%s panel=%s: %s",
-                    uname_safe,
-                    account.panel_id,
-                    msg,
-                )
+            # A proxy or an alias can return 404 while the real account is live.
+            account.status = PanelAccountStatus.error
+            account.error_message = msg
+            logger.warning(
+                "failed to freeze remote user=%s panel=%s: %s",
+                uname_safe,
+                account.panel_id,
+                msg,
+            )
         elif was_ok and not _is_not_found_err(res.error):
             account.error_message = None
             logger.warning(
@@ -5611,7 +5593,7 @@ async def sync_modify_user(
                     [
                         (
                             int(account.id),
-                            bool(res.success) or _is_not_found_err(res.error),
+                            bool(res.success),
                         )
                         for (account, _p, _pl), res in zip(other_jobs, other_res)
                     ],
@@ -5644,8 +5626,7 @@ async def sync_modify_user(
                             [
                                 (
                                     int(account.id),
-                                    bool(res.success)
-                                    or _is_not_found_err(res.error),
+                                    bool(res.success),
                                 )
                                 for (account, _p, _pl), res in zip(
                                     other_jobs, other_res
@@ -5832,7 +5813,11 @@ async def _modify_user_all_names(
 
     async def _one(name: str) -> AdapterResult:
         p = replace(payload, username=name, config=dict(payload.config or {}))
-        return await asyncio.wait_for(adapter.modify_user(p), timeout=timeout)
+        result = await asyncio.wait_for(adapter.modify_user(p), timeout=timeout)
+        # Older PasarGuard workers report failed ID lookups as ghost successes.
+        if isinstance(result.raw, dict) and result.raw.get("astra_ghost_frozen"):
+            return _fail_result("remote disable not confirmed")
+        return result
 
     last = _fail_result("modify failed")
     if freeze_only:
@@ -6991,6 +6976,7 @@ async def retry_all_failed_accounts(
     probe_timeout: float = 12.0,
     concurrency: int = 20,
     limit_accounts: int | None = None,
+    account_ids: list[int] | None = None,
 ) -> dict:
     """Retry every error/pending account across live panels.
 
@@ -6998,14 +6984,14 @@ async def retry_all_failed_accounts(
     with ``get_usage`` so already-provisioned remotes clear sticky false errors.
     """
     async with _bulk_retry_lock:
-        sweep = await sweep_stale_panel_errors(db)
+        sweep = {} if account_ids is not None else await sweep_stale_panel_errors(db)
         stats = await _retry_all_failed_accounts_inner(
             db,
             overall_timeout=overall_timeout,
             per_remote_timeout=per_remote_timeout,
             probe_timeout=probe_timeout,
             concurrency=concurrency,
-            limit_accounts=limit_accounts,
+            limit_accounts=limit_accounts, account_ids=account_ids,
         )
         stats["swept_active"] = int(sweep.get("swept_active") or 0)
         stats["swept_pending"] = int(sweep.get("swept_pending") or 0)
@@ -7047,6 +7033,7 @@ async def _retry_all_failed_accounts_inner(
     probe_timeout: float,
     concurrency: int,
     limit_accounts: int | None,
+    account_ids: list[int] | None = None,
 ) -> dict:
     t0 = time.monotonic()
     stats = _empty_retry_all_stats()
@@ -7072,7 +7059,8 @@ async def _retry_all_failed_accounts_inner(
             .join(Panel, Panel.id == PanelAccount.panel_id)
             .join(User, User.id == PanelAccount.user_id)
             .where(
-                PanelAccount.status.in_(
+                PanelAccount.id.in_(account_ids) if account_ids is not None else True,
+                PanelAccount.status == PanelAccountStatus.error if account_ids is not None else PanelAccount.status.in_(
                     (PanelAccountStatus.error, PanelAccountStatus.pending)
                 ),
                 Panel.is_active.is_(True),
@@ -7296,6 +7284,7 @@ async def _retry_all_failed_accounts_inner(
     stats["panels_ok"] = panels_ok_names
     stats["panels_down"] = panels_down_names
     stats["panels_down_detail"] = panels_down_detail
+    stats["skipped_unreachable"] = skipped
     stats["attempted"] = len(reachable)
 
     if not reachable:
@@ -7394,7 +7383,13 @@ async def _retry_all_failed_accounts_inner(
         pid = int(panel.id)
         if pid not in adapters:
             # Plain copy — commit + long remote I/O must not touch ORM Panel.
-            adapters[pid] = get_adapter(_freeze_panel_for_bg(panel))
+            adapter = get_adapter(_freeze_panel_for_bg(panel))
+            if account_ids is not None and panel.worker_id and panel.type != PanelType.astra:
+                from app.services.worker_client import WorkerRoutedAdapter
+                if not isinstance(adapter, WorkerRoutedAdapter):
+                    raise RuntimeError(f"No route for worker {panel.worker_id}")
+                adapter.require_worker = True
+            adapters[pid] = adapter
 
     sem = asyncio.Semaphore(max(4, min(int(concurrency), 32)))
     create_timeout = float(per_remote_timeout)
@@ -7415,7 +7410,7 @@ async def _retry_all_failed_accounts_inner(
                             adapter.modify_user(payload),  # type: ignore[attr-defined]
                             timeout=create_timeout,
                         )
-                        if mod.success:
+                        if mod.success or (account_ids is not None and not _is_not_found_err(mod.error)):
                             return mod
                         # Hard network refuse — don't spam create
                         if (
@@ -7448,8 +7443,11 @@ async def _retry_all_failed_accounts_inner(
                         )
                         if verified:
                             return verified
-                    except Exception:  # noqa: BLE001
-                        pass
+                        if account_ids is not None:
+                            return _fail_result("Timeout waiting for panel response")
+                    except Exception as exc:  # noqa: BLE001
+                        if account_ids is not None:
+                            return _fail_result(_exc_msg(exc))
 
                 # Already exists? Do not create a second remote user.
                 verified = await _verify_remote_user_exists(
@@ -7468,7 +7466,7 @@ async def _retry_all_failed_accounts_inner(
                     astra_username=astra_username or payload.username,
                     panel_id=int(job["panel_id"]),
                     timeout=create_timeout,
-                    max_alias_attempts=1,
+                    max_alias_attempts=0 if account_ids is not None else 1,
                     probe_timeout=min(6.0, verify_timeout),
                 )
         except asyncio.CancelledError:
@@ -7590,6 +7588,9 @@ async def _retry_all_failed_accounts_inner(
 
         if remote.success and panel is not None:
             await _apply_success(account, panel, payload, remote, user_name)
+        elif account_ids is not None and ("worker unreachable" in (remote.error or "").lower() or _is_timeout_err(remote.error)):
+            stats["skipped_unreachable"] += 1
+            continue
         elif _is_hard_down_err(remote.error):
             account.status = PanelAccountStatus.error
             account.error_message = _format_remote_error(
@@ -7614,6 +7615,8 @@ async def _retry_all_failed_accounts_inner(
         await db.flush()
         await db.commit()
     except Exception as exc:  # noqa: BLE001
+        if account_ids is not None:
+            raise
         logger.warning("retry-all flush/commit failed: %s", _exc_msg(exc))
         try:
             await db.rollback()
@@ -9459,7 +9462,7 @@ async def hydrate_share_links(
             if item.get("uuid"):
                 account.uuid = item["uuid"]
             if item.get("used_traffic") is not None:
-                account.used_traffic = int(item["used_traffic"])
+                account.used_traffic = max(int(account.used_traffic or 0), int(item["used_traffic"]))
             panel = account.panel
             if panel is not None:
                 panel.last_ok_at = now
@@ -9816,7 +9819,7 @@ async def hydrate_share_links_pool_safe(
                 if item.get("uuid"):
                     account.uuid = item["uuid"]
                 if item.get("used_traffic") is not None:
-                    account.used_traffic = int(item["used_traffic"])
+                    account.used_traffic = max(int(account.used_traffic or 0), int(item["used_traffic"]))
                 if account.panel is not None:
                     account.panel.last_ok_at = now
                 updated += 1
@@ -10392,7 +10395,7 @@ async def recount_user_usage_pool_safe(user_id: int) -> int:
                 # Absolute meters on panel_accounts — always match users.used
                 # to Σ weighted (stops 836↔841 sticky/partial flicker).
                 total = await recount_user_used_traffic(
-                    db, user, accounts, allow_shrink=True
+                    db, user, accounts, allow_shrink=False
                 )
                 await activate_on_hold_if_used(db, user)
                 await enforce_user_quota(db, user)
@@ -10445,7 +10448,7 @@ async def reconcile_user_usage_if_inflated(
             return None
         before_status = user.status
         after = await recount_user_used_traffic(
-            db, user, accounts, allow_shrink=True
+            db, user, accounts, allow_shrink=False
         )
         changed = await enforce_user_quota(db, user)
         if user.status == UserStatus.active:
@@ -10947,7 +10950,7 @@ async def refresh_usage(
             if not client:
                 continue
             got = int(client.used_up or 0) + int(client.used_down or 0)
-            account.used_traffic = got
+            account.used_traffic = max(int(account.used_traffic or 0), got)
             account.last_sync_at = datetime.now(timezone.utc)
             if user.status == UserStatus.on_hold and got > 0:
                 setattr(user, "_hold_remote_activated", True)
@@ -11486,7 +11489,7 @@ async def _refresh_usage_pool_safe_inner(
                                 got = int(client.used_up or 0) + int(
                                     client.used_down or 0
                                 )
-                                account.used_traffic = got
+                                account.used_traffic = max(int(account.used_traffic or 0), got)
                                 account.last_sync_at = now
                         await sdb.commit()
                 except Exception:  # noqa: BLE001
@@ -12269,15 +12272,6 @@ async def _freeze_pasarguard_limited_accounts(
                             acc.last_sync_at = datetime.now(timezone.utc)
                             return True
                         err_l = (res.error or "").lower()
-                        # Already gone on remote ⇒ traffic already cut
-                        if any(
-                            x in err_l
-                            for x in ("not found", "یافت نشد", "وجود ندارد")
-                        ):
-                            acc.status = PanelAccountStatus.active
-                            acc.error_message = QUOTA_FROZEN_MARK
-                            acc.last_sync_at = datetime.now(timezone.utc)
-                            return True
                         if (
                             "admin is limited" in err_l
                             or "write actions blocked" in err_l
@@ -12395,6 +12389,7 @@ async def _freeze_quota_users(
     concurrency: int = 2,
     wall: float = 45.0,
     thorough: bool = False,
+    pending_only: bool = False,
 ) -> tuple[int, int]:
     """Disable every remote config for exhausted users (PasarGuard /disabled first).
 
@@ -12432,9 +12427,19 @@ async def _freeze_quota_users(
                     return True
                 if not may_freeze(user):
                     return True
+                targets = None
+                if pending_only:
+                    targets = {
+                        int(a.panel_id) for a in user.panel_accounts
+                        if a.status != PanelAccountStatus.deleted
+                        and a.error_message != QUOTA_FROZEN_MARK
+                    }
+                    if not targets:
+                        return True
                 await sync_modify_user(
                     db,
                     user,
+                    only_panel_ids=targets,
                     remote_timeout=max(
                         float(remote_timeout), 14.0 if thorough else 8.0
                     ),

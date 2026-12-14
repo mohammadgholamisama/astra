@@ -43,6 +43,8 @@ async def _amain() -> None:
         _hot_usage_loop,
         _outbound_health_loop,
         _priority_usage_loop,
+        _retry_unconfirmed_freezes_loop,
+        _telegram_backup_loop,
         _usage_sync_loop,
         _worker_probe_loop,
     )
@@ -81,6 +83,9 @@ async def _amain() -> None:
 
     tasks = [
         asyncio.create_task(monitor_loop(), name="astra-resource-alerts"),
+        asyncio.create_task(
+            _retry_unconfirmed_freezes_loop(), name="astra-freeze-retry"
+        ),
         asyncio.create_task(_delayed(_usage_sync_loop, 90), name="astra-usage-sync"),
         asyncio.create_task(_delayed(_fleet_usage_loop, 75), name="astra-fleet-usage"),
         asyncio.create_task(_delayed(_hot_usage_loop, 40), name="astra-hot-usage"),
@@ -107,6 +112,7 @@ async def _amain() -> None:
         asyncio.create_task(
             _empty_user_coverage_heal_loop(), name="astra-empty-coverage-heal"
         ),
+        asyncio.create_task(_telegram_backup_loop(), name="astra-telegram-backup"),
         asyncio.create_task(pool_guardian_loop(), name="astra-db-pool-guard"),
     ]
     logger.info("astra-bg running tasks=%s", len(tasks))

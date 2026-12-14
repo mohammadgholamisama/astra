@@ -13,7 +13,10 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
+    inspect,
+    select,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -91,6 +94,23 @@ class User(Base):
         order_by="UserGroup.sort_order, UserGroup.id",
     )
     panel_accounts = relationship("PanelAccount", back_populates="user", cascade="all, delete-orphan")
+
+
+@event.listens_for(User, "before_update")
+def _keep_published_usage_floor(mapper, connection, user):
+    """Serialize competing meter increases. Explicit quota resets can decrease usage."""
+    history = inspect(user).attrs.used_traffic.history
+    if not history.added or not history.deleted:
+        return
+    previous = int(history.deleted[0] or 0)
+    if int(user.used_traffic or 0) <= previous:
+        return
+    stored = connection.scalar(
+        select(User.used_traffic).where(User.id == user.id).with_for_update()
+    )
+    if stored is not None:
+        # A concurrent reset invalidates a sample from the previous period.
+        user.used_traffic = stored if stored < previous else max(stored, user.used_traffic)
 
 
 class PanelAccount(Base):
