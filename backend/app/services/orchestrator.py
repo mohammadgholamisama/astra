@@ -10209,6 +10209,7 @@ _LAST_LEFTOVER_FPS: dict[int, set[str]] = {}
 # 4 is enough with Worker offload; 8 stampeded QueuePool after restart.
 # Fleet sync can include slow quota writes. Reserve pull capacity for open subs.
 _USAGE_SYNC_GATE = asyncio.Semaphore(3)
+_SUB_DIRECT_BACKOFF: dict[int, float] = {}
 _USAGE_PULL_GATE = asyncio.Semaphore(4)
 # Per-user 5s single-flight: concurrent /sub + admin views coalesce.
 _USAGE_FLIGHT: dict[int, asyncio.Future] = {}
@@ -11222,6 +11223,7 @@ async def refresh_usage_pool_safe(
     *,
     force: bool = False,
     quick: bool = True,
+    sub_live: bool = False,
     admin_check: bool = False,
 ) -> tuple[int, bool, bool, str]:
     """Like refresh_usage but never holds a pool connection during remote HTTP.
@@ -11279,7 +11281,7 @@ async def refresh_usage_pool_safe(
         else:
             async with _USAGE_PULL_GATE:
                 result = await _refresh_usage_pool_safe_inner(
-                    uid, force=force, quick=quick, admin_check=False
+                    uid, force=force, quick=quick, admin_check=False, sub_live=sub_live
                 )
         if not fut.done():
             fut.set_result(result)
@@ -11313,6 +11315,7 @@ async def _refresh_usage_pool_safe_inner(
     *,
     force: bool = False,
     quick: bool = True,
+    sub_live: bool = False,
     admin_check: bool = False,
 ) -> tuple[int, bool, bool, str]:
     from app.core.database import AsyncSessionLocal
@@ -11502,6 +11505,17 @@ async def _refresh_usage_pool_safe_inner(
         per_try = 10.0
         panel_conc = 5
     results: dict[int, AdapterResult] = {}
+    # Prioritize the busiest two PasarGuard meters on an interactive refresh.
+    # Other meters still run through the normal bounded worker path.
+    direct_ids = set()
+    if sub_live:
+        pullable.sort(key=lambda item: item[4], reverse=True)
+        candidates = [
+            aid for aid, panel, _, _, _ in pullable
+            if panel.type == PanelType.pasarguard
+            and time.monotonic() >= _SUB_DIRECT_BACKOFF.get(int(panel.id), 0)
+        ]
+        direct_ids = set(candidates[:2])
     # Rate-limit timeout spam (one line per panel per 60s).
     _usage_warn_ts: dict[int, float] = getattr(
         refresh_usage_pool_safe, "_warn_ts", {}
@@ -11522,9 +11536,8 @@ async def _refresh_usage_pool_safe_inner(
         )
 
         pid = int(panel.id)
-        # Background pulls honor the circuit. Admin «چک مصرف» must still read
-        # the panel — skipping here left the previous inflated meter on screen.
-        if panel_circuit_open(pid) and not admin_check:
+        circuit_open = panel_circuit_open(pid)
+        if circuit_open and not admin_check and aid not in direct_ids:
             return
         # Exact stored remote only — never spray _g/_p aliases (404 storms).
         name = (uname or "").strip()
@@ -11532,6 +11545,20 @@ async def _refresh_usage_pool_safe_inner(
             return
         adapter = get_adapter(panel)
         try:
+            if aid in direct_ids and not getattr(adapter, "require_worker", False):
+                local = getattr(adapter, "_local", adapter)
+                try:
+                    direct = await asyncio.wait_for(
+                        local.get_usage(name, rid, expand_links=False), timeout=2.5
+                    )
+                    if direct.success and direct.remote_username == name:
+                        results[aid] = direct
+                        return
+                except Exception:
+                    logger.debug("subscription direct probe failed panel=%s", pid)
+                _SUB_DIRECT_BACKOFF[pid] = time.monotonic() + 30
+                if circuit_open or local is adapter:
+                    return
             try:
                 try:
                     coro = adapter.get_usage(  # type: ignore[call-arg]

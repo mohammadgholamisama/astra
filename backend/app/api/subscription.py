@@ -622,7 +622,7 @@ async def _bg_usage_pull(user_id: int) -> None:
                 try:
                     await asyncio.wait_for(
                         refresh_usage_pool_safe(
-                            int(user_id), force=True, quick=True
+                            int(user_id), force=True, quick=True, sub_live=True
                         ),
                         timeout=12.0,
                     )
@@ -660,7 +660,7 @@ async def _bg_usage_pull(user_id: int) -> None:
             try:
                 after, _activated, changed, _status = await asyncio.wait_for(
                     refresh_usage_pool_safe(
-                        int(user_id), force=True, quick=True
+                        int(user_id), force=True, quick=True, sub_live=True
                     ),
                     timeout=16.0,
                 )

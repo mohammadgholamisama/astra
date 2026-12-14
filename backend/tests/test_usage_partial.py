@@ -33,14 +33,18 @@ class PartialUsageTests(unittest.IsolatedAsyncioTestCase):
                 if panel.id == 2:
                     await release.wait()
                     return orch.AdapterResult(success=False, error="timeout")
-                return orch.AdapterResult(success=True, used_traffic=250)
-            return AsyncMock(get_usage=AsyncMock(side_effect=read))
+                return orch.AdapterResult(success=True, used_traffic=250, remote_username="alice")
+            proxy = AsyncMock(require_worker=False)
+            proxy._local.get_usage.side_effect = read
+            proxy.get_usage.side_effect = AssertionError("unexpected worker fallback")
+            return proxy
 
-        with patch("app.core.database.AsyncSessionLocal", sessions), \
+        with patch("app.core.panel_circuit.panel_circuit_open", return_value=True), \
+             patch("app.core.database.AsyncSessionLocal", sessions), \
              patch("app.services.usage_priority.enqueue_user_remotes", AsyncMock()), \
              patch.object(orch, "get_adapter", side_effect=adapter), \
              patch("app.api.subscription.invalidate_user_feed_cache", side_effect=lambda uid: published.set()):
-            task = asyncio.create_task(orch._refresh_usage_pool_safe_inner(1, force=True))
+            task = asyncio.create_task(orch._refresh_usage_pool_safe_inner(1, force=True, sub_live=True))
             try:
                 await asyncio.wait_for(published.wait(), 3)
                 async with sessions() as db:
