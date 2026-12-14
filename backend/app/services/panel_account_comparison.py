@@ -49,6 +49,17 @@ def install(connection):
         )
     """)
     connection.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS astra_comparison_discrepancies (
+          panel_id integer REFERENCES panels(id) ON DELETE CASCADE,
+          sampled_at timestamptz NOT NULL,
+          remote_id text NOT NULL, user_id integer NOT NULL,
+          remote_before bigint, remote_after bigint NOT NULL,
+          astra_before bigint, astra_after bigint NOT NULL,
+          catchup bigint,
+          PRIMARY KEY(panel_id, sampled_at, remote_id)
+        )
+    """)
+    connection.exec_driver_sql("""
         ALTER TABLE astra_account_comparison_runs
           ADD COLUMN IF NOT EXISTS remote_total bigint,
           ADD COLUMN IF NOT EXISTS remote_count integer,
@@ -101,17 +112,28 @@ WITH previous AS MATERIALIZED (
      AND b.sampled_at=p.sampled_at
     WHERE p.identity_key=:identity AND p.sampled_at < :sampled
       AND p.sampled_at >= CAST(:sampled AS timestamptz) - interval '75 minutes'
-), changes AS (
-    SELECT count(*) FILTER(WHERE remote>=old_remote AND raw>=old_raw) AS compared,
-           count(*) FILTER(WHERE remote<old_remote OR raw<old_raw) AS resets,
-           coalesce(sum(remote-old_remote) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS remote,
-           coalesce(sum(raw-old_raw) FILTER(WHERE remote>=old_remote AND raw>=old_raw),0) AS raw,
-           -- Only the increase beyond new remote traffic, bounded by the
-           -- prior deficit, can be identified as catch-up by these snapshots.
-           sum(least(greatest(old_remote-old_raw,0),
-                     greatest((raw-old_raw)-(remote-old_remote),0)))
-               FILTER(WHERE remote>=old_remote AND raw>=old_raw) AS catchup
+), measured AS MATERIALIZED (
+    SELECT *, remote-old_remote AS remote_growth, raw-old_raw AS astra_growth,
+           CASE WHEN remote>=old_remote AND raw>=old_raw THEN
+             least(greatest(old_remote-old_raw,0),
+                   greatest((raw-old_raw)-(remote-old_remote),0))
+           END AS catchup
     FROM paired
+), changes AS (
+    SELECT count(catchup) AS compared,
+           count(*) FILTER(WHERE catchup IS NULL) AS resets,
+           coalesce(sum(remote_growth) FILTER(WHERE catchup IS NOT NULL),0) AS remote,
+           coalesce(sum(astra_growth) FILTER(WHERE catchup IS NOT NULL),0) AS raw,
+           sum(catchup) AS catchup
+    FROM measured
+), discard_old_discrepancies AS (
+    DELETE FROM astra_comparison_discrepancies
+    WHERE panel_id=:pid AND sampled_at < CAST(:sampled AS timestamptz) - interval '48 hours'
+), record_discrepancies AS (
+    INSERT INTO astra_comparison_discrepancies
+      (panel_id,sampled_at,remote_id,user_id,remote_before,remote_after,astra_before,astra_after,catchup)
+    SELECT :pid,:sampled,remote_id,user_id,old_remote,remote,old_raw,raw,catchup
+    FROM measured WHERE catchup IS NULL OR remote_growth<>astra_growth
 ), to_probe AS (
     SELECT m.name
     FROM matched m JOIN users u ON u.id=m.user_id
@@ -433,7 +455,8 @@ def hourly_totals(rows):
                 break
             if seconds >= 3000:
                 candidates.append((abs(seconds - 3600), index))
-        if not candidates and end == 0 and index > end and (rows[end]["sampled_at"] - rows[end + 1]["sampled_at"]).total_seconds() < 3000:
+        next_duration = (last["sampled_at"] - rows[end + 1]["sampled_at"]).total_seconds()
+        if not candidates and end == 0 and 0 < next_duration < 3000:
             start = end + 1
         elif not candidates:
             end += 1
@@ -454,6 +477,8 @@ def hourly_totals(rows):
             complete=complete,
             paired_remote=sum(r["remote_delta"] for r in window[:-1]) if valid else None,
             paired_astra=sum(r["raw_delta"] for r in window[:-1]) if valid else None,
+            catchup=sum(r["catchup_bytes"] for r in window[:-1])
+            if valid and all(r["catchup_bytes"] is not None for r in window[:-1]) else None,
             resets=sum(r["resets"] for r in window[:-1]),
         ))
         end = start

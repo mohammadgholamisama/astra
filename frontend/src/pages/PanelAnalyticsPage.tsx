@@ -129,7 +129,7 @@ type AccountInterval = {
 type HourTotals = {
   start: string; end: string; complete: boolean;
   remote: (number | null)[]; astra: (number | null)[]; counts: number[];
-  paired_remote: number | null; paired_astra: number | null; resets: number;
+  paired_remote: number | null; paired_astra: number | null; catchup: number | null; resets: number;
 };
 
 type AccountComparison = AccountInterval & {
@@ -162,6 +162,8 @@ function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
     pair[1] == null || pair[0] == null ? null : pair[1] - pair[0];
   const remote = delta(hour.remote);
   const astra = delta(hour.astra);
+  const comparable = hour.paired_remote != null && hour.paired_astra != null && hour.catchup != null;
+  const adjusted = comparable ? hour.paired_astra! - hour.catchup! : null;
   const display = (n: number | null) => n == null ? "ناموجود" :
     n < 0 ? "کاهش " + formatTraffic(-n) : formatTraffic(n);
   const [p0, p1, a0, a1] = hour.counts;
@@ -171,18 +173,19 @@ function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
     {elapsed < 3000 && <small className="muted">برای مقایسهٔ یک‌ساعته هنوز دو نمونه با فاصلهٔ مناسب نداریم.</small>}
     <b>از {stamp(hour.start)} تا {stamp(hour.end)}</b>
     <div className="muted">مدت واقعی · {duration}</div>
-    <div className="pan-modal-stats pan-modal-stats-2">
-      <article><span>پاسارگاد</span><b>{display(remote)}</b></article>
-      <article><span>آسترا</span><b>{display(astra)}</b></article>
-    </div>
-    {!hour.complete ? <p className="meter-warn">برداشت ناقص است. اعداد فقط مربوط به حساب‌های خوانده‌شده‌اند.</p>
-      : remote != null && astra != null && (remote < 0 || astra < 0 ?
-        <p className="meter-warn">جمع شمارنده کاهش یافته و مصرف این بازه قابل تعیین نیست.</p> :
-        <p className="meter-result">اختلاف رشد دو جمع · {gapText(remote - astra)}</p>)}
+    {comparable ? <>
+      <div className="pan-modal-stats pan-modal-stats-2">
+        <article><span>پاسارگاد · حساب‌های مشترک</span><b>{display(hour.paired_remote)}</b></article>
+        <article><span>آسترا · پس از کسر ثبت دیرهنگام</span><b>{display(adjusted)}</b></article>
+      </div>
+      <p className="meter-result">اختلاف برآوردی بازه · {gapText(hour.paired_remote! - adjusted!)}</p>
+      <small className="muted">از {display(hour.paired_astra)} ثبت آسترا، حداقل {display(hour.catchup)} مربوط به مصرف عقب‌مانده بود.</small>
+    </> : <p className="muted">دادهٔ کافی برای تفکیک مصرف این بازه و ثبت دیرهنگام وجود ندارد.</p>}
+    {!hour.complete && <p className="meter-warn">فهرست پاسارگاد در یکی از برداشت‌ها ناقص بود.</p>}
     {(p0 !== p1 || a0 !== a1 || hour.resets > 0) &&
       <small className="meter-warn">تعداد حساب‌ها تغییر کرده یا شمارنده‌ای کاهش یافته است. این تغییر روی جمع کل اثر دارد.</small>}
     <details>
-      <summary>بررسی محاسبه و تعداد حساب‌ها</summary>
+      <summary>تغییر جمع کل دو پنل و تعداد حساب‌ها</summary>
       <div className="meter-scroll"><table>
         <thead><tr><th>مجموع بایت</th><th>شروع</th><th>پایان</th><th>تغییر</th></tr></thead>
         <tbody>{[hour.remote, hour.astra].map((pair, i) => <tr key={i}>
@@ -191,11 +194,7 @@ function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
           <td>{bytes(pair[1])}<small>{toFaDigits(hour.counts[2*i+1])} حساب</small></td>
           <td>{bytes(delta(pair))}</td></tr>)}</tbody>
       </table></div>
-      {hour.paired_remote != null && hour.paired_astra != null && <>
-        <p>جمع افزایش حساب‌های مشترک در هر دو برداشت متوالی</p>
-        <p>پاسارگاد {display(hour.paired_remote)} · آسترا {display(hour.paired_astra)}</p>
-        <small>هر حساب در هر مرحله یک بار شمرده شده است. موارد کاهش شمارنده کنار گذاشته شده‌اند.</small>
-      </>}
+      {remote != null && astra != null && <small>اختلاف تغییر جمع کل · {gapText(remote - astra)}</small>}
     </details>
   </section>;
 }
