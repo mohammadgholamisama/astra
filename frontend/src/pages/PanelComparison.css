@@ -1,0 +1,33 @@
+.pan-detail-modal { overflow-y: auto; }
+.meter-box {
+  padding: 14px;
+  margin: 14px 0;
+  line-height: 1.9;
+  border: 1px solid rgba(120,150,180,.25);
+  border-radius: 14px;
+}
+.meter-box h4 { margin: 0 0 6px; }
+.meter-scroll { overflow-x: auto; }
+.meter-scroll table { width: 100%; font-size: .83rem; border-collapse: collapse; }
+.meter-scroll th, .meter-scroll td {
+  text-align: start;
+  padding: 8px 6px;
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(120,150,180,.18);
+}
+.meter-scroll th, .meter-scroll td small { color: var(--muted); }
+.meter-scroll td small { display: block; }
+.meter-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.meter-controls button {
+  font: inherit; color: inherit; cursor: pointer; border-radius: 10px;
+  padding: 5px 12px; background: transparent; border: 1px solid rgba(120,150,180,.3);
+}
+.meter-controls button[aria-pressed=true] { border-color: #16b9a2; background: rgba(22,185,162,.15); }
+.meter-warn { color: #d98b22; }
+.pan-chart-col > i.meter-missing { height: 5px; background: #d98b22; }
+.pan-detail-modal .pan-chart-cols { gap: 1px; }
+.pan-detail-modal .pan-chart-col { min-width: 0; }
+.pan-detail-modal .pan-chart-col > span { font-size: .6rem; }
+@media (max-width: 640px) {
+  .pan-detail-modal .pan-chart-col:nth-child(even) > span { visibility: hidden; }
+}

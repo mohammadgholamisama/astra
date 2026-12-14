@@ -267,6 +267,15 @@ async def _bump_panel_hour(
     peak_bps: float,
     online_n: int,
 ) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+        await db.execute(text("""
+            UPDATE panel_usage_hour_buckets SET active_seconds=least(3600,active_seconds+:seconds),
+                peak_bps=greatest(peak_bps,:peak), sample_count=sample_count+1,
+                online_peak=greatest(online_peak,:online), online_sum=online_sum+:online
+            WHERE panel_id=:pid AND hour_ts=:hour
+        """), dict(seconds=active_seconds, peak=peak_bps, online=online_n, pid=panel_id, hour=hour_ts))
+        return
     row = (
         await db.execute(
             select(PanelUsageHourBucket).where(
@@ -581,7 +590,7 @@ async def _astra_client_raw_by_panel(db: AsyncSession) -> dict[int, int]:
 
 
 async def live_panel_raw_and_weighted(
-    db: AsyncSession,
+    db: AsyncSession, *, only_panel: int | None = None,
 ) -> dict[int, dict[str, int]]:
     """Σ raw and Σ (raw × coefficient) per panel — SQL-aggregated (fast).
 
@@ -603,44 +612,73 @@ async def live_panel_raw_and_weighted(
         claim[(int(pid), int(gid))] = c
         panel_max[int(pid)] = max(float(panel_max.get(int(pid), 0.0)), c)
 
-    rows = (
-        await db.execute(
-            select(
-                PanelAccount.panel_id,
-                PanelAccount.group_id,
-                PanelAccount.applied_coefficient,
-                func.coalesce(func.sum(PanelAccount.used_traffic), 0),
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import text
+        # A remote can belong to several groups. Pick the largest meter
+        # once, and apply the coefficient only to bytes after its anchor.
+        totals = await db.execute(text("""
+            WITH meters AS (
+                SELECT DISTINCT ON (panel_id,user_id,identity_key)
+                    panel_id,user_id,identity_key,used_traffic,coeff_anchor_weighted,
+                    coeff_anchor_raw,applied_coefficient
+                FROM (
+                    SELECT panel_id,user_id,id,used_traffic,coeff_anchor_weighted,
+                           coeff_anchor_raw,applied_coefficient,status,
+                           coalesce(nullif(lower(trim(remote_username)),''),remote_id,
+                                    '#' || id::text) AS identity_key
+                    FROM panel_accounts WHERE used_traffic > 0
+                     AND (CAST(:only_panel AS integer) IS NULL OR panel_id=:only_panel)
+                ) a
+                ORDER BY panel_id,user_id,identity_key,used_traffic DESC,
+                         (status='deleted'),id
             )
-            .where(
-                PanelAccount.status.in_(
-                    (
-                        PanelAccountStatus.active,
-                        PanelAccountStatus.error,
-                        PanelAccountStatus.deleted,
+            SELECT panel_id,sum(used_traffic),
+                   sum(coalesce(coeff_anchor_weighted,0) +
+                       round(greatest(0,used_traffic-coalesce(coeff_anchor_raw,0))
+                             *coalesce(applied_coefficient,1))::bigint)
+            FROM meters GROUP BY panel_id
+        """), {"only_panel": only_panel})
+        out = {int(pid): {"raw": int(raw), "weighted": int(weighted)}
+               for pid, raw, weighted in totals}
+    else:
+        rows = (
+            await db.execute(
+                select(
+                    PanelAccount.panel_id,
+                    PanelAccount.group_id,
+                    PanelAccount.applied_coefficient,
+                    func.coalesce(func.sum(PanelAccount.used_traffic), 0),
+                )
+                .where(
+                    PanelAccount.status.in_(
+                        (
+                            PanelAccountStatus.active,
+                            PanelAccountStatus.error,
+                            PanelAccountStatus.deleted,
+                        )
                     )
                 )
+                .group_by(
+                    PanelAccount.panel_id,
+                    PanelAccount.group_id,
+                    PanelAccount.applied_coefficient,
+                )
             )
-            .group_by(
-                PanelAccount.panel_id,
-                PanelAccount.group_id,
-                PanelAccount.applied_coefficient,
-            )
-        )
-    ).all()
+        ).all()
 
-    out: dict[int, dict[str, int]] = {}
-    for pid, gid, applied, raw in rows:
-        pid_i = int(pid)
-        raw_i = max(0, int(raw or 0))
-        if applied is not None:
-            coeff = norm_coeff(applied)
-        elif gid is not None:
-            coeff = claim.get((pid_i, int(gid)), panel_max.get(pid_i, 1.0) or 1.0)
-        else:
-            coeff = panel_max.get(pid_i, 1.0) or 1.0
-        slot = out.setdefault(pid_i, {"raw": 0, "weighted": 0})
-        slot["raw"] += raw_i
-        slot["weighted"] += int(weighted_bytes(raw_i, coeff))
+        out: dict[int, dict[str, int]] = {}
+        for pid, gid, applied, raw in rows:
+            pid_i = int(pid)
+            raw_i = max(0, int(raw or 0))
+            if applied is not None:
+                coeff = norm_coeff(applied)
+            elif gid is not None:
+                coeff = claim.get((pid_i, int(gid)), panel_max.get(pid_i, 1.0) or 1.0)
+            else:
+                coeff = panel_max.get(pid_i, 1.0) or 1.0
+            slot = out.setdefault(pid_i, {"raw": 0, "weighted": 0})
+            slot["raw"] += raw_i
+            slot["weighted"] += int(weighted_bytes(raw_i, coeff))
 
     # Astra clients fill ONLY when a panel has no account rows yet.
     # Never prefer client Σ over accounts — sampler/marks use account Σ, and a
@@ -1276,19 +1314,12 @@ async def build_global_hourly_24h(
     hour_end = int(periods["hour_end"])
     g_start = grid_hour - 23 * 3600
 
-    # Cap absurd single-panel hour cells (lifetime dumps) before summing.
-    # ~225GB/h ≈ sustained 500Mbps — anything larger is almost never real traffic.
-    _MAX_PANEL_HOUR = 225 * 1024 * 1024 * 1024
     rows = (
         await db.execute(
             select(
                 PanelUsageHourBucket.hour_ts,
                 func.coalesce(
-                    func.sum(
-                        func.least(
-                            PanelUsageHourBucket.raw_bytes, _MAX_PANEL_HOUR
-                        )
-                    ),
+                    func.sum(PanelUsageHourBucket.raw_bytes),
                     0,
                 ),
             )
@@ -1300,6 +1331,10 @@ async def build_global_hourly_24h(
         )
     ).all()
     by_ts = {int(ts): int(raw or 0) for ts, raw in rows}
+    weights, coverage = await _recorded_weights(db, g_start)
+    weighted = {}
+    for (_, ts), size in weights.items():
+        weighted[ts] = weighted.get(ts, 0) + size
 
     global_hourly: list[dict[str, Any]] = []
     for i in range(24):
@@ -1309,7 +1344,8 @@ async def build_global_hourly_24h(
             {
                 "hour_ts": ts,
                 "raw_bytes": raw,
-                "weighted_bytes": raw,
+                "observed": ts in by_ts or ts in coverage,
+                "weighted_bytes": weighted.get(ts, raw),
                 "is_current": ts == grid_hour,
             }
         )
@@ -1323,15 +1359,11 @@ async def build_global_hourly_24h(
     return {
         "global_hourly": global_hourly,
         "raw_24h": int(raw_24h),
-        "weighted_24h": int(raw_24h),
+        "weighted_24h": sum(h["weighted_bytes"] for h in global_hourly),
         "raw_hour": int(raw_hour),
         "raw_day": int(raw_day),
         "source": "panel_usage_hour_buckets",
     }
-
-
-# One fleet hour above this is a gap-dump, not traffic (~350 Mbps sustained).
-_FLEET_HOUR_CAP = 160 * 1024 * 1024 * 1024
 
 
 async def fleet_period_bytes(
@@ -1366,7 +1398,7 @@ async def fleet_period_bytes(
     by_ts = {
         int(ts): int(raw or 0)
         for ts, raw in rows
-        if 0 < int(raw or 0) <= _FLEET_HOUR_CAP
+        if 0 < int(raw or 0)
     }
     if live_hour_ts:
         by_ts[int(live_hour_ts)] = max(0, int(live_hour_bytes or 0))
@@ -1401,11 +1433,15 @@ async def fleet_hour_of_day(
     by = [0] * 24
     for ts, raw in rows:
         raw_i = int(raw or 0)
-        if raw_i <= 0 or raw_i > _FLEET_HOUR_CAP:
+        if raw_i <= 0:
             continue
-        part = _overlap_bytes(int(ts), raw_i, int(start_ts), int(end_ts))
-        if part > 0:
-            by[_hod_index(int(ts), tz_offset_min)] += part
+        # Split half-hour timezones at the local clock boundary.
+        ts = int(ts)
+        split = ts + 3600 - (ts - tz_offset_min * 60) % 3600
+        part = _overlap_bytes(ts, raw_i, int(start_ts), int(end_ts))
+        first = _overlap_bytes(ts, raw_i, int(start_ts), min(split, int(end_ts)))
+        by[_hod_index(ts, tz_offset_min)] += first
+        by[_hod_index(split, tz_offset_min)] += part - first
     peak = max(range(24), key=lambda i: by[i]) if any(by) else None
     return by, peak, (by[peak] if peak is not None else 0)
 
@@ -2247,6 +2283,21 @@ def _chart_hour_bytes(*, live: int, bucket: int, pending: int) -> int:
     return min(live_i, max(0, int(bucket or 0)) + max(0, int(pending or 0)))
 
 
+async def _recorded_weights(db, start):
+    if db.get_bind().dialect.name != "postgresql":
+        return {}, set()
+    from sqlalchemy import text
+    coverage = set(await db.scalars(text(
+        "SELECT hour_ts FROM astra_meter_coverage WHERE hour_ts >= :start"
+    ), {"start": start}))
+    rows = await db.execute(text("""
+        SELECT panel_id, hour_ts, bytes FROM astra_panel_weighted_hours
+        WHERE hour_ts >= :start
+          AND hour_ts > (SELECT min(hour_ts) FROM astra_meter_coverage)
+    """), {"start": start})
+    return {(pid, ts): size for pid, ts, size in rows}, coverage
+
+
 async def build_panel_overview(
     db: AsyncSession,
     *,
@@ -2388,6 +2439,10 @@ async def build_panel_overview(
             )
         )
     ).all()
+    covered_hours = {int(row[1]) for row in bucket_rows}
+    weights, coverage = await _recorded_weights(db, g_start - 3600)
+    covered_hours.update(coverage)
+    day_weights = {}
     day_map: dict[int, int] = {}
     hour_map: dict[int, int] = {}
     raw_by_ts: dict[int, int] = {g_start + i * 3600: 0 for i in range(24)}
@@ -2404,9 +2459,11 @@ async def build_panel_overview(
         od = _overlap_bytes(ts_i, raw_i, day, day_end)
         if od:
             day_map[pid_i] = day_map.get(pid_i, 0) + od
+        weighted = weights.get((pid_i, ts_i), _scale_weighted(raw_i, live_r, live_w))
+        day_weights[pid_i] = day_weights.get(pid_i, 0) + _overlap_bytes(ts_i, weighted, day, day_end)
         if ts_i in raw_by_ts:
             raw_by_ts[ts_i] += raw_i
-            w_by_ts[ts_i] += _scale_weighted(raw_i, live_r, live_w)
+            w_by_ts[ts_i] += weighted
 
     rows: list[dict[str, Any]] = []
     total_live = 0
@@ -2458,14 +2515,16 @@ async def build_panel_overview(
         d = max(d, h)
         if bucket_d > 0 and bucket_d <= max(d, 1) * 2 + pending:
             d = max(d, min(live, bucket_d + pending) if live else bucket_d)
+        if db.get_bind().dialect.name == "postgresql":
+            h, d, pending = hour_map.get(pid, 0), bucket_d, 0
         if persist and st is not None:
             st.period_hour_ts = new_h_ts
             st.period_hour_raw = new_h_raw
             st.period_day_ts = new_d_ts
             st.period_day_raw = new_d_raw
             marks_touched = True
-        h_w = _scale_weighted(h, live, live_w)
-        d_w = _scale_weighted(d, live, live_w)
+        h_w = weights.get((pid, chart_hour), _scale_weighted(h, live, live_w))
+        d_w = day_weights.get(pid, _scale_weighted(d, live, live_w))
         total_live += live
         total_weighted += live_w
         total_pending += pending
@@ -2548,12 +2607,11 @@ async def build_panel_overview(
         ts = g_start + i * 3600
         raw_i = int(raw_by_ts.get(ts, 0))
         w_i = int(w_by_ts.get(ts, 0))
-        if w_i < raw_i:
-            w_i = raw_i
         global_hourly.append(
             {
                 "hour_ts": ts,
                 "raw_bytes": raw_i,
+                "observed": ts in covered_hours,
                 "weighted_bytes": w_i,
                 "is_current": ts == grid_hour,
             }
@@ -2689,7 +2747,7 @@ async def build_panel_detail(
     except Exception:  # noqa: BLE001
         logger.debug("astra sync before panel detail failed", exc_info=True)
     try:
-        usage_map = await live_panel_raw_and_weighted(db)
+        usage_map = await live_panel_raw_and_weighted(db, only_panel=int(panel_id))
     except Exception:  # noqa: BLE001
         logger.exception("live usage for panel detail failed")
         usage_map = {}
@@ -2705,6 +2763,8 @@ async def build_panel_detail(
     cursor = int(st.last_raw_total or 0)
     seeded = bool(st.last_sample_at is not None)
     pending = _pending_bytes(live=live_total, cursor=cursor, seeded=seeded)
+    if db.get_bind().dialect.name == "postgresql":
+        pending = 0
     bucket_h = await _sum_panel_hours(db, panel_id, hour, hour_end)
     bucket_d = await _sum_panel_hours(db, panel_id, day, day_end)
     cur_h = _chart_hour_bytes(
@@ -2713,7 +2773,9 @@ async def build_panel_detail(
     cur_d = _chart_hour_bytes(
         live=live_total, bucket=bucket_d, pending=pending
     )
-    if cur_d < cur_h:
+    if db.get_bind().dialect.name == "postgresql":
+        cur_h, cur_d = bucket_h, bucket_d
+    elif cur_d < cur_h:
         cur_d = cur_h
     st.period_hour_ts = hour
     st.period_hour_raw = max(0, live_total - cur_h)
@@ -2745,7 +2807,12 @@ async def build_panel_detail(
 
     series_start = grid_hour - 47 * 3600
     buckets = await _hour_rows_panel(db, panel_id, series_start, grid_hour + 3600)
+    weights, coverage = await _recorded_weights(db, series_start)
     by_h = {int(b.hour_ts): b for b in buckets}
+    cur_h_w = weights.get((panel_id, grid_hour), cur_h_w)
+    cur_d_w = sum(_overlap_bytes(ts, weights.get((panel_id, ts),
+                    _scale_weighted(b.raw_bytes, live_total, live_weighted)), day, day_end)
+                  for ts, b in by_h.items())
     hourly = []
     for i in range(48):
         ts = series_start + i * 3600
@@ -2760,6 +2827,9 @@ async def build_panel_detail(
             {
                 "hour_ts": ts,
                 "raw_bytes": raw,
+                "observed": b is not None or ts in coverage or raw > 0,
+                "weighted_bytes": weights.get((panel_id, ts), _scale_weighted(raw, live_total, live_weighted)),
+                "is_current": i == 47,
                 "avg_online": round(avg_online, 2),
                 "online_peak": int(b.online_peak or 0) if b else 0,
             }
@@ -2825,7 +2895,14 @@ async def build_panel_detail(
         or 0
     )
 
+    from app.services import panel_comparison
+    comparison = await panel_comparison.detail(db, panel)
+    if comparison:
+        for point in hourly:
+            point["paired"] = comparison["intervals"].get(point["hour_ts"])
+        comparison.pop("intervals")
     return {
+        "comparison": comparison,
         "panel_id": int(panel.id),
         "name": panel.name,
         "type": getattr(panel.type, "value", panel.type),

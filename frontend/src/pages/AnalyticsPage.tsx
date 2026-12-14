@@ -65,7 +65,8 @@ type Overview = {
   };
   range_stats?: Record<string, RangeBlock>;
   hour_of_day: { bytes: number[]; peak_hour: number | null; peak_bytes: number };
-  global_hourly: { hour_ts: number; raw_bytes: number; is_current?: boolean }[];
+  missing_today?: number[];
+  global_hourly: { observed?: boolean; hour_ts: number; raw_bytes: number; is_current?: boolean }[];
   global_24h?: { raw_bytes?: number; note?: string };
   top_hour: { username: string; raw_bytes: number }[];
   note?: string;
@@ -80,6 +81,7 @@ type UserAnalytics = {
   online_since?: string | null;
   last_sub_fetch_at?: string | null;
   raw_totals?: { current_raw?: number; pending_raw?: number };
+  raw_compare?: Record<string, { current: number; previous: number; current_known: boolean; previous_known: boolean; change_pct: number | null }>;
   compare: Record<
     string,
     { current: number; previous: number; change_pct: number | null }
@@ -89,6 +91,8 @@ type UserAnalytics = {
     raw_bytes: number;
   } | null;
   hourly: {
+    observed?: boolean;
+    panel_bytes?: number | null;
     hour_ts: number;
     raw_bytes: number;
   }[];
@@ -146,7 +150,11 @@ function UsageBar({
   value,
   max,
   tip,
+  observed = true,
+  panelBytes,
 }: {
+  observed?: boolean;
+  panelBytes?: number | null;
   label: string;
   value: number;
   max: number;
@@ -154,11 +162,12 @@ function UsageBar({
 }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
   return (
-    <div className="an-ubar" title={tip}>
+    <div className="an-ubar" title={observed ? tip : "داده‌ای ثبت نشده"}>
       <div className="an-ubar-top">
         <span>{label}</span>
-        <b>{formatTraffic(value)}</b>
+        <b>{observed ? formatTraffic(value) : "بدون داده"}</b>
       </div>
+      {panelBytes != null && <small className="muted">خام پنل‌ها {formatTraffic(panelBytes)}</small>}
       <div className="an-ubar-track">
         <i style={{ width: `${pct}%` }} />
       </div>
@@ -539,7 +548,7 @@ export default function AnalyticsPage() {
                   <strong>
                     {formatTraffic(Number(ua.raw_totals?.current_raw || 0))}
                   </strong>
-                  <small>از ساخت اکانت · خام</small>
+                  <small>مصرف ساب با ضریب</small>
                 </article>
                 <article className="an-stat">
                   <span>
@@ -559,11 +568,10 @@ export default function AnalyticsPage() {
                 <section className="an-block">
                   <h3>مقایسه مصرف خام</h3>
                   <p className="muted" style={{ marginTop: 0, fontSize: "0.82rem" }}>
-                    «کل مصرف» جمع عمر اکانت است. اگر اکانت تازه باشد، تقریباً همه‌اش
-                    در ماه/هفتهٔ قبل می‌نشیند و این ماه فقط رشد جدید را می‌بینید.
+                    فقط بازه‌های ثبت‌شده محاسبه می‌شوند. خط تیره یعنی دادهٔ خام این بازه در دسترس نیست.
                   </p>
                   {(["hour", "day", "week", "month"] as const).map((k) => {
-                    const row = ua.compare[k];
+                    const row = ua.raw_compare?.[k];
                     const title =
                       k === "hour"
                         ? "این ساعت / ساعت قبل"
@@ -577,12 +585,12 @@ export default function AnalyticsPage() {
                         <div>
                           <b>{title}</b>
                           <p>
-                            {formatTraffic(row.current)}{" "}
+                            {row?.current_known ? formatTraffic(row.current) : "—"}{" "}
                             <span className="muted">در برابر</span>{" "}
-                            {formatTraffic(row.previous)}
+                            {row?.previous_known ? formatTraffic(row.previous) : "—"}
                           </p>
                         </div>
-                        <ChangePill pct={row.change_pct} />
+                        {row?.current_known && row.previous_known && <ChangePill pct={row.change_pct} />}
                       </div>
                     );
                   })}
@@ -608,13 +616,15 @@ export default function AnalyticsPage() {
               <section className="an-block">
                 <div className="an-block-head">
                   <h3>مصرف ساعتی — ۴۸ ساعت اخیر</h3>
-                  <span className="muted">زمان محلی دستگاه</span>
+                  <span className="muted">با ضریب ساب · زمان محلی دستگاه</span>
                 </div>
                 <div className="an-bars">
-                  {ua.hourly.map((h) => (
+                  {[...ua.hourly].reverse().map((h) => (
                     <UsageBar
                       key={h.hour_ts}
                       label={hourLabelLocal(h.hour_ts)}
+                      observed={h.observed}
+                      panelBytes={h.panel_bytes}
                       value={h.raw_bytes}
                       max={userHourMax}
                       tip={`${hourLabelLocal(h.hour_ts)} — ${formatTraffic(h.raw_bytes)}`}
@@ -858,6 +868,7 @@ export default function AnalyticsPage() {
                     <UsageBar
                       key={h.hour_ts}
                       label={hourLabelLocal(h.hour_ts)}
+                      observed={h.observed}
                       value={Number(h.raw_bytes || 0)}
                       max={maxHour}
                       tip={`${hourLabelLocal(h.hour_ts)} — ${formatTraffic(Number(h.raw_bytes || 0))}${h.is_current ? " · جاری" : ""}`}
@@ -912,6 +923,7 @@ export default function AnalyticsPage() {
               {hodBytes.map((b, i) => {
                 const val = Number(b || 0);
                 const pct = (val / maxHod) * 100;
+                const missing = range === "day" && data.missing_today?.includes(i);
                 const peak = hodPeak === i;
                 return (
                   <button
@@ -923,8 +935,8 @@ export default function AnalyticsPage() {
                     onFocus={() => setHodHover({ i, bytes: val })}
                     onBlur={() => setHodHover(null)}
                   >
-                    <i style={{ height: `${Math.max(6, pct)}%` }} />
-                    <span>{toFaDigits(i)}</span>
+                    <i style={{ height: `${val > 0 ? Math.max(3, pct) : 0}%` }} />
+                    <span>{toFaDigits(i)}{missing ? "*" : ""}</span>
                   </button>
                 );
               })}
@@ -933,10 +945,10 @@ export default function AnalyticsPage() {
               {hodHover ? (
                 <b>
                   ساعت {toFaDigits(hodHover.i)}:۰۰ —{" "}
-                  {formatTraffic(hodHover.bytes)}
+                  {range === "day" && data.missing_today?.includes(hodHover.i) ? "دادهٔ ناقص" : formatTraffic(hodHover.bytes)}
                 </b>
               ) : (
-                <span className="muted">روی ستون‌ها بروید تا مقدار دیده شود</span>
+                <span className="muted">{range === "day" && data.missing_today?.length ? "* دادهٔ این ساعت‌ها ناقص است" : "برای دیدن مصرف، ساعت را انتخاب کنید"}</span>
               )}
             </div>
           </section>

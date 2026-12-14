@@ -1,3 +1,4 @@
+import "./PanelComparison.css";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -116,7 +117,48 @@ type Overview = {
   note?: string;
 };
 
+type Pair = {
+  start: string; end: string; remote: number; raw: number; weighted: number; gap: number;
+};
+type Comparison = {
+  sampled_at: string; remote: number; lifetime: number; users: number | null;
+  stale: boolean; recent: Pair | null; windows: (Pair & {hours: number})[];
+};
+
+function stamp(value: string) {
+  return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function gapText(n: number) {
+  return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
+}
+
+function PanelComparison({ data }: { data?: Comparison | null }) {
+  if (!data) return <p className="muted">نمونه‌ای از شمارندهٔ مدیر پاسارگاد در دسترس نیست.</p>;
+  const rows = [...data.windows.map(w => ({ ...w, title: toFaDigits(w.hours) + " ساعت" }))];
+  if (data.recent && !rows.some(r => r.start === data.recent?.start))
+    rows.push({ ...data.recent, hours: 0, title: "بازهٔ موجود" });
+  return <section className="meter-box">
+    <h4>تطبیق مصرف پاسارگاد و آسترا</h4>
+    <div>شمارندهٔ مدیر <b>{formatTraffic(data.remote)}</b>
+      {data.users != null && <> · {toFaDigits(data.users)} حساب</>}
+      {data.lifetime !== data.remote && <> · کل عمر {formatTraffic(data.lifetime)}</>}
+    </div>
+    <small className={data.stale ? "meter-warn" : "muted"}>{data.stale ? "نمونه قدیمی است" : "آخرین نمونه"} · {stamp(data.sampled_at)}</small>
+    {rows.length ? <div className="meter-scroll"><table>
+      <thead><tr><th>تا آخرین نمونه</th><th>پاسارگاد</th><th>آسترا خام</th><th>آسترا با ضریب</th><th>اختلاف خام</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row.hours}>
+        <td>{row.title}<small>از {stamp(row.start)}</small></td>
+        <td>{formatTraffic(row.remote)}</td><td>{formatTraffic(row.raw)}</td>
+        <td>{formatTraffic(row.weighted)}</td><td title={String(row.gap) + " B"}>{gapText(row.gap)}</td>
+      </tr>)}</tbody>
+    </table></div> : <p>برای محاسبهٔ تغییر مصرف، منتظر نمونهٔ دوم هستیم.</p>}
+    <small className="muted">رشد شمارندهٔ کل عمر مدیر با رشد خام حساب‌های ثبت‌شده در آسترا بین دو نمونه مقایسه می‌شود. حساب‌های خارج از آسترا و تأخیر همگام‌سازی می‌توانند اختلاف ایجاد کنند. بازه‌های ۱، ۲۴ و ۴۸ ساعته با ثبت نمونه‌های کافی نمایش داده می‌شوند.</small>
+  </section>;
+}
+
 type Detail = {
+  comparison?: Comparison | null;
   panel_id: number;
   name: string;
   type: string;
@@ -200,6 +242,8 @@ function BarRow({
 }
 
 type HourPoint = {
+  paired?: Pair | null;
+  observed?: boolean;
   hour_ts: number;
   raw_bytes: number;
   weighted_bytes?: number;
@@ -209,7 +253,7 @@ type HourPoint = {
 function hourValue(p: HourPoint, mode: "weighted" | "raw"): number {
   if (mode === "raw") return Number(p.raw_bytes || 0);
   const w = Number(p.weighted_bytes ?? 0);
-  return w > 0 ? w : Number(p.raw_bytes || 0);
+  return p.weighted_bytes != null ? w : Number(p.raw_bytes || 0);
 }
 
 function clockLabel(ts: number): string {
@@ -223,18 +267,21 @@ function clockLabel(ts: number): string {
 /** Vertical 24h column chart — local time; primary = با ضریب. */
 function HourlyUsageChart({
   points,
-  mode = "weighted",
+
   currentHourBytes,
   currentHourRaw,
 }: {
   points?: HourPoint[] | null;
-  mode?: "weighted" | "raw";
+
   /** Authoritative «این ساعت» from Astra live watermarks (overrides chart bar). */
   currentHourBytes?: number | null;
   currentHourRaw?: number | null;
 }) {
   const [hover, setHover] = useState<number | null>(null);
+  const [mode, setMode] = useState<"weighted" | "raw">("raw");
   const series = points ?? [];
+  const missing = series.filter(p => p.observed === false).length;
+  if (mode === "raw") currentHourBytes = currentHourRaw;
   if (!series.length) {
     return <p className="muted">هنوز دادهٔ ساعتی برای نمودار نیست</p>;
   }
@@ -273,9 +320,15 @@ function HourlyUsageChart({
 
   return (
     <div className="pan-chart">
+      <div className="meter-controls">
+        <button type="button" aria-pressed={mode === "raw"} onClick={() => setMode("raw")}>بدون ضریب</button>
+        <button type="button" aria-pressed={mode === "weighted"} onClick={() => setMode("weighted")}>با ضریب</button>
+        {missing > 0 && <small className="meter-warn">{toFaDigits(missing)} ساعت بدون داده · جمع ناقص است</small>}
+      </div>
+      {mode === "weighted" && <small className="muted">برای ساعت‌های قدیمی فاقد ثبت ضریب، مقدار با ضریب برآوردی است.</small>}
       <div className="pan-chart-meta">
         <div>
-          <span>{mode === "weighted" ? "جمع ۲۴س · با ضریب" : "جمع ۲۴س · خام"}</span>
+          <span>جمع {toFaDigits(series.length)} ساعت · {mode === "weighted" ? "با ضریب" : "خام"}</span>
           <b>{formatTraffic(total)}</b>
           {mode === "weighted" &&
           totalRaw > 0 &&
@@ -285,7 +338,7 @@ function HourlyUsageChart({
         </div>
         <div>
           <span>این ساعت</span>
-          <b>{formatTraffic(currentVal)}</b>
+          <b>{series[currentIdx].observed === false ? "—" : formatTraffic(currentVal)}</b>
           <small>
             از {clockLabel(series[currentIdx]?.hour_ts || 0)} تا الان
             {mode === "weighted" ? " · با ضریب" : " · خام Astra"}
@@ -295,7 +348,7 @@ function HourlyUsageChart({
           </small>
         </div>
         <div>
-          <span>اوج ۲۴س</span>
+          <span>اوج {toFaDigits(series.length)} ساعت</span>
           <b>
             {peakVal > 0 ? formatTraffic(peakVal) : "—"}
             {peak && peakVal > 0 ? (
@@ -312,7 +365,7 @@ function HourlyUsageChart({
               {tipIsNow ? "اکنون · " : ""}
               {hourLabelLocal(tip.hour_ts)}
             </b>
-            <span>{formatTraffic(tipVal)}</span>
+            <span>{tip?.observed === false ? "بدون داده" : formatTraffic(tipVal)}</span>
             {mode === "weighted" &&
             Number(tip.raw_bytes || 0) > 0 &&
             Math.abs(Number(tip.raw_bytes || 0) - tipVal) > 1 ? (
@@ -328,13 +381,14 @@ function HourlyUsageChart({
         )}
       </div>
 
-      <div className="pan-chart-plot" role="img" aria-label="نمودار مصرف ۲۴ ساعت">
+      {tip?.paired && <small>از {stamp(tip.paired.start)} تا {stamp(tip.paired.end)} · پاسارگاد {formatTraffic(tip.paired.remote)} · خام آسترا {formatTraffic(tip.paired.raw)} · {gapText(tip.paired.gap)}</small>}
+      <div className="pan-chart-plot" role="group" aria-label="نمودار مصرف ساعتی">
         <div className="pan-chart-y">
           <span>{formatTraffic(max)}</span>
           <span>{formatTraffic(max / 2)}</span>
           <span>۰</span>
         </div>
-        <div className="pan-chart-cols">
+        <div className="pan-chart-cols" style={{gridTemplateColumns: `repeat(${series.length}, minmax(0, 1fr))`}}>
           {series.map((p, i) => {
             const v = vals[i];
             const h = Math.max(v > 0 ? 5 : 0, (v / max) * 100);
@@ -344,7 +398,7 @@ function HourlyUsageChart({
             const showLabel =
               i === 0 ||
               i === series.length - 1 ||
-              i % 2 === 0 ||
+              i % Math.ceil(series.length / 8) === 0 ||
               isNow;
             return (
               <button
@@ -358,9 +412,9 @@ function HourlyUsageChart({
                 onMouseLeave={() => setHover(null)}
                 onFocus={() => setHover(i)}
                 onBlur={() => setHover(null)}
-                title={`${hourLabelLocal(p.hour_ts)} — ${formatTraffic(v)}`}
+                title={`${hourLabelLocal(p.hour_ts)} — ${p.observed === false ? "بدون داده" : formatTraffic(v)}`}
               >
-                <i />
+                <i className={p.observed === false ? "meter-missing" : undefined} />
                 {showLabel ? (
                   <span className={isNow ? "is-now-label" : undefined}>
                     {clockLabel(p.hour_ts)}
@@ -401,7 +455,7 @@ function PanelDetailModal({
   const lastRun = detail?.tests?.last_run ?? panel.tests?.last_run ?? null;
   const hasTest = Boolean(lastRun && Number(lastRun.tested || 0) > 0);
   const hourly = detail?.hourly ?? [];
-  const hasHourly = hourly.some((p) => Number(p.raw_bytes || 0) > 0);
+  const hasHourly = hourly.length > 0;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -435,15 +489,36 @@ function PanelDetailModal({
           <article>
             <span>مصرف فعلی · بدون ضریب</span>
             <b>{formatTraffic(current)}</b>
-            <small>جمع خام اکانت‌های همهٔ پنل‌ها · کل عمر</small>
+            <small>جمع خام حساب‌های همین پنل در آسترا</small>
           </article>
           <article>
             <span>مصرف فعلی · با ضریب</span>
-            <b>{formatTraffic(currentW > 0 ? currentW : current)}</b>
-            <small>Σ(خام × ضریب گروه)</small>
+            <b>{formatTraffic(currentW)}</b>
+            <small>با احتساب ضریب گروه</small>
           </article>
         </div>
 
+        {detail?.type === "pasarguard" && <PanelComparison data={detail.comparison} />}
+        {detail && hasHourly && <div className="meter-box meter-scroll">
+          <table>
+            <thead><tr><th>ثبت آسترا</th><th>خام</th><th>با ضریب</th></tr></thead>
+            <tbody>
+              {(["hour","day"] as const).map(key => {
+                const item = detail.compare[key];
+                return item && <tr key={key}><td>{key === "hour" ? "این ساعت" : "امروز تا الان · تقریبی"}</td>
+                  <td>{formatTraffic(item.current)}</td><td>{item.weighted == null ? "—" : formatTraffic(item.weighted)}</td></tr>;
+              })}
+              {[24,48].map(n => {
+                const part: HourPoint[] = hourly.slice(-n);
+                const sum = (mode: "raw" | "weighted") => part.reduce((total,h) => total + hourValue(h,mode),0);
+                const count = part.filter(h => h.observed !== false).length;
+                return <tr key={n}><td>{toFaDigits(n)} ستون اخیر {count < n && <small className="meter-warn">{toFaDigits(count)} ساعت ثبت شده</small>}</td>
+                  <td>{count ? formatTraffic(sum("raw")) : "—"}</td><td>{count ? formatTraffic(sum("weighted")) : "—"}</td></tr>;
+              })}
+            </tbody>
+          </table>
+          <small className="muted">ستون آخر از شروع ساعت تا اکنون است. ضریب ساعت‌های قدیمی برآوردی است.</small>
+        </div>}
         {hasTest ? (
           <div className="pan-modal-test">
             <h4>آخرین تست پینگ</h4>
@@ -480,8 +555,8 @@ function PanelDetailModal({
           </div>
         ) : hasHourly ? (
           <div className="pan-modal-chart">
-            <h4>۴۸ ساعت اخیر · با ضریب</h4>
-            <HourlyUsageChart points={hourly} mode="weighted" />
+            <h4>مصرف ساعتی آسترا · ۴۸ ساعت اخیر</h4>
+            <HourlyUsageChart points={hourly} />
           </div>
         ) : null}
       </div>
@@ -517,17 +592,17 @@ export default function PanelAnalyticsPage() {
         timeoutMs: 12_000,
       }),
     enabled: focusId != null,
-    refetchInterval: false,
+    refetchInterval: 60_000,
   });
 
   const liveRefresh = useMutation({
     mutationFn: () =>
       api<{ ok: boolean; stats: Record<string, number>; overview: Overview }>(
         `/api/analytics/panels/refresh?tz_offset=${tz}`,
-        { method: "POST", timeoutMs: 8_000 }
+        { method: "POST", timeoutMs: 30_000 }
       ),
     onSuccess: (res) => {
-      if (res.overview) {
+      if (res.overview?.panels?.length) {
         qc.setQueryData(["analytics-panels", tz], res.overview);
       } else {
         void qc.invalidateQueries({ queryKey: ["analytics-panels"] });
@@ -545,26 +620,7 @@ export default function PanelAnalyticsPage() {
     },
   });
 
-  // Open fast via GET, then live-pull in background (and every 3 min)
-  useEffect(() => {
-    let pending = false;
-    const tick = () => {
-      if (document.visibilityState === "hidden" || pending) return;
-      pending = true;
-      liveRefresh.mutate(undefined, {
-        onSettled: () => {
-          pending = false;
-        },
-      });
-    };
-    const boot = window.setTimeout(tick, 300);
-    const id = window.setInterval(tick, 3 * 60_000);
-    return () => {
-      window.clearTimeout(boot);
-      window.clearInterval(id);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tz]);
+
 
   const data = overview.data;
   const maxPanelTotal = useMemo(() => {
@@ -842,7 +898,7 @@ export default function PanelAnalyticsPage() {
             <div className="an-block-head">
               <h3>مصرف کل پنل‌ها — ۲۴ ساعت</h3>
               <span className="muted">
-                با ضریب · بروز خودکار هر ۳ دقیقه · زمان محلی
+                به‌روز خودکار هر ۳ دقیقه · زمان محلی
                 {data?.generated_at
                   ? ` · ${new Date(data.generated_at).toLocaleTimeString("fa-IR")}`
                   : ""}
@@ -850,17 +906,6 @@ export default function PanelAnalyticsPage() {
             </div>
             <HourlyUsageChart
               points={data.global_hourly || []}
-              mode="weighted"
-              currentHourBytes={Number(data.totals?.weighted_hour || 0)}
-              currentHourRaw={
-                data.totals?.raw_hour != null &&
-                Math.abs(
-                  Number(data.totals.weighted_hour || 0) -
-                    Number(data.totals.raw_hour || 0)
-                ) > 1
-                  ? Number(data.totals.raw_hour)
-                  : null
-              }
             />
           </section>
 
@@ -947,7 +992,7 @@ export default function PanelAnalyticsPage() {
                   <tr>
                     <th>پنل</th>
                     <th title="جمع خام اکانت‌های Astra · کل عمر">بدون ضریب</th>
-                    <th title="Σ(خام × ضریب گروه)">با ضریب</th>
+                    <th title="با احتساب ضریب گروه">با ضریب</th>
                     <th>اکانت</th>
                   </tr>
                 </thead>
@@ -978,7 +1023,7 @@ export default function PanelAnalyticsPage() {
                         </td>
                         <td>
                           {formatTraffic(
-                            currentW > 0 ? currentW : current
+                            currentW
                           )}
                         </td>
                         <td>
@@ -1016,7 +1061,7 @@ export default function PanelAnalyticsPage() {
               ? detail.data
               : null
           }
-          loading={detail.isLoading || detail.isFetching}
+          loading={detail.isLoading}
           onClose={() => setFocusId(null)}
         />
       ) : null}

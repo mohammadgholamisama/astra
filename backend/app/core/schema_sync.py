@@ -1012,6 +1012,8 @@ def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     mig7 = _migrate_group_usage_cost_float(connection)
     added_idx = _add_missing_indexes(connection)
     perf_idx = _ensure_dashboard_perf_indexes(connection)
+    from app.services.usage_history import install
+    install(connection)
     return {
         "added_columns": added_cols,
         "added_indexes": added_idx + perf_idx,

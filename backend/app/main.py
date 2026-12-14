@@ -1006,6 +1006,8 @@ async def _analytics_sample_loop() -> None:
     from app.services import panel_analytics as panel_analytics_svc
     from app.services import user_analytics as analytics_svc
 
+    from app.services import usage_history
+    meter_task = asyncio.create_task(usage_history.run(), name="astra-hourly-ledger")
     await asyncio.sleep(15)
     cycle = 0
     user_task: asyncio.Task | None = None

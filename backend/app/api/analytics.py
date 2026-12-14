@@ -46,7 +46,7 @@ async def analytics_overview(
         cache_dir = Path("/tmp")
     # Bucket tz to 30-min slots so Iran (-210) shares one file.
     tz_key = int(round(int(tz_offset) / 30.0) * 30)
-    cache_path = cache_dir / f"user_analytics_overview_tz{tz_key}.json"
+    cache_path = cache_dir / f"user_analytics_overview_v2_tz{tz_key}.json"
     legacy = Path("/tmp/astra_user_analytics_overview.json")
     ttl = 25.0
     now = time.time()
