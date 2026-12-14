@@ -131,10 +131,16 @@ type AccountComparison = AccountInterval & {
   remote_total?: number | null; remote_count?: number | null;
   astra_total?: number | null; astra_weighted_total?: number | null;
   ahead?: number | null; behind?: number | null;
+  applied_bytes?: number | null; missing_bytes?: number | null;
+  excess_bytes?: number | null; expired_bytes?: number | null;
 };
 
 function stamp(value: string) {
   return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function precise(n: number) {
+  return (n / 1073741824).toLocaleString("fa-IR", { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + " گیگابایت";
 }
 
 function gapText(n: number) {
@@ -153,13 +159,20 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
           {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
         </p>
         <div className="pan-modal-stats pan-modal-stats-2">
-          <article><span>پاسارگاد</span><b>{formatTraffic(data.remote)}</b></article>
-          <article><span>آسترا · خام</span><b>{formatTraffic(data.raw)}</b></article>
+          <article><span>پاسارگاد</span><b title={data.remote.toLocaleString("fa-IR") + " بایت"}>{precise(data.remote)}</b></article>
+          <article><span>آسترا · بدون ضریب</span><b title={data.raw.toLocaleString("fa-IR") + " بایت"}>{precise(data.raw)}</b></article>
         </div>
         <p className="meter-result">
-          <b>{exact === data.matched ? "همهٔ حساب‌ها برابرند" : data.remote === data.raw ? "جمع مصرف دو پنل برابر است" : gapText(data.remote - data.raw)}</b>
+          <b>{exact === data.matched ? "همهٔ حساب‌ها برابرند" : data.remote === data.raw ? "جمع برابر است، بعضی حساب‌ها اختلاف دارند" : "اختلاف خالص · " + gapText(data.remote - data.raw)}</b>
           {exact != null && <small>{toFaDigits(exact)} از {toFaDigits(data.matched)} حساب دقیقاً برابرند</small>}
         </p>
+        {data.missing_bytes != null && <dl className="meter-totals">
+          <div><dt>در همین بررسی به آسترا اضافه شد</dt><dd>{formatTraffic(data.applied_bytes ?? 0)}</dd></div>
+          <div><dt>پاسارگاد بیشتر · {toFaDigits(data.ahead ?? 0)} حساب</dt><dd>{formatTraffic(data.missing_bytes)}</dd></div>
+          {!!data.expired_bytes && <div><dt>از این مقدار، سهم حساب‌های منقضی</dt><dd>{formatTraffic(data.expired_bytes)}</dd></div>}
+          <div><dt>آسترا بیشتر · {toFaDigits(data.behind ?? 0)} حساب</dt><dd>{formatTraffic(data.excess_bytes ?? 0)}</dd></div>
+        </dl>}
+        <small className="muted">خواندن پاسارگاد از {stamp(data.started_at)} تا {stamp(data.sampled_at)} · اعداد آسترا مربوط به پایان بررسی‌اند.</small>
       </>}
     </section>
     <details className="meter-box">
@@ -175,23 +188,21 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
     {rows.length > 0 && <section className="meter-box">
       <h4>تغییر مصرف در برداشت‌های اخیر</h4>
       <div className="meter-scroll"><table>
-        <thead><tr><th>زمان و پوشش</th><th>مصرف تازهٔ پاسارگاد</th><th>ثبت آسترا پس از کسر جبران</th><th>جبران مصرف قبلی</th></tr></thead>
+        <thead><tr><th>زمان و پوشش</th><th>افزایش پاسارگاد</th><th>افزایش آسترا</th><th>تغییر فاصلهٔ پاسارگاد از آسترا</th></tr></thead>
         <tbody>{rows.map(row => {
           const start = row.previous_at!;
-          const catchup = row.catchup_bytes;
+          const change = row.remote_delta - row.raw_delta;
           return <tr key={row.sampled_at}>
             <td>{stamp(row.sampled_at)}<small>از {stamp(start)} · {toFaDigits(row.compared)} حساب</small>
               {row.resets > 0 && <small>{toFaDigits(row.resets)} حساب با کاهش شمارنده کنار گذاشته شد</small>}
             </td>
             <td>{formatTraffic(row.remote_delta)}</td>
-            <td title={`کل ثبت آسترا ${formatTraffic(row.raw_delta)}`}>
-              {catchup == null ? "—" : formatTraffic(row.raw_delta - catchup)}
-            </td>
-            <td>{catchup == null ? "تفکیک نشده" : formatTraffic(catchup)}</td>
+            <td>{formatTraffic(row.raw_delta)}</td>
+            <td>{change === 0 ? "بدون تغییر" : formatTraffic(Math.abs(change)) + (change > 0 ? " افزایش" : " کاهش")}</td>
           </tr>;
         })}</tbody>
       </table></div>
-      <small className="muted">جبران، حداقل مصرف قبلیِ قابل تشخیص در ثبت آستراست. نمونه‌های قدیمی برای این تفکیک دادهٔ کافی ندارند.</small>
+      <small className="muted">هر ردیف تغییر شمارنده‌های همان حساب‌ها را بین دو بررسی نشان می‌دهد. افزایش آسترا می‌تواند شامل مصرف قبلی باشد که دیر ثبت شده است.</small>
     </section>}
   </>;
 }
