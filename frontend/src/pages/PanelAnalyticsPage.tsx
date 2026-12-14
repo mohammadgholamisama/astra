@@ -148,54 +148,31 @@ function stamp(value: string) {
   return new Date(value).toLocaleString("fa-IR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function precise(n: number) {
-  return (n / 1073741824).toLocaleString("fa-IR", { minimumFractionDigits: 3, maximumFractionDigits: 3 }) + " گیگابایت";
-}
-
 function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
-function HourReport({ hour, latest }: { hour: HourTotals; latest: boolean }) {
-  const elapsed = Math.round((Date.parse(hour.end) - Date.parse(hour.start)) / 1000);
-  const duration = toFaDigits(Math.floor(elapsed / 60)) + " دقیقه و " + toFaDigits(elapsed % 60) + " ثانیه";
-  const delta = (pair: (number | null)[]) =>
-    pair[1] == null || pair[0] == null ? null : pair[1] - pair[0];
-  const remote = delta(hour.remote);
-  const astra = delta(hour.astra);
-  const comparable = hour.paired_remote != null && hour.paired_astra != null && hour.catchup != null;
-  const adjusted = comparable ? hour.paired_astra! - hour.catchup! : null;
-  const display = (n: number | null) => n == null ? "ناموجود" :
-    n < 0 ? "کاهش " + formatTraffic(-n) : formatTraffic(n);
-  const [p0, p1, a0, a1] = hour.counts;
-  const bytes = (n: number | null) => n == null ? "—" : n.toLocaleString("fa-IR");
+function HourReport({ hours }: { hours: HourTotals[] }) {
   return <section className="meter-box">
-    {latest && <h4>{elapsed < 3000 ? "آخرین بازهٔ ثبت‌شده" : "مقایسهٔ ساعتی"} · تغییر جمع کل بدون ضریب</h4>}
-    {elapsed < 3000 && <small className="muted">برای مقایسهٔ یک‌ساعته هنوز دو نمونه با فاصلهٔ مناسب نداریم.</small>}
-    <b>از {stamp(hour.start)} تا {stamp(hour.end)}</b>
-    <div className="muted">مدت واقعی · {duration}</div>
-    {comparable ? <>
-      <div className="pan-modal-stats pan-modal-stats-2">
-        <article><span>پاسارگاد · حساب‌های مشترک</span><b>{display(hour.paired_remote)}</b></article>
-        <article><span>آسترا · پس از کسر ثبت دیرهنگام</span><b>{display(adjusted)}</b></article>
-      </div>
-      <p className="meter-result">اختلاف برآوردی بازه · {gapText(hour.paired_remote! - adjusted!)}</p>
-    </> : <p className="muted">دادهٔ کافی برای تفکیک مصرف این بازه و ثبت دیرهنگام وجود ندارد.</p>}
-    {!hour.complete && <p className="meter-warn">فهرست پاسارگاد در یکی از برداشت‌ها ناقص بود.</p>}
-    {(p0 !== p1 || a0 !== a1 || hour.resets > 0) &&
-      <small className="meter-warn">تعداد حساب‌ها تغییر کرده یا شمارنده‌ای کاهش یافته است. این تغییر روی جمع کل اثر دارد.</small>}
-    <details>
-      <summary>تغییر جمع کل دو پنل و تعداد حساب‌ها</summary>
-      <div className="meter-scroll"><table>
-        <thead><tr><th>مجموع بایت</th><th>شروع</th><th>پایان</th><th>تغییر</th></tr></thead>
-        <tbody>{[hour.remote, hour.astra].map((pair, i) => <tr key={i}>
-          <td>{i ? "آسترا" : "پاسارگاد"}</td>
-          <td>{bytes(pair[0])}<small>{toFaDigits(hour.counts[2*i])} حساب</small></td>
-          <td>{bytes(pair[1])}<small>{toFaDigits(hour.counts[2*i+1])} حساب</small></td>
-          <td>{bytes(delta(pair))}</td></tr>)}</tbody>
-      </table></div>
-      {remote != null && astra != null && <small>اختلاف تغییر جمع کل · {gapText(remote - astra)}</small>}
-    </details>
+    <h4>مصرف ثبت‌شده در هر بازه</h4>
+    <div className="meter-scroll"><table>
+      <thead><tr><th>بازه</th><th>پاسارگاد</th><th>آسترا</th><th>اختلاف</th></tr></thead>
+      <tbody>{hours.map(hour => {
+        const remote = hour.paired_remote;
+        const astra = hour.paired_astra;
+        const duration = Math.round((Date.parse(hour.end) - Date.parse(hour.start)) / 60000);
+        const partial = !hour.complete || hour.resets > 0;
+        return <tr key={hour.end}>
+          <td>{stamp(hour.end)}
+            <small>از {stamp(hour.start)} · {toFaDigits(duration)} دقیقه</small>
+            {partial && <small className="meter-warn">پوشش ناقص</small>}
+          </td>
+          <td>{remote == null ? "—" : formatTraffic(remote)}</td>
+          <td>{astra == null ? "—" : formatTraffic(astra)}</td>
+          <td>{remote == null || astra == null ? "—" : gapText(remote - astra)}</td>
+        </tr>;
+      })}</tbody>
+    </table></div>
   </section>;
 }
 
@@ -215,52 +192,24 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
   const state = data?.state ?? "queued";
   const failed = !["ok", "queued", "reading", "disabled"].includes(state);
   const hours = data?.hours ?? [];
-  const matched = data != null && data.matched > 0;
-  const exact = matched && data.ahead != null && data.behind != null ? data.matched - data.ahead - data.behind : null;
+  const hasSample = !!data?.sampled_at;
+  const total = (value?: number | null) => value == null ? "—" : formatTraffic(value);
   return <>
-    <section className="meter-box">
-      <h4>آخرین بررسی پنل {data?.sampled_at && stamp(data.sampled_at)}</h4>
-      {data?.stale && data.sampled_at && <span className="meter-warn">آمار قدیمی است</span>}
-      {state !== "ok" && <p className={failed ? "meter-warn" : "muted"}>
-        {status[state] ?? "خطای پاسارگاد " + state.replace("http_", "")}
-        {failed && " تلاش مجدد خودکار است."}
-      </p>}
-      {!matched && data?.sampled_at && <p className="muted">از {toFaDigits(data.scanned)} حساب خوانده‌شده، حساب مشترک با هویت یکتا پیدا نشد.</p>}
-    </section>
-    {hours.length ? <>
-      <HourReport hour={hours[0]} latest />
-      {hours.length > 1 && <details className="meter-box">
-        <summary>ساعت‌های قبل</summary>
-        {hours.slice(1).map(hour => <HourReport key={hour.end} hour={hour} latest={false} />)}
-      </details>}
-    </> : <p className="muted">برای مقایسهٔ ساعتی دو برداشت با فاصلهٔ ۵۰ تا ۷۰ دقیقه لازم است.</p>}
-    <section className="meter-box">
-      {matched && <details><summary>کل مصرف حساب‌های مشترک تا آخرین بررسی</summary>
-        <p className={data.stale ? "meter-warn" : "muted"}>
-          {toFaDigits(data.matched)} حساب · {data.stale ? "نمونه قدیمی" : "آخرین برداشت"} {stamp(data.sampled_at)}
-        </p>
-        <div className="pan-modal-stats pan-modal-stats-2">
-          <article><span>پاسارگاد</span><b title={data.remote.toLocaleString("fa-IR") + " بایت"}>{precise(data.remote)}</b></article>
-          <article><span>آسترا · بدون ضریب</span><b title={data.raw.toLocaleString("fa-IR") + " بایت"}>{precise(data.raw)}</b></article>
-        </div>
-        <p className="meter-result">
-          <b>{exact === data.matched ? "همهٔ حساب‌ها برابرند" : data.remote === data.raw ? "جمع برابر است، بعضی حساب‌ها اختلاف دارند" : "اختلاف خالص · " + gapText(data.remote - data.raw)}</b>
-          {exact != null && <small>{toFaDigits(exact)} از {toFaDigits(data.matched)} حساب دقیقاً برابرند</small>}
-        </p>
-        <small className="muted">از {toFaDigits(data.panel_users)} حساب پاسارگاد، {toFaDigits(data.remote_count ?? data.scanned)} حساب خوانده شد. هر حساب مشترک در چند گروه فقط یک بار محاسبه می‌شود.</small>
-        <p className="muted">خواندن پاسارگاد از {stamp(data.started_at)} تا {stamp(data.sampled_at)} · اعداد آسترا مربوط به پایان بررسی‌اند.</p>
-      </details>}
-    </section>
-    {data?.sampled_at ? <details className="meter-box">
-      <summary>کل پاسارگاد {data?.remote_total != null ? formatTraffic(data.remote_total) : "—"} · جزئیات جمع کل</summary>
+    <p className={failed || data?.stale ? "meter-warn" : "muted"}>
+      {hasSample && <>آخرین برداشت · {stamp(data.sampled_at)}</>}
+      {state !== "ok" && <>{hasSample && " · "}{status[state] ?? "خطای پاسارگاد " + state.replace("http_", "")}</>}
+      {hasSample && data.stale && " · قدیمی"}
+    </p>
+    {hours.length ? <HourReport hours={hours} /> : <p className="muted">دادهٔ کافی برای مقایسهٔ بازه‌ای وجود ندارد.</p>}
+    {(hasSample || admin) && <details className="meter-box">
+      <summary>جمع کل</summary>
       <dl className="meter-totals">
-        <div><dt>جمع حساب‌های خوانده‌شده در پاسارگاد</dt><dd>{data?.remote_total != null ? formatTraffic(data.remote_total) : "—"}</dd></div>
-        <div><dt>جمع حساب‌های همین پنل در آسترا · خام</dt><dd>{data?.astra_total != null ? formatTraffic(data.astra_total) : "—"}</dd></div>
-        <div><dt>جمع آسترا با ضریب</dt><dd>{data?.astra_weighted_total != null ? formatTraffic(data.astra_weighted_total) : "—"}</dd></div>
-        <div><dt>شمارندهٔ مستقل مدیر پاسارگاد</dt><dd>{admin ? formatTraffic(admin.remote) : "—"}</dd></div>
+        <div><dt>پاسارگاد</dt><dd>{total(data?.remote_total)}</dd></div>
+        <div><dt>آسترا · بدون ضریب</dt><dd>{total(data?.astra_total)}</dd></div>
+        <div><dt>آسترا · با ضریب</dt><dd>{total(data?.astra_weighted_total)}</dd></div>
+        {admin && <div><dt>شمارندهٔ مدیر پاسارگاد</dt><dd>{total(admin.remote)}</dd></div>}
       </dl>
-      {data && <small className="muted">{toFaDigits(data.remote_count ?? data.scanned)} از {toFaDigits(data.panel_users)} حساب پاسارگاد خوانده شد. دامنهٔ این جمع‌ها می‌تواند متفاوت باشد.</small>}
-    </details> : admin ? <p className="muted">شمارندهٔ مدیر پاسارگاد · {formatTraffic(admin.remote)} · مستقل از جمع حساب‌ها</p> : null}
+    </details>}
   </>;
 }
 
