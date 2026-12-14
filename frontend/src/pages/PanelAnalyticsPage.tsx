@@ -279,7 +279,7 @@ function HourlyUsageChart({
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const [mode, setMode] = useState<"weighted" | "raw">("raw");
-  const series = points ?? [];
+  const series = [...(points ?? [])].sort((a, b) => b.hour_ts - a.hour_ts);
   const missing = series.filter(p => p.observed === false).length;
   if (mode === "raw") currentHourBytes = currentHourRaw;
   if (!series.length) {
@@ -294,7 +294,7 @@ function HourlyUsageChart({
     0
   );
   const nowIdx = series.findIndex((p) => p.is_current);
-  const currentIdx = nowIdx >= 0 ? nowIdx : series.length - 1;
+  const currentIdx = nowIdx >= 0 ? nowIdx : 0;
   const peak = series[peakIdx];
   const peakVal = vals[peakIdx];
   const barCurrent = vals[currentIdx] || 0;
@@ -454,7 +454,7 @@ function PanelDetailModal({
   const accounts = Number(detail?.accounts ?? panel.accounts ?? 0);
   const lastRun = detail?.tests?.last_run ?? panel.tests?.last_run ?? null;
   const hasTest = Boolean(lastRun && Number(lastRun.tested || 0) > 0);
-  const hourly = detail?.hourly ?? [];
+  const hourly = [...(detail?.hourly ?? [])].sort((a, b) => b.hour_ts - a.hour_ts);
   const hasHourly = hourly.length > 0;
 
   return (
@@ -509,7 +509,7 @@ function PanelDetailModal({
                   <td>{formatTraffic(item.current)}</td><td>{item.weighted == null ? "—" : formatTraffic(item.weighted)}</td></tr>;
               })}
               {[24,48].map(n => {
-                const part: HourPoint[] = hourly.slice(-n);
+                const part: HourPoint[] = hourly.slice(0, n);
                 const sum = (mode: "raw" | "weighted") => part.reduce((total,h) => total + hourValue(h,mode),0);
                 const count = part.filter(h => h.observed !== false).length;
                 return <tr key={n}><td>{toFaDigits(n)} ستون اخیر {count < n && <small className="meter-warn">{toFaDigits(count)} ساعت ثبت شده</small>}</td>

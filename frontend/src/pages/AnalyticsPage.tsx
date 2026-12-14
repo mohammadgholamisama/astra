@@ -619,7 +619,7 @@ export default function AnalyticsPage() {
                   <span className="muted">با ضریب ساب · زمان محلی دستگاه</span>
                 </div>
                 <div className="an-bars">
-                  {[...ua.hourly].reverse().map((h) => (
+                  {[...ua.hourly].sort((a, b) => b.hour_ts - a.hour_ts).map((h) => (
                     <UsageBar
                       key={h.hour_ts}
                       label={hourLabelLocal(h.hour_ts)}
@@ -859,11 +859,7 @@ export default function AnalyticsPage() {
                   <p className="muted">هنوز باکت ساعتی ثبت نشده</p>
                 ) : (
                   [...(data.global_hourly || [])]
-                    .sort((a, b) => {
-                      if (a.is_current && !b.is_current) return -1;
-                      if (!a.is_current && b.is_current) return 1;
-                      return Number(b.hour_ts || 0) - Number(a.hour_ts || 0);
-                    })
+                    .sort((a, b) => b.hour_ts - a.hour_ts)
                     .map((h) => (
                     <UsageBar
                       key={h.hour_ts}
