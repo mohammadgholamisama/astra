@@ -44,6 +44,7 @@ async def _amain() -> None:
         _outbound_health_loop,
         _priority_usage_loop,
         _retry_unconfirmed_freezes_loop,
+        _sub_cluster_dns_failover_loop,
         _telegram_backup_loop,
         _usage_sync_loop,
         _worker_probe_loop,
@@ -83,6 +84,9 @@ async def _amain() -> None:
 
     tasks = [
         asyncio.create_task(monitor_loop(), name="astra-resource-alerts"),
+        asyncio.create_task(
+            _sub_cluster_dns_failover_loop(), name="astra-sub-cluster-dns-failover"
+        ),
         asyncio.create_task(
             _retry_unconfirmed_freezes_loop(), name="astra-freeze-retry"
         ),
