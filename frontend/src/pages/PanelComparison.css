@@ -37,6 +37,8 @@
 }
 .meter-controls button[aria-pressed=true] { border-color: #16b9a2; background: rgba(22,185,162,.15); }
 .meter-warn { color: #d98b22; }
+.pan-chart-cols { grid-template-rows: minmax(0, 1fr); }
+.pan-chart-col { min-height: 0; }
 .pan-chart-col > i.meter-missing { height: 5px; background: #d98b22; }
 .pan-detail-modal .pan-chart-cols { gap: 1px; }
 .pan-detail-modal .pan-chart-col { min-width: 0; }

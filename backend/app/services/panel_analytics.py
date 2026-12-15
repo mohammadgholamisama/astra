@@ -2586,9 +2586,8 @@ async def build_panel_overview(
         FROM users
     """)) or 0)
 
-    # Chart current bar must equal «این ساعت» = Σ Astra (live − mark) since grid hour
-    raw_by_ts[grid_hour] = int(total_hour)
-    w_by_ts[grid_hour] = int(total_hour_w)
+    # Keep every chart column on the same recorded-bucket basis. The live
+    # watermarks used by the panel cards may be missing or just initialized.
 
     rows.sort(
         key=lambda r: (-int(r["raw"]["current_total"] or 0), r["name"])
