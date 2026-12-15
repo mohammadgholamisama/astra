@@ -34,6 +34,7 @@ CHECK_INTERVAL_SEC = 30
 TCP_TIMEOUT_SEC = 3.0
 HTTPS_TIMEOUT_SEC = 5.0
 HEALTH_PATH = "/health"
+CF_ORIGIN_ERRORS = {521, 522, 523, 524, 525, 526}
 FAILBACK_STREAK = 3
 LOG_KEEP = 500
 
@@ -138,6 +139,22 @@ def _tunnel_host(settings: TunnelClusterSettings) -> str:
         return host
     root = (settings.root_domain or "vokqem.ir").strip().lower().lstrip(".")
     return f"sub.{root}" if root else "sub.vokqem.ir"
+
+
+async def cloudflare_origin_error(host: str) -> int | None:
+    """Detect a Cloudflare-to-origin failure that direct health checks miss."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+            response = await client.get(
+                f"https://{host}{HEALTH_PATH}",
+                params={"_astra_probe": time.time_ns()},
+                headers={"Cache-Control": "no-cache"},
+            )
+    except httpx.HTTPError:
+        return None
+    if "cf-ray" in response.headers and response.status_code in CF_ORIGIN_ERRORS:
+        return response.status_code
+    return None
 
 
 def https_health_probe(
@@ -856,14 +873,23 @@ async def run_health_cycle(db: AsyncSession, *, reason: str = "auto") -> dict[st
     # Choose target: highest priority healthy.
     # Failback to higher priority only after FAILBACK_STREAK consecutive oks.
     current_ip = (settings.active_ip or "").strip()
+    current_edge = next((e for e in enabled if e.ip == current_ip), None)
+    if current_edge and current_edge.healthy and len(healthy_ranked) > 1:
+        edge_error = await cloudflare_origin_error(host)
+        if edge_error is not None:
+            current_edge.healthy = False
+            current_edge.consecutive_ok = 0
+            current_edge.consecutive_fail = int(current_edge.consecutive_fail or 0) + 1
+            current_edge.last_error = f"Cloudflare HTTP {edge_error}"
+            healthy_ranked = [edge for edge in healthy_ranked if edge.id != current_edge.id]
+            reason = f"{reason}_cf_{edge_error}"
     best = healthy_ranked[0]
     target = best
-    if current_ip:
-        current_edge = next((e for e in edges if e.ip == current_ip), None)
+    if current_edge:
         # If a strictly better (lower priority number) edge is healthy with streak,
         # fail back; otherwise if current still healthy keep it (avoid flapping
         # among same-tier). If current unhealthy, take best immediately.
-        if current_edge and current_edge.enabled and current_edge.healthy:
+        if current_edge.healthy:
             if best.priority < current_edge.priority:
                 if int(best.consecutive_ok or 0) >= FAILBACK_STREAK:
                     target = best
