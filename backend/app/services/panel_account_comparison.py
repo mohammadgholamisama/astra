@@ -476,6 +476,11 @@ def hourly_totals(rows):
         window = rows[end:start + 1]
         complete = all(r["remote_total"] is not None and r["astra_total"] is not None
                        and r["remote_count"] == r["panel_users"] for r in (first, last))
+        missing_remote = max(
+            (max(0, r["panel_users"] - r["remote_count"])
+             for r in window if r["remote_count"] is not None),
+            default=0,
+        )
         valid = all(r["previous_at"] == older["sampled_at"] and r["compared"] > 0
                     for r, older in zip(window, window[1:]))
         result.append(dict(
@@ -484,6 +489,7 @@ def hourly_totals(rows):
             astra=[first["astra_total"], last["astra_total"]],
             counts=[first["panel_users"], last["panel_users"], first["astra_users"], last["astra_users"]],
             complete=complete,
+            missing_remote=missing_remote,
             paired_remote=sum(r["remote_delta"] for r in window[:-1]) if valid else None,
             paired_astra=sum(r["raw_delta"] for r in window[:-1]) if valid else None,
             catchup=sum(r["catchup_bytes"] for r in window[:-1])

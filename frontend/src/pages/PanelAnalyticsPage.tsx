@@ -128,7 +128,7 @@ type AccountInterval = {
   remote: number; raw: number; remote_delta: number; raw_delta: number; catchup_bytes?: number | null;
 };
 type HourTotals = {
-  start: string; end: string; complete: boolean;
+  start: string; end: string; complete: boolean; missing_remote?: number;
   remote: (number | null)[]; astra: (number | null)[]; counts: number[];
   paired_remote: number | null; paired_astra: number | null; catchup: number | null; resets: number;
 };
@@ -161,11 +161,12 @@ function HourReport({ hours }: { hours: HourTotals[] }) {
         const remote = hour.paired_remote;
         const astra = hour.paired_astra;
         const duration = Math.round((Date.parse(hour.end) - Date.parse(hour.start)) / 60000);
-        const partial = !hour.complete || hour.resets > 0;
+        const missing = hour.missing_remote ?? 0;
         return <tr key={hour.end}>
           <td>{stamp(hour.end)}
             <small>از {stamp(hour.start)} · {toFaDigits(duration)} دقیقه</small>
-            {partial && <small className="meter-warn">پوشش ناقص</small>}
+            {missing > 0 && <small className="meter-warn">در بعضی برداشت‌ها تا {toFaDigits(missing)} حساب خوانده نشد</small>}
+            {hour.resets > 0 && <small className="meter-warn">{toFaDigits(hour.resets)} مورد کاهش شمارنده کنار گذاشته شد</small>}
           </td>
           <td>{remote == null ? "—" : formatTraffic(remote)}</td>
           <td>{astra == null ? "—" : formatTraffic(astra)}</td>
