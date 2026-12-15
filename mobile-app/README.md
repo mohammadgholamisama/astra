@@ -17,3 +17,17 @@
 cd backend-go && docker compose up --build
 cd client && npm i && npx react-native run-android
 ```
+
+## گزارش کیفیت v2plus
+
+نسخهٔ v2plus پس از به‌روزرسانی یک اشتراک Astra روی HTTPS، مجوز محدود گزارش
+را از هدرهای اشتراک می‌گیرد و نمونه‌های پینگ و جیتر را گروهی به
+`/ping-api/api/v1/sub-quality` می‌فرستد. یک نمونهٔ آخر برای هر دستگاه و هر
+مقصد در هر ساعت در Redis نگه داشته می‌شود. در پایان ساعت، هاب امتیاز
+ترکیبی پینگ، جیتر و نرخ عدم‌دسترسی را برای استفاده در ساخت اشتراک منتشر می‌کند.
+
+`astra-helper apply-update` کلید امضا را ایجاد و Astra و هاب را به‌روزرسانی
+می‌کند. در نصب دستی هاب و Astra باید مقدار یکسان
+`SUB_QUALITY_SIGNING_KEY` و آدرس Redis مشترک (`ASTRA_REDIS_URL`) داشته
+باشند. `PING_HUB_PUBLIC_URL` باید نشانی HTTPS هاب باشد، مانند
+`https://panel.example/ping-api`.

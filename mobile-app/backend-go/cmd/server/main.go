@@ -76,6 +76,26 @@ func main() {
 
 	app.Get("/health", api.Health)
 
+	qualityCtx, stopQuality := context.WithCancel(context.Background())
+	defer stopQuality()
+	if secret := strings.TrimSpace(os.Getenv("SUB_QUALITY_SIGNING_KEY")); secret != "" {
+		qualityRedis := rdb
+		if raw := strings.TrimSpace(os.Getenv("ASTRA_REDIS_URL")); raw != "" {
+			options, err := redis.ParseURL(raw)
+			if err == nil {
+				qualityRedis = redis.NewClient(options)
+				defer qualityRedis.Close()
+			} else {
+				log.Print("subscription quality disabled: invalid ASTRA_REDIS_URL")
+				qualityRedis = nil
+			}
+		}
+		if qualityRedis != nil {
+			handlers.RegisterSubQuality(app, qualityRedis, secret)
+			go handlers.RunSubQuality(qualityCtx, qualityRedis)
+		}
+	}
+
 	v1 := app.Group("/api/v1",
 		middleware.APIKey(cfg.APIKey),
 		middleware.RateLimiter(cfg.RateLimitMax, cfg.RateLimitWindow),
@@ -118,6 +138,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 	log.Println("shutting down…")
+	stopQuality()
 	_ = app.Shutdown()
 	_ = rdb.Close()
 }

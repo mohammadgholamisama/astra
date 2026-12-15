@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     # redis://127.0.0.1:6379/0 — shared /sub cache across uvicorn workers
     ASTRA_REDIS_URL: str = "redis://127.0.0.1:6379/0"
     ASTRA_SUB_REDIS_TTL: int = 45
+    PING_HUB_PUBLIC_URL: str = ""
+    SUB_QUALITY_SIGNING_KEY: str = ""
     LOG_LEVEL: str = "WARNING"
 
     @property

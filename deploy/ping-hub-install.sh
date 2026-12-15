@@ -106,7 +106,7 @@ PY
 }
 
 write_hub_env() {
-  local api_key panel_key panel_base
+  local api_key panel_key panel_base quality_key quality_redis
   mkdir -p "$HUB_DIR"
   panel_base="$(get_panel PANEL_BASE_URL "https://$(get_panel ASTRA_PANEL_DOMAIN p.vokqem.ir)")"
   if [[ -f "$HUB_ENV" ]] && grep -qE '^API_KEY=.' "$HUB_ENV"; then
@@ -115,6 +115,12 @@ write_hub_env() {
     api_key="hub_$(rand_hex)"
   fi
   panel_key="$(ensure_panel_api_key)"
+  quality_key="$(get_panel SUB_QUALITY_SIGNING_KEY "")"
+  if [[ -z "$quality_key" ]]; then
+    quality_key="$(rand_hex)"
+    echo "SUB_QUALITY_SIGNING_KEY=${quality_key}" >>"$PANEL_ENV"
+  fi
+  quality_redis="$(get_panel ASTRA_REDIS_URL "redis://127.0.0.1:6379/0")"
 
   umask 077
   cat >"$HUB_ENV" <<EOF
@@ -132,12 +138,15 @@ PANEL_BASE_URL=${panel_base}
 PANEL_API_PATH=/api/admin/config-order
 PANEL_API_KEY=${panel_key}
 PANEL_TIMEOUT_SECONDS=20
+SUB_QUALITY_SIGNING_KEY=${quality_key}
+ASTRA_REDIS_URL=${quality_redis}
 EOF
   chown astra:astra "$HUB_ENV" 2>/dev/null || true
   chmod 600 "$HUB_ENV"
 
   # Remember public base for the mobile app / ops
-  if ! grep -qE '^PING_HUB_PUBLIC_URL=' "$PANEL_ENV"; then
+  if ! grep -qE '^PING_HUB_PUBLIC_URL=.' "$PANEL_ENV"; then
+    sed -i '/^PING_HUB_PUBLIC_URL=/d' "$PANEL_ENV"
     echo "PING_HUB_PUBLIC_URL=${panel_base%/}/ping-api" >>"$PANEL_ENV"
   fi
   if ! grep -qE '^PING_HUB_API_KEY=' "$PANEL_ENV"; then

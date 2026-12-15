@@ -8968,6 +8968,15 @@ async def collect_links_detailed(
         link = str(row.get("link") or "").strip()
         return link.split("#", 1)[0] if link else ""
 
+    from app.services.sub_quality import quality_score, subscription_quality_scores
+
+    scores = {} if include_hidden or is_manual_order_locked() else subscription_quality_scores()
+
+    def _sub_quality(row: dict, operator: str | None = None) -> float:
+        link = str(row.get("link") or "")
+        measured = quality_score(link, scores)
+        return measured if measured is not None else link_avg_ping(link, operator=operator)
+
     inventory = list(rows)
     head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
     if is_manual_order_locked():
@@ -8990,9 +8999,7 @@ async def collect_links_detailed(
         # (Irancell vs MCI can diverge). Leftover-20 still rotates each Update.
         rows = arrange_subscription_rows(
             rows,
-            ping_rank_of=lambda row: link_avg_ping(
-                str(row.get("link") or ""), operator=_rank_op
-            ),
+            ping_rank_of=lambda row: _sub_quality(row, operator=_rank_op),
             leftover_random=not include_hidden,
             leftover_avoid=_prev_leftover if not include_hidden else None,
         )
@@ -9001,7 +9008,7 @@ async def collect_links_detailed(
             rows,
             # Rank inside slots by stored multi-device average — NOT the
             # admin drag index (that previously made every sub ignore tests).
-            ping_rank_of=lambda row: link_avg_ping(str(row.get("link") or "")),
+            ping_rank_of=_sub_quality,
             leftover_random=not include_hidden,
             leftover_avoid=_prev_leftover if not include_hidden else None,
         )

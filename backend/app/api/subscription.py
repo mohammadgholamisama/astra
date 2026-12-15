@@ -805,6 +805,12 @@ def _sub_headers(user, *, body_rev: str | None = None) -> dict[str, str]:
         "accept-ranges": "none",
     }
 
+    status = getattr(user, "status", None)
+    if status in (UserStatus.active, UserStatus.on_hold, "active", "on_hold"):
+        from app.services.sub_quality import grant_headers
+
+        headers.update(grant_headers(str(getattr(user, "sub_token", "") or ""), expire))
+
     if support.startswith("http://") or support.startswith("https://"):
         headers["support-url"] = support
     # Do NOT attach Accept-CH / Critical-CH on the Base64 feed. Browsers handle

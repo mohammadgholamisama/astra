@@ -1000,6 +1000,11 @@ EOF
   "
 
   cmd_write_nginx
+  # Optional companion: multi-device ping hub (mobile-app/backend-go)
+  if [[ -d "${ASTRA_ROOT}/mobile-app/backend-go" && -f "${ASTRA_ROOT}/deploy/ping-hub-install.sh" ]]; then
+    echo "astra-helper: installing / refreshing astra-ping-hub…"
+    bash "${ASTRA_ROOT}/deploy/ping-hub-install.sh" || echo "astra-helper: WARNING — ping-hub install failed (panel still up)" >&2
+  fi
   cmd_restart_astra
 
   # Push matching Worker agent (create/usage/delete offload) — hot self-update, no SSH.
@@ -1026,12 +1031,6 @@ async def main():
 asyncio.run(main())
 PY
   " || echo "astra-helper: WARNING — worker sync failed (panel still up)" >&2
-
-  # Optional companion: multi-device ping hub (mobile-app/backend-go)
-  if [[ -d "${ASTRA_ROOT}/mobile-app/backend-go" && -f "${ASTRA_ROOT}/deploy/ping-hub-install.sh" ]]; then
-    echo "astra-helper: installing / refreshing astra-ping-hub…"
-    bash "${ASTRA_ROOT}/deploy/ping-hub-install.sh" || echo "astra-helper: WARNING — ping-hub install failed (panel still up)" >&2
-  fi
 
   local ver
   ver="$(read_local_version)"
@@ -1191,7 +1190,7 @@ Commands:
   xray-stop <panel_id>
   check-update                 # JSON status (preserves data)
   apply-update                 # pull latest; keeps .env + data/
-  install-ping-hub             # build/restart astra-ping-hub only
+  install-ping-hub             # refresh ping hub and reload Astra settings
   uninstall [--purge]          # remove Astra from server (other apps safe)
   sub-edge <on|off|status>     # Iran reverse tunnel for public sub
 EOF
@@ -1215,6 +1214,7 @@ main() {
     install-ping-hub)
       [[ -f "${ASTRA_ROOT}/deploy/ping-hub-install.sh" ]] || die "ping-hub-install.sh missing"
       bash "${ASTRA_ROOT}/deploy/ping-hub-install.sh"
+      cmd_restart_astra
       ;;
     uninstall)     cmd_uninstall "${1:-}" ;;
     sub-edge)      cmd_sub_edge "${1:-}" ;;
