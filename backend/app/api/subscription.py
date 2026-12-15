@@ -1964,6 +1964,34 @@ async def _render_info_page(
         )
 
 
+def _quality_feed_for_app(response: Response, request: Request) -> Response:
+    grant = response.headers.get("x-astra-quality-grant")
+    original = getattr(response, "body", None)
+    if request.headers.get("x-v2plus-quality") != "2" or not grant or not original:
+        if grant:
+            del response.headers["x-astra-quality-grant"]
+            del response.headers["x-astra-quality-url"]
+        return response
+
+    from app.services.sub_quality import signed_quality_body
+
+    try:
+        body = signed_quality_body(original, grant)
+    except (ValueError, UnicodeError):
+        del response.headers["x-astra-quality-grant"]
+        del response.headers["x-astra-quality-url"]
+        return response
+    digest = hashlib.sha256(body).hexdigest()
+    response.body = body
+    response.headers["content-length"] = str(len(body))
+    response.headers["x-astra-body-bytes"] = str(len(body))
+    vary = response.headers.get("vary")
+    response.headers["vary"] = f"{vary}, X-V2Plus-Quality" if vary else "X-V2Plus-Quality"
+    response.headers["etag"] = f'W/"{digest[:24]}"'
+    response.headers["x-astra-body-sha256"] = digest[:32]
+    return response
+
+
 @router.get("/sub/{token}")
 async def get_subscription(token: str, request: Request):
     """
@@ -2063,14 +2091,15 @@ async def get_subscription(token: str, request: Request):
                     hdrs["x-astra-cache"] = "token"
                     return hdrs
 
-                return _feed_response(
+                response = _feed_response(
                     body_hit,
                     _headers_tok(body_hit),
                     share_count=_share_count_from_body(body_hit, meta=meta),
                 )
+                return _quality_feed_for_app(response, request)
 
     async with AsyncSessionLocal() as db:
-        return await _serve_subscription_db(
+        response = await _serve_subscription_db(
             token,
             request,
             db,
@@ -2079,6 +2108,7 @@ async def get_subscription(token: str, request: Request):
             curated_early=curated_early,
             rank_operator_early=rank_operator_early,
         )
+        return _quality_feed_for_app(response, request)
 
 
 async def _serve_subscription_db(

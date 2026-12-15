@@ -1,11 +1,12 @@
 """Astra subscription quality, published hourly by the ping hub."""
 
+import base64
 import hashlib
 import hmac
 import json
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from app.core.config import get_settings
 from app.core.redis_cache import get_redis
@@ -67,9 +68,7 @@ def subscription_quality_scores() -> dict[str, float]:
     return _scores
 
 
-def quality_score(link: str, scores: dict[str, float]) -> float | None:
-    if not scores:
-        return None
+def quality_fingerprint(link: str) -> str | None:
     endpoint = extract_link_endpoint(link)
     if not endpoint:
         return None
@@ -77,4 +76,51 @@ def quality_score(link: str, scores: dict[str, float]) -> float | None:
     if not key:
         return None
     host, port, sni = key
-    return scores.get(f"{host.removeprefix('www.')}|{port}|{sni}")
+    scheme, raw = link.split("://", 1)
+    scheme = scheme.lower()
+    raw = raw.split("#", 1)[0].strip()
+    if scheme == "vmess":
+        try:
+            options = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+        except (ValueError, UnicodeError):
+            return None
+        if not isinstance(options, dict):
+            return None
+        transport = options.get("net") or "tcp"
+        security = options.get("tls") or "none"
+        path = options.get("path") or ""
+        public_key = ""
+    else:
+        query = dict(parse_qsl(raw.partition("?")[2]))
+        transport = query.get("type") or "tcp"
+        security = query.get("security") or ("tls" if scheme in ("trojan", "hysteria2", "hy2", "tuic") else "none")
+        path = query.get("path") or query.get("serviceName") or query.get("service") or ""
+        public_key = query.get("pbk") or ""
+    traits = json.dumps([scheme, transport, security, path, public_key], separators=(",", ":"), ensure_ascii=True)
+    route = hashlib.sha256(traits.encode()).hexdigest()[:20]
+    return f"{host.removeprefix('www.')}|{port}|{sni}|{route}"
+
+
+def quality_score(link: str, scores: dict[str, float]) -> float | None:
+    fingerprint = quality_fingerprint(link) if scores else None
+    return scores.get(fingerprint) if fingerprint else None
+
+
+def signed_quality_body(body: bytes, grant: str) -> bytes:
+    """Attach a proof of issuance to real endpoints in the v2plus feed only."""
+    from app.services.link_remark import is_info_placeholder_link
+
+    secret = get_settings().SUB_QUALITY_SIGNING_KEY.strip().encode()
+    scope = grant.split(".", 1)[0]
+    lines = base64.b64decode(body).decode("utf-8").splitlines()
+    for i, link in enumerate(lines):
+        if is_info_placeholder_link(link):
+            continue
+        fingerprint = quality_fingerprint(link)
+        if not fingerprint:
+            continue
+        digest = hmac.new(secret, f"v2plus-endpoint:{scope}:{fingerprint}".encode(), hashlib.sha256)
+        endpoint = base64.urlsafe_b64encode(fingerprint.encode()).decode().rstrip("=")
+        separator = "~" if "#" in link else "#~"
+        lines[i] = f"{link}{separator}astra-q2.{endpoint}.{digest.hexdigest()[:32]}"
+    return base64.b64encode("\n".join(lines).encode())
