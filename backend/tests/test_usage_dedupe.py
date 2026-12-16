@@ -94,3 +94,18 @@ def test_different_remotes_still_sum():
     ]
     total = _weighted_total_from_stored(accounts)  # type: ignore[arg-type]
     assert total == 3 * mb + 2 * mb + 2 * mb
+
+
+def test_identical_retired_snapshots_count_once_but_other_lifetimes_stay_banked():
+    accounts = [
+        _acc(id=i, panel_id=4, remote="u1", used=100, status=PanelAccountStatus.deleted, coeff=coeff)
+        for i, coeff in enumerate((2.0, 3.0, 1.0), start=1)
+    ]
+    for account in accounts:
+        account.remote_id = "remote-1"
+        account.created_at = 10
+        account.last_sync_at = 20
+        account.last_remote_raw = 100
+
+    accounts[2].created_at = 15
+    assert _weighted_total_from_stored(accounts) == 400

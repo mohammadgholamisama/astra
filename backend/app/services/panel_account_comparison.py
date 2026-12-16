@@ -62,18 +62,29 @@ def install(connection):
         )
     """)
     connection.exec_driver_sql("""
-        ALTER TABLE astra_account_comparison_runs
-          ADD COLUMN IF NOT EXISTS remote_total bigint,
-          ADD COLUMN IF NOT EXISTS remote_count integer,
-          ADD COLUMN IF NOT EXISTS astra_total bigint,
-          ADD COLUMN IF NOT EXISTS astra_weighted_total bigint,
-          ADD COLUMN IF NOT EXISTS ahead integer,
-          ADD COLUMN IF NOT EXISTS behind integer,
-          ADD COLUMN IF NOT EXISTS catchup_bytes bigint,
-          ADD COLUMN IF NOT EXISTS applied_bytes bigint,
-          ADD COLUMN IF NOT EXISTS missing_bytes bigint,
-          ADD COLUMN IF NOT EXISTS excess_bytes bigint,
-          ADD COLUMN IF NOT EXISTS expired_bytes bigint
+        DO $$ BEGIN
+            IF (SELECT count(*) FROM pg_attribute
+                WHERE attrelid='astra_account_comparison_runs'::regclass
+                  AND NOT attisdropped
+                  AND attname IN (
+                      'remote_total', 'remote_count', 'astra_total',
+                      'astra_weighted_total', 'ahead', 'behind', 'catchup_bytes',
+                      'applied_bytes', 'missing_bytes', 'excess_bytes', 'expired_bytes'
+                  )) < 11 THEN
+                ALTER TABLE astra_account_comparison_runs
+                  ADD COLUMN IF NOT EXISTS remote_total bigint,
+                  ADD COLUMN IF NOT EXISTS remote_count integer,
+                  ADD COLUMN IF NOT EXISTS astra_total bigint,
+                  ADD COLUMN IF NOT EXISTS astra_weighted_total bigint,
+                  ADD COLUMN IF NOT EXISTS ahead integer,
+                  ADD COLUMN IF NOT EXISTS behind integer,
+                  ADD COLUMN IF NOT EXISTS catchup_bytes bigint,
+                  ADD COLUMN IF NOT EXISTS applied_bytes bigint,
+                  ADD COLUMN IF NOT EXISTS missing_bytes bigint,
+                  ADD COLUMN IF NOT EXISTS excess_bytes bigint,
+                  ADD COLUMN IF NOT EXISTS expired_bytes bigint;
+            END IF;
+        END $$
     """)
 
 
@@ -483,6 +494,7 @@ def hourly_totals(rows):
         )
         valid = all(r["previous_at"] == older["sampled_at"] and r["compared"] > 0
                     for r, older in zip(window, window[1:]))
+        steps = window[:-1]
         result.append(dict(
             start=first["sampled_at"], end=last["sampled_at"],
             remote=[first["remote_total"], last["remote_total"]],
@@ -490,14 +502,59 @@ def hourly_totals(rows):
             counts=[first["panel_users"], last["panel_users"], first["astra_users"], last["astra_users"]],
             complete=complete,
             missing_remote=missing_remote,
-            paired_remote=sum(r["remote_delta"] for r in window[:-1]) if valid else None,
-            paired_astra=sum(r["raw_delta"] for r in window[:-1]) if valid else None,
-            catchup=sum(r["catchup_bytes"] for r in window[:-1])
-            if valid and all(r["catchup_bytes"] is not None for r in window[:-1]) else None,
+            paired_remote=sum(r["remote_delta"] for r in steps) if valid else None,
+            paired_astra=sum(r["raw_delta"] for r in steps) if valid else None,
+            catchup=None,
+            panel_catchup=None,
             resets=sum(r["resets"] for r in window[:-1]),
         ))
         end = start
     return result
+
+
+_WINDOW_CATCHUP = text("""
+WITH windows AS (
+    SELECT * FROM jsonb_to_recordset(CAST(:windows AS jsonb))
+        AS w(id int, start_at timestamptz, end_at timestamptz)
+), edges AS (
+    SELECT w.id, d.user_id, d.remote_id, d.sampled_at,
+           d.remote_before-d.astra_before AS opening,
+           d.remote_after-d.astra_after AS closing,
+           d.catchup IS NOT NULL AS valid
+    FROM windows w JOIN astra_comparison_discrepancies d
+      ON d.panel_id=:pid AND d.sampled_at>w.start_at AND d.sampled_at<=w.end_at
+), continuity AS (
+    SELECT *, lag(closing) OVER seq AS prior,
+       bool_and(valid) OVER (PARTITION BY id,user_id,remote_id) AS no_reset
+    FROM edges WINDOW seq AS (PARTITION BY id,user_id,remote_id ORDER BY sampled_at)
+), bounds AS (
+    SELECT id, user_id, remote_id,
+           (array_agg(opening ORDER BY sampled_at))[1] AS first_gap,
+           (array_agg(closing ORDER BY sampled_at DESC))[1] AS last_gap
+    FROM continuity GROUP BY id,user_id,remote_id
+    HAVING bool_and(no_reset AND (prior IS NULL OR prior=opening))
+)
+SELECT id,
+       sum(greatest(0, first_gap-greatest(0,last_gap))) AS astra_catchup,
+       sum(greatest(0, -first_gap-greatest(0,-last_gap))) AS panel_catchup
+FROM bounds GROUP BY id
+""")
+
+
+async def apply_window_catchup(db, panel_id, hours):
+    windows = [dict(id=i, start_at=h["start"].isoformat(), end_at=h["end"].isoformat())
+               for i, h in enumerate(hours) if h["paired_astra"] is not None]
+    if not windows:
+        return
+    rows = (await db.execute(_WINDOW_CATCHUP, {"pid": panel_id, "windows": json.dumps(windows)})).all()
+    for i, astra, panel in rows:
+        hour = hours[i]
+        astra = min(int(astra), hour["paired_astra"])
+        panel = min(int(panel), hour["paired_remote"])
+        hour["catchup"] = astra
+        hour["panel_catchup"] = panel
+        hour["paired_astra"] -= astra
+        hour["paired_remote"] -= panel
 
 
 async def detail(db, panel):
@@ -522,8 +579,10 @@ async def detail(db, panel):
     if not rows:
         return {"state":state,"matched":0,"intervals":[],"stale":True}
     latest = dict(rows[0])
+    hours = hourly_totals(rows)
+    await apply_window_catchup(db, panel.id, hours)
     return {
-        **latest, "state": state, "hours": hourly_totals(rows),
+        **latest, "state": state, "hours": hours,
         "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 300,
         "intervals": [dict(row) for row in rows if row["previous_at"] and row["compared"]],
     }

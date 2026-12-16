@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import time
 import threading
 from typing import Any
 
@@ -16,6 +19,8 @@ from app.models.group_config_hide import GroupConfigHide
 from app.services.config_locations import (
     extract_link_endpoint,
     extract_link_match_host,
+    extract_link_remark_key,
+    match_host_sni_only,
     normalize_host,
     normalize_match_host,
     try_normalize_endpoint,
@@ -27,6 +32,42 @@ _lock = threading.RLock()
 # (host, port, match_host) → hidden from ALL subscriptions
 _hidden: set[tuple[str, int, str]] = set()
 _loaded = False
+_revision = "0"
+_next_shared_read = 0.0
+_SHARED_KEY = "astra:config-hides:v2"
+
+
+def _replace_hidden(next_set: set[tuple[str, int, str]]) -> None:
+    encoded = json.dumps(sorted(next_set), ensure_ascii=True).encode()
+    with _lock:
+        global _hidden, _loaded, _revision
+        _hidden = next_set
+        _loaded = True
+        _revision = hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _pull_shared_visibility() -> None:
+    global _next_shared_read
+    now = time.monotonic()
+    with _lock:
+        if now < _next_shared_read:
+            return
+        _next_shared_read = now + 1.0
+    from app.core.redis_cache import get_redis
+
+    try:
+        client = get_redis()
+        raw = client.get(_SHARED_KEY) if client is not None else None
+        if raw is not None:
+            _replace_hidden({(str(h), int(p), str(m)) for h, p, m in json.loads(raw)})
+    except Exception:  # noqa: BLE001
+        logger.debug("shared visibility read failed", exc_info=True)
+
+
+def visibility_revision() -> str:
+    _pull_shared_visibility()
+    with _lock:
+        return _revision
 
 
 def apply_cache(rows: list[GroupConfigHide]) -> None:
@@ -41,37 +82,53 @@ def apply_cache(rows: list[GroupConfigHide]) -> None:
         if port < 1 or port > 65535:
             continue
         next_set.add((host, port, match))
-    with _lock:
-        global _hidden, _loaded
-        _hidden = next_set
-        _loaded = True
+    _replace_hidden(next_set)
 
 
-async def refresh_cache(db: AsyncSession) -> int:
+async def refresh_cache(db: AsyncSession, *, publish: bool = False) -> int:
     result = await db.execute(select(GroupConfigHide))
     rows = list(result.scalars().all())
     apply_cache(rows)
+    if publish:
+        from app.core.redis_cache import get_redis
+
+        try:
+            client = get_redis()
+            if client is not None:
+                with _lock:
+                    snapshot = json.dumps(sorted(_hidden), ensure_ascii=True)
+                client.set(_SHARED_KEY, snapshot)
+        except Exception:  # noqa: BLE001
+            logger.warning("shared visibility publish failed", exc_info=True)
     return len(rows)
 
 
-def is_hidden(link: str, group_id: int | None = None) -> bool:
-    """True if this share link's host:port[+header] is globally hidden.
+def is_endpoint_hidden(host: str, port: int, match: str) -> bool:
+    """Match an exact outbound rule or an existing rule for its base endpoint."""
+    _pull_shared_visibility()
+    with _lock:
+        return (host, port, match) in _hidden or (
+            "|ob|" in match and (host, port, match_host_sni_only(match)) in _hidden
+        )
 
-    ``group_id`` kept for call-site compatibility — hide is global for all subs.
-    Exact match on optional header/SNI host.
-    """
+
+def is_hidden(link: str, group_id: int | None = None) -> bool:
+    """The same visibility rules apply to normal subscriptions and probes."""
     _ = group_id
     ep = extract_link_endpoint(link)
     if not ep:
         return False
-    host, port = ep
-    match = extract_link_match_host(link) or ""
-    norm = try_normalize_endpoint(host, port, match)
+    norm = try_normalize_endpoint(*ep, extract_link_match_host(link) or "")
     if not norm:
         return False
     host, port, match = norm
-    with _lock:
-        return (host, port, match) in _hidden
+    remark = extract_link_remark_key(link)
+    if is_endpoint_hidden(host, port, match):
+        return True
+    if not remark:
+        return False
+    outbound = try_normalize_endpoint(host, port, f"{match}|ob|{remark}")
+    return outbound is not None and is_endpoint_hidden(*outbound)
 
 
 def all_hidden_endpoints() -> set[tuple[str, int, str]]:
@@ -156,14 +213,14 @@ async def set_hidden(
                 row.group_id = int(g.id)
         if commit:
             await db.commit()
-            await refresh_cache(db)
+            await refresh_cache(db, publish=True)
         return row
 
     for row in rows:
         await db.delete(row)
     if commit:
         await db.commit()
-        await refresh_cache(db)
+        await refresh_cache(db, publish=True)
     return None
 
 
@@ -176,7 +233,7 @@ async def clear_all_hides(db: AsyncSession, *, commit: bool = True) -> int:
         await db.execute(delete(GroupConfigHide))
     if commit:
         await db.commit()
-        await refresh_cache(db)
+        await refresh_cache(db, publish=True)
     else:
         with _lock:
             global _hidden, _loaded
@@ -231,7 +288,7 @@ async def set_hidden_bulk(
         else:
             shown += 1
     await db.commit()
-    await refresh_cache(db)
+    await refresh_cache(db, publish=True)
     return {"shown": shown, "hidden": hid, "total": len(items)}
 
 

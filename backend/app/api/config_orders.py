@@ -50,6 +50,16 @@ async def put_config_order_manual_lock(
     return await order_svc.list_workspace(db)
 
 
+@router.put("/api/admin/config-order/app-tests")
+async def set_config_order_app_tests(
+    body: ConfigOrderManualLockBody,
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+):
+    await site_svc.set_config_order_app_tests(db, body.enabled)
+    return {"enabled": body.enabled}
+
+
 @router.post("/api/admin/config-order/ping-rank", response_model=ConfigOrderWorkspaceOut)
 async def apply_ping_rank(
     body: PingRankBody,
@@ -104,3 +114,85 @@ async def refresh_config_order_samples(
             status_code=500,
             detail=f"خطا هنگام ساخت نمونه روی همه پنل‌ها: {exc}",
         ) from exc
+
+
+@router.get("/api/admin/config-order/quality")
+def quality_stats(page: int = Query(1, ge=1), _admin=Depends(get_current_admin)):
+    import json
+    import time
+
+    from app.core.redis_cache import get_redis
+    from app.services.iran_operators import operator_label
+
+    redis = get_redis()
+    if redis is None:
+        raise HTTPException(503, "Redis unavailable")
+    now = int(time.time())
+    start = now - 3600
+    key = "astra:sub-quality:v1:recent"
+    devices = {}
+    runs = {}
+    samples = responsive = 0
+    aliases = {}
+
+    # Normalize historical device IDs before counting or paginating devices.
+    for offset in range(0, redis.zcount(key, start, now), 500):
+        reports = [
+            (json.loads(payload), received)
+            for payload, received in redis.zrevrangebyscore(key, now, start, offset, 500, withscores=True)
+        ]
+        pending = sorted({event[1] for event, _ in reports} - aliases.keys())
+        if pending:
+            values = redis.mget([f"astra:sub-quality:v1:device-alias:{device}" for device in pending])
+            aliases.update((device, value.decode() if value else device) for device, value in zip(pending, values))
+        for event, received in reports:
+            _, device, network, count, passed, _ping, _jitter, _loss, *meta = event
+            device = aliases[device]
+            row = devices.setdefault(device, {
+                "id": device.upper(), "last_seen": int(received), "samples": 0,
+                "responsive": 0, "networks": {}, "network_details": {}, "latest_run": None, "run_count": 0,
+            })
+            label = operator_label(network)
+            row["networks"][label] = row["networks"].get(label, 0) + count
+            source = meta[4] if len(meta) >= 5 and meta[4] in ("asn", "unknown") else "legacy"
+            if source == "asn" and network == "other" and len(meta) >= 7:
+                number, organization = meta[5:7]
+                if isinstance(number, int) and number > 0:
+                    name = organization.strip()[:160] if isinstance(organization, str) else ""
+                    label = f"{name} (AS{number})" if name else f"AS{number}"
+            details = row["network_details"].setdefault((label, source), {
+                "name": label, "source": source, "samples": 0, "responsive": 0,
+            })
+            details["samples"] += count
+            details["responsive"] += passed
+            row["samples"] += count
+            row["responsive"] += passed
+            samples += count
+            responsive += passed
+            if len(meta) < 4 or not meta[0]:
+                continue
+            run_id, selected, eligible, measured = meta[:4]
+            run_key = (device, run_id)
+            if run_key not in runs:
+                runs[run_key] = {
+                    "selected": selected, "eligible": eligible, "measured": measured,
+                    "received": int(received), "samples": 0, "responsive": 0,
+                }
+            run = runs[run_key]
+            run["samples"] += count
+            run["responsive"] += passed
+            if row["latest_run"] is None:
+                row["latest_run"] = run
+            row.setdefault("_runs", set()).add(run_id)
+
+    page_size = 20
+    first = (page - 1) * page_size
+    rows = list(devices.values())[first:first + page_size]
+    for row in rows:
+        row["run_count"] = len(row.pop("_runs", ()))
+        row["network_details"] = sorted(row["network_details"].values(), key=lambda item: (-item["samples"], item["name"], item["source"]))
+    return {
+        "start": start, "end": now, "samples": samples, "responsive": responsive,
+        "device_count": len(devices), "run_count": len(runs), "devices": rows,
+        "pages": max(1, (len(devices) + page_size - 1) // page_size),
+    }

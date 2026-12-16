@@ -78,10 +78,17 @@ printf '%s %s\n' {shlex.quote(key)} "$result"
                 rows[parts[0]].update(row)
             except ValueError:
                 pass
+        if "No route to host" in detail or "Network is unreachable" in detail:
+            error = "آسترا مسیر شبکه به SSH میزبان واسط کلاستر ندارد"
+        elif "Permission denied" in detail:
+            error = "دسترسی SSH به میزبان واسط کلاستر رد شد"
+        elif code:
+            error = "اتصال SSH به میزبان واسط کلاستر برقرار نشد"
+        else:
+            error = "آمار این عضو از مسیر SSH دریافت نشد"
         for row in rows.values():
             if "cpu" not in row:
-                row.setdefault("error", "ارتباط با میزبان واسط کلاستر ناموفق بود" if code else
-                               "آمار این عضو از مسیر SSH دریافت نشد")
+                row.setdefault("error", error)
     for row in rows.values():
         row["time"] = int(time.time())
     return list(rows.values())

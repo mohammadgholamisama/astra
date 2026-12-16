@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.models.panel import PanelType
 from app.services import panel_comparison as pc
+from app.services.panel_account_comparison import apply_window_catchup, hourly_totals
 
 
 class ComparisonTests(unittest.IsolatedAsyncioTestCase):
@@ -15,6 +16,21 @@ class ComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.db.get_bind.return_value.dialect.name = "postgresql"
         self.db.execute = AsyncMock()
         self.end = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+    async def test_paired_hour_uses_only_catchup_from_before_window(self):
+        start = self.end - timedelta(hours=1)
+        first = dict(sampled_at=start, remote_total=100, astra_total=20,
+                     panel_users=10, remote_count=10, astra_users=10)
+        last = dict(first, sampled_at=self.end, previous_at=start,
+                    remote_total=122, astra_total=121, compared=10, resets=0,
+                    remote_delta=22, raw_delta=101, catchup_bytes=85)
+        hours = hourly_totals([last, first])
+        result = MagicMock()
+        result.all.return_value = [(0, 79, 0)]
+        self.db.execute.return_value = result
+        await apply_window_catchup(self.db, 1, hours)
+        row, = hours
+        self.assertEqual((row["paired_remote"], row["paired_astra"], row["catchup"]), (22, 22, 79))
 
     def point(self, hours, remote, raw):
         return dict(sampled_at=self.end - timedelta(hours=hours),

@@ -2607,11 +2607,15 @@ async def build_panel_overview(
             "metric": key,
         }
 
+    from app.services.panel_comparison import hourly_registration_excess
+
+    registration_excess = await hourly_registration_excess(db, g_start, grid_hour)
     global_hourly = []
     for i in range(24):
         ts = g_start + i * 3600
         raw_i = int(raw_by_ts.get(ts, 0))
         w_i = int(w_by_ts.get(ts, 0))
+        excess = [row for row in registration_excess.get(ts, ()) if row["panel_id"] in panel_ids]
         global_hourly.append(
             {
                 "hour_ts": ts,
@@ -2619,6 +2623,7 @@ async def build_panel_overview(
                 "observed": ts in covered_hours,
                 "weighted_bytes": w_i,
                 "is_current": ts == grid_hour,
+                "registration_excess": excess,
             }
         )
 

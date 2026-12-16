@@ -182,7 +182,8 @@ def _ser_sub_fetch(e: SubFetchEvent) -> dict[str, Any]:
 
     ua = e.user_agent or ""
     # Re-parse live so older rows pick up better brand/model/OS/browser labels
-    info = parse_client_device(ua)
+    headers = {"x-v2plus-client": "v2Plus"} if e.client_app == "v2Plus" else None
+    info = parse_client_device(ua, headers)
     stored_brand = (e.device_brand or "").strip()
     stored_model = (getattr(e, "device_model", None) or "").strip()
     stored_os = (getattr(e, "client_os", None) or "").strip()
@@ -1048,7 +1049,7 @@ async def record_usage_deltas(
     from app.core.database import AsyncSessionLocal, _IS_SQLITE
 
     if not _IS_SQLITE:
-        # PostgreSQL records the committed User counter via astra_growth.
+        # PostgreSQL records physical meter deltas via astra_growth.
         return 0
     hour_ts = _hour_ts(_as_utc(now) or _utc_now())
     count = 0
@@ -1592,7 +1593,7 @@ async def record_sub_fetch(
     model = info["model"]
     os_name = info["os"]
     channel = info["channel"]
-    dkey = _device_key(app, ua)
+    dkey = _device_key(app, "v2Plus" if app == "v2Plus" else ua)
     nkey = _network_key(ip)
 
     # Browser preview without a public IP (admin open / broken edge) — skip noise
@@ -2101,8 +2102,6 @@ async def build_user_analytics(
     range_lo = min(prev_month, week - 7 * 86400, heat_start, series_start, hour - 3600)
     range_hi = max(next_month_ts, week_end, grid_hour + 3600, hour + 3600)
     all_buckets = await _hour_rows(db, uid, range_lo, range_hi)
-    by_h_obj = {int(b.hour_ts): b for b in all_buckets}
-    by_h_raw = {ts: int(b.raw_bytes or 0) for ts, b in by_h_obj.items()}
     # The published subscription counter is weighted. Physical traffic comes
     # from distinct panel identities and has its own start of coverage.
     raw_hours = {}
@@ -2116,6 +2115,15 @@ async def build_user_analytics(
         coverage = set((await db.scalars(text("""
             SELECT hour_ts FROM astra_meter_coverage WHERE hour_ts BETWEEN :lo AND :hi
         """), dict(lo=range_lo-3600, hi=range_hi))).all())
+
+    expire = int(user.expire or 0)
+    by_h_obj = {
+        int(bucket.hour_ts): bucket
+        for bucket in all_buckets
+        if (expire <= 0 or int(bucket.hour_ts) < expire)
+        and (bucket.hour_ts not in coverage or raw_hours.get(bucket.hour_ts, 0) > 0)
+    }
+    by_h_raw = {ts: int(bucket.raw_bytes or 0) for ts, bucket in by_h_obj.items()}
 
     def period(values, start, end):
         return _sum_from_map(values, start, end)
@@ -2910,11 +2918,28 @@ async def build_overview(
 
     # Same published hour as the 24h chart. Pending samples may already
     # appear in the ledger, so adding them here would double bill the display.
-    top_rows = (await db.execute(
+    from sqlalchemy import text
+
+    top_query = (
         select(UsageHourBucket.user_id, User.username, UsageHourBucket.raw_bytes)
         .join(User, User.id == UsageHourBucket.user_id)
-        .where(UsageHourBucket.hour_ts == grid_hour, UsageHourBucket.raw_bytes > 0)
-        .order_by(UsageHourBucket.raw_bytes.desc()).limit(limit_users)
+        .where(
+            UsageHourBucket.hour_ts == grid_hour,
+            UsageHourBucket.raw_bytes > 0,
+            User.status.in_((UserStatus.active, UserStatus.on_hold, UserStatus.limited)),
+            or_(User.expire.is_(None), User.expire <= 0, User.expire > int(now.timestamp())),
+        )
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        top_query = top_query.where(text("""
+            (NOT EXISTS (SELECT 1 FROM astra_meter_coverage c
+                WHERE c.hour_ts = usage_hour_buckets.hour_ts)
+            OR EXISTS (SELECT 1 FROM astra_raw_hours r
+                WHERE r.user_id = usage_hour_buckets.user_id
+                  AND r.hour_ts = usage_hour_buckets.hour_ts AND r.bytes > 0))
+        """))
+    top_rows = (await db.execute(
+        top_query.order_by(UsageHourBucket.raw_bytes.desc()).limit(limit_users)
     )).all()
     top = [{"username": name, "user_id": int(uid), "raw_bytes": int(size)}
            for uid, name, size in top_rows]

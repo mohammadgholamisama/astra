@@ -253,6 +253,7 @@ def arrange_by_category_slots(
     items: list[T],
     *,
     avg_of: Callable[[T], Any],
+    subscription_key: Callable[[T], tuple] | None = None,
     label_of: Callable[[T], Any],
     device_of: Callable[[T], Any] | None = None,
     download_of: Callable[[T], Any] | None = None,
@@ -382,6 +383,8 @@ def arrange_by_category_slots(
         )
 
     def segment_key(it: T) -> tuple:
+        if subscription_key is not None:
+            return (*subscription_key(it), _cost(it))
         return (_cost(it),) + quality_key(it)
 
     buckets: dict[str, list[T]] = {
@@ -455,8 +458,12 @@ def arrange_by_category_slots(
     lim = max(0, int(leftover_slot))
     if lim <= 0 or not leftover:
         return head
-    if not leftover_random or len(leftover) <= lim:
+    if not leftover_random:
         return head + leftover[:lim]
+    if len(leftover) <= lim:
+        if subscription_key is not None:
+            random.shuffle(leftover)
+        return head + leftover
     # Best pool (quality-sorted) then random sample so Update rotates.
     # Prefer links that were NOT in the previous leftover-20.
     factor = max(1, int(leftover_pool_factor or 8))
@@ -492,7 +499,8 @@ def arrange_by_category_slots(
             if best_overlap <= max(2, lim // 5):
                 break
         picked_tail = best
-    picked_tail.sort(key=segment_key)
+    if subscription_key is None:
+        picked_tail.sort(key=segment_key)
     return head + picked_tail
 
 
@@ -613,6 +621,7 @@ def arrange_subscription_rows(
     rows: list[dict[str, Any]],
     *,
     ping_rank_of: Callable[[dict[str, Any]], Any] | None = None,
+    quality_key: Callable[[dict], tuple] | None = None,
     leftover_random: bool = True,
     leftover_avoid: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -621,7 +630,7 @@ def arrange_subscription_rows(
     Layout is fixed whether or not AstraPing has scores:
       60 direct → 18 tunnel → 2 gaming → 20 leftover
       (leftover = random sample from best configs not already in the head)
-      + ≥2 configs per panel inside the stable 80-head
+      Panel diversity cannot displace a better route or change the quotas.
 
     ``ping_rank_of`` only ranks *inside* a slot (lower positive = better).
     Missing / non-positive rank → still stays in its order_kind slot.
@@ -661,6 +670,8 @@ def arrange_subscription_rows(
     return arrange_by_category_slots(
         rows,
         avg_of=_avg,
+        min_per_panel=0,
+        subscription_key=quality_key or (lambda row: (v if (v := _avg(row)) > 0 else float("inf"),)),
         label_of=lambda row: str(row.get("config_tag") or ""),
         category_of=_kind,
         cost_of=lambda row: row.get("usage_cost"),

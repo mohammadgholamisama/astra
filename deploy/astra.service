@@ -16,6 +16,7 @@ Environment=ASTRA_ROLE=api
 Environment=ASTRA_WEB_CONCURRENCY=3
 Environment=PATH=/opt/astra/backend/.venv/bin:/usr/local/bin:/usr/bin
 ExecStart=/opt/astra/backend/.venv/bin/uvicorn app.main:app --host ${ASTRA_BIND_HOST} --port ${ASTRA_APP_PORT} --workers ${ASTRA_WEB_CONCURRENCY} --loop uvloop --http httptools --limit-concurrency 100 --timeout-keep-alive 8 --timeout-graceful-shutdown 15 --no-access-log --log-level warning
+ExecReload=/usr/bin/python3 /opt/astra/deploy/astra-reload.py ${MAINPID} ${ASTRA_BIND_HOST} ${ASTRA_APP_PORT}
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM

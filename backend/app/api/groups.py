@@ -76,7 +76,7 @@ def _panel_remote_fingerprint(panels: list[Any]) -> tuple[tuple[int, str], ...]:
 
 
 async def _bg_resync_group_users(
-    group_id: int, removed_panel_ids: list[int] | None = None
+    group_id: int, removed_panel_ids: list[int] | None = None, *, skip_if_running: bool = False
 ) -> None:
     """Push new caps/coeffs + remote delete for removed panels (non-blocking).
 
@@ -94,6 +94,8 @@ async def _bg_resync_group_users(
     )
 
     if group_resync_in_progress(group_id):
+        if skip_if_running:
+            return
         mark_group_resync_dirty(group_id, removed_panel_ids or [])
         logger.info(
             "bg group %s resync queued restart removed=%s",
@@ -104,7 +106,7 @@ async def _bg_resync_group_users(
     try:
         async with AsyncSessionLocal() as db:
             n = await resync_users_for_group(
-                db, group_id, removed_panel_ids=removed_panel_ids or []
+                db, group_id, removed_panel_ids=removed_panel_ids or [], skip_if_running=skip_if_running
             )
             # resync commits internally; final commit is harmless if idle
             try:
@@ -659,42 +661,37 @@ async def delete_group_category(
 
 
 async def _bg_full_category_apply_to_subs(category_id: int) -> None:
-    """Membership for all bound users, then panel wave for every group in the category.
-
-    Category-only membership heal was leaving remotes thin after new groups /
-    panel edits — admins expect «همگام‌سازی ساب کاربران» to fully land configs.
-    """
+    """Commit newly assigned category groups before opening panel connections."""
     from app.core.database import AsyncSessionLocal
     from app.services.ops_progress import finish_job_id, start_job
-    from app.services.orchestrator import category_group_ids
+    from app.services.orchestrator import bind_missing_category_groups, category_group_ids
 
     cid = int(category_id)
     jid = start_job(
         "category_resync",
-        f"۱/۲ عضویت کاربران دسته #{cid}",
-        message="اول همه کاربران دسته با گروه‌های فعلی هم‌تراز می‌شوند…",
+        f"همگام‌سازی کاربران دسته #{cid}",
+        message="در حال ثبت گروه‌های جدید برای کاربران دسته…",
     )
-    try:
-        await _bg_resync_category_users(cid, job_id=jid)
-    except Exception:  # noqa: BLE001
-        logger.exception("full category %s membership step failed", cid)
-        finish_job_id(jid, failed=1, message="همگام عضویت دسته ناموفق بود")
-        return
-
     try:
         async with AsyncSessionLocal() as db:
             gids = await category_group_ids(db, cid)
+            added = await bind_missing_category_groups(db, cid, gids)
+            await db.commit()
     except Exception:  # noqa: BLE001
-        logger.exception("full category %s list groups failed", cid)
+        logger.exception("full category %s membership write failed", cid)
+        finish_job_id(jid, failed=1, message="ثبت عضویت دسته ناموفق بود")
         return
 
+    # Start with newly assigned groups so they are not queued behind remote
+    # repairs or removals for unrelated existing groups.
+    for gid in sorted(added):
+        await _bg_resync_group_users(gid, [])
+
+    await _bg_resync_category_users(cid, job_id=jid)
+
     for gid in gids:
-        try:
-            await _bg_resync_group_users(int(gid), [])
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "full category %s group %s panel wave failed", cid, gid
-            )
+        if gid not in added:
+            await _bg_resync_group_users(gid, [], skip_if_running=True)
 
 
 @router.post("/api/group-categories/{category_id}/resync-users")
@@ -868,16 +865,13 @@ async def resync_group_users(
     """Apply current group panel membership to every user's remotes + sub.
 
     - Panels removed from the group → delete accounts on those panels
-    - Panels added → provision + hydrate share links (frozen if Astra is limited)
+    - Panels added → provision and hydrate for users with remaining time and quota
     - If the group belongs to a sales category → also sync ALL users bound to
       that category (source_category_id) so a new group actually lands on their sub
     Runs in background so the admin UI stays responsive even for large groups.
     """
     from app.models.user import User as UserModel
-    from app.services.orchestrator import (
-        group_resync_in_progress,
-        mark_group_resync_dirty,
-    )
+    from app.services.orchestrator import group_resync_in_progress
 
     from app.models.user import PanelAccount, PanelAccountStatus
 
@@ -925,37 +919,14 @@ async def resync_group_users(
     )
 
     if group_resync_in_progress(group_id):
-        mark_group_resync_dirty(int(group_id), removed_panel_ids)
-
-        async def _bg_refresh_membership_then_dirty() -> None:
-            """Finish category bind, then force the running group wave to redo."""
-            if cat_id is None:
-                return
-            from app.services.ops_progress import start_job
-            from app.services.orchestrator import mark_group_resync_dirty as _dirty
-
-            jid = start_job(
-                "category_resync",
-                f"عضویت دسته قبل از اعمال مجدد «{getattr(group, 'name', '')}»",
-                message="کاربران دسته عضو می‌شوند تا موج بعدی گروه همه را ببیند…",
-            )
-            await _bg_resync_category_users(int(cat_id), job_id=jid)
-            _dirty(int(group_id), removed_panel_ids)
-
-        if cat_id is not None:
-            asyncio.create_task(
-                _bg_refresh_membership_then_dirty(),
-                name=f"astra-group-resync-cat-refresh-{group_id}",
-            )
         return {
             "ok": True,
             "started": False,
             "queued": True,
             "detail": (
-                "همگام‌سازی قبلی قطع می‌شود و با آخرین پنل‌های گروه "
-                "از نو روی ساب اعمال می‌شود"
+                "پنل‌های همین گروه در حال اعمال روی ساب هستند"
                 + (
-                    f" — اول {cat_users} کاربر دسته، بعد حذف/اضافه/تلاش خطا"
+                    f" — بررسی عضویت {cat_users} کاربر دسته"
                     if cat_id is not None
                     else ""
                 )
@@ -972,15 +943,8 @@ async def resync_group_users(
             "removed_panels": removed_panel_ids,
         }
 
-    # Group wave binds missing category members + concurrent remote create/expand.
-    # Do NOT queue a full category resync first (that made «اعمال پنل» take minutes).
     asyncio.create_task(
-        _bg_apply_group_panels_to_subs(
-            int(group_id),
-            category_id=int(cat_id) if cat_id is not None else None,
-            group_name=str(getattr(group, "name", "") or ""),
-            removed_panel_ids=removed_panel_ids,
-        ),
+        _bg_resync_group_users(int(group_id), removed_panel_ids, skip_if_running=True),
         name=f"astra-group-manual-resync-{group_id}",
     )
     detail = (
@@ -1049,12 +1013,11 @@ async def update_group(
     db: AsyncSession = Depends(get_db),
     _admin=Depends(get_current_admin),
 ):
+    if body.panels is not None:
+        await db.execute(select(Group.id).where(Group.id == group_id).with_for_update())
     group = await _load_group(db, group_id)
     if not group:
         raise HTTPException(status_code=404, detail="Group not found")
-    prev_kind = _normalize_order_kind(getattr(group, "order_kind", None) or "other")
-    prev_cost = getattr(group, "usage_cost", None)
-    layout_changed = False
     if body.name is not None:
         group.name = body.name
     if body.description is not None:
@@ -1065,16 +1028,13 @@ async def update_group(
         group.config_tag = _normalize_config_tag(body.config_tag)
     if body.clear_usage_cost:
         group.usage_cost = None
-        layout_changed = prev_cost is not None
     elif body.usage_cost is not None:
         try:
             group.usage_cost = _normalize_usage_cost(body.usage_cost)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        layout_changed = group.usage_cost != prev_cost
     if body.order_kind is not None:
         group.order_kind = _normalize_order_kind(body.order_kind)
-        layout_changed = layout_changed or group.order_kind != prev_kind
     if body.notices is not None:
         group.notices = normalize_notices(body.notices)
     old_cat = getattr(group, "category_id", None)
@@ -1138,21 +1098,6 @@ async def update_group(
         )
     except Exception:  # noqa: BLE001
         pass
-    # Re-layout config-order in background — never block group save / sub speed
-    if layout_changed:
-        async def _bg_relayout() -> None:
-            from app.core.database import AsyncSessionLocal
-            from app.services.config_orders import relayout_order_from_stored
-
-            try:
-                async with AsyncSessionLocal() as s:
-                    await relayout_order_from_stored(s)
-            except Exception:  # noqa: BLE001
-                logger.exception("bg relayout after group %s failed", group_id)
-
-        asyncio.create_task(
-            _bg_relayout(), name=f"astra-relayout-g{group_id}"
-        )
     # Never block PUT /api/group on remote I/O or a full user recount.
     new_cat = getattr(group, "category_id", None)
     gname = str(getattr(group, "name", "") or "")

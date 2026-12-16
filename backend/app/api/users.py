@@ -33,7 +33,13 @@ from app.schemas.user import (
     UsersListResponse,
 )
 from app.services import orchestrator
-from app.services.users import load_user, to_user_response
+from app.services.jalali import tehran_period_starts
+from app.services.user_errors import (
+    actionable_account as _actionable_account,
+    active_user_clause as _active_user_clause,
+    user_error_counts,
+)
+from app.services.users import limited_user_clause, load_user, to_user_response
 
 router = APIRouter(tags=["User"])
 
@@ -1034,6 +1040,7 @@ async def modify_user(
             user.status = st
             user.expire = exp
             user.on_hold_expire_duration = hold_dur
+            user.activated_at = None
         else:
             user.status = incoming
             if incoming == UserStatus.active:
@@ -1142,7 +1149,9 @@ async def modify_user(
                     if acc.status == PanelAccountStatus.deleted:
                         continue
                     acc.status = PanelAccountStatus.deleted
-                    # keep used_traffic / links banked for quota
+                    acc.links = []
+                    acc.links_by_group = {}
+                    acc.error_message = "در انتظار حذف از پنل اصلی"
 
             if (
                 body.data_limit is not None
@@ -2165,6 +2174,7 @@ def _username_search_filter(search: str):
                     PanelAccount.status != PanelAccountStatus.deleted,
                     PanelAccount.remote_username.ilike(pattern, escape="\\"),
                 )
+                .correlate(User)
                 .limit(1)
             )
         )
@@ -2175,11 +2185,19 @@ def _user_list_scope(
     *,
     search: str | None,
     group_id: int | None,
+    category_id: int | None,
 ):
     """Shared WHERE pieces for /api/users list + chip counts."""
     filters: list = []
     if search and search.strip():
         filters.append(_username_search_filter(search))
+    if category_id is not None:
+        category_members = (
+            select(UserGroup.user_id)
+            .join(Group, Group.id == UserGroup.group_id)
+            .where(Group.category_id == category_id)
+        )
+        filters.append(User.id.in_(category_members))
     needs_group_join = group_id is not None
     group_filter = (
         UserGroup.group_id == int(group_id) if group_id is not None else None
@@ -2199,76 +2217,12 @@ def _expired_user_clause(now_ts: int):
     )
 
 
-def _active_user_clause(now_ts: int):
-    """Match UI: status=active and not time-expired."""
-    return and_(
-        User.status == UserStatus.active,
-        or_(
-            User.expire.is_(None),
-            User.expire <= 0,
-            User.expire > int(now_ts),
-        ),
-    )
-
-
-def _limited_user_clause(now_ts: int):
-    """Match UI chip «اتمام حجم»: status=limited and not time-expired."""
-    return and_(
-        User.status == UserStatus.limited,
-        or_(
-            User.expire.is_(None),
-            User.expire <= 0,
-            User.expire > int(now_ts),
-        ),
-    )
-
-
-def _db_busy_error_sql():
-    """Postgres/pool saturation on master or node — transient, not a panel fault."""
-    msg = PanelAccount.error_message
-    return or_(
-        msg.ilike("%timeout waiting for panel response%"),
-        msg.ilike("%connecttimeout%"),
-        msg.ilike("%pooltimeout%"),
-        msg.ilike("%worker unreachable%"),
-        msg.ilike("%too many clients%"),
-        msg.ilike("%remaining connection slots%"),
-        msg.ilike("%queuepool%"),
-        msg.ilike("%Too many open files%"),
-        msg.ilike("%connection is closed%"),
-        msg.ilike("%PendingRollback%"),
-    )
-
-
-def _actionable_account():
-    from sqlalchemy import not_
-    return and_(
-        PanelAccount.status == PanelAccountStatus.error,
-        Panel.is_active.is_(True),
-        # Sticky «error but already has links» is not incomplete.
-        or_(
-            PanelAccount.links.is_(None),
-            PanelAccount.links == [],
-        ),
-        or_(
-            PanelAccount.error_message.is_(None),
-            PanelAccount.error_message == "",
-            and_(
-                PanelAccount.error_message != "ASTRA_QUOTA_FROZEN",
-                not_(_db_busy_error_sql()),
-            ),
-        ),
-    )
-
-
 def _error_user_clause(now_ts: int | None = None):
     """Active (not expired) user with a real error on a live panel.
 
     Pending slots are drained automatically in background and via retry-errors,
     so they are not counted as red errors.
     """
-    from sqlalchemy import not_
-
     ts = int(now_ts if now_ts is not None else time.time())
     return and_(
         _active_user_clause(ts),
@@ -2288,10 +2242,11 @@ async def _count_users(
     *,
     search: str | None,
     group_id: int | None,
+    category_id: int | None,
     extra=None,
 ) -> int:
     filters, needs_group_join, group_filter = _user_list_scope(
-        search=search, group_id=group_id
+        search=search, group_id=group_id, category_id=category_id
     )
     q = select(func.count(func.distinct(User.id)))
     if needs_group_join:
@@ -2310,6 +2265,7 @@ async def _users_list_chip_counts(
     *,
     search: str | None,
     group_id: int | None,
+    category_id: int | None,
     now_ts: int,
 ) -> UsersListCounts:
     """Chip totals for the board.
@@ -2318,69 +2274,44 @@ async def _users_list_chip_counts(
     ``COUNT(DISTINCT user_id)`` from ``panel_accounts`` (status index) joined to
     active users, not a correlated EXISTS over every user row.
     """
-    from sqlalchemy import text
-
     filters, needs_group_join, group_filter = _user_list_scope(
-        search=search, group_id=group_id
+        search=search, group_id=group_id, category_id=category_id
     )
-    # Fast default board path.
-    if not filters and not needs_group_join:
-        row = (
-            await db.execute(
-                text(
-                    """
-                    SELECT
-                      (SELECT count(*) FROM users) AS all_c,
-                      (SELECT count(*) FROM users
-                         WHERE status = 'active'
-                           AND (expire IS NULL OR expire <= 0 OR expire > :now_ts)
-                      ) AS active_c,
-                      (SELECT count(*) FROM users
-                         WHERE status = 'expired'
-                            OR (expire IS NOT NULL AND expire > 0 AND expire <= :now_ts)
-                      ) AS expired_c,
-                      (SELECT count(*) FROM users
-                         WHERE status = 'limited'
-                           AND (expire IS NULL OR expire <= 0 OR expire > :now_ts)
-                      ) AS limited_c,
-                      (SELECT count(DISTINCT pa.user_id)
-                         FROM panel_accounts pa
-                         JOIN panels p ON p.id = pa.panel_id
-                         JOIN users u ON u.id = pa.user_id
-                        WHERE pa.status = 'error'
-                          AND p.is_active IS TRUE
-                          AND u.status = 'active'
-                          AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now_ts)
-                          AND (pa.links IS NULL OR pa.links = '[]'::jsonb)
-                          AND COALESCE(pa.error_message, '') <> 'ASTRA_QUOTA_FROZEN'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%too many clients%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%queuepool%'
-                          AND COALESCE(pa.error_message, '') NOT ILIKE '%PendingRollback%'
-                      ) AS error_c
-                    """
-                ),
-                {"now_ts": int(now_ts)},
-            )
-        ).one()
-        return UsersListCounts(
-            all=int(row[0] or 0),
-            active=int(row[1] or 0),
-            expired=int(row[2] or 0),
-            limited=int(row[3] or 0),
-            error=int(row[4] or 0),
-        )
-
     active_c = _active_user_clause(now_ts)
     expired_c = _expired_user_clause(now_ts)
-    limited_c = _limited_user_clause(now_ts)
+    limited_c = limited_user_clause(now_ts)
+    expiry_days = (1, 7, 14, 30)
+    expiry_windows = {
+        "future": {
+            days: and_(User.expire > now_ts, User.expire <= now_ts + days * 86400)
+            for days in expiry_days
+        },
+        "past": {
+            days: and_(User.expire > 0, User.expire >= now_ts - days * 86400, User.expire <= now_ts)
+            for days in expiry_days
+        },
+    }
     id_count = (
         func.count(func.distinct(User.id)) if needs_group_join else func.count()
     )
+    now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    created_counts = [
+        id_count.filter(
+            User.created_at >= start.astimezone(timezone.utc), User.created_at <= now
+        ).label(f"created_{name}")
+        for name, start in tehran_period_starts(now).items()
+    ]
     q = select(
         id_count,
         id_count.filter(active_c),
         id_count.filter(expired_c),
         id_count.filter(limited_c),
+        *(
+            id_count.filter(condition).label(f"expiry_{direction}_{days}")
+            for direction, windows in expiry_windows.items()
+            for days, condition in windows.items()
+        ),
+        *created_counts,
     )
     if needs_group_join:
         q = q.join(UserGroup, UserGroup.user_id == User.id)
@@ -2389,18 +2320,7 @@ async def _users_list_chip_counts(
     if filters:
         q = q.where(*filters)
     row = (await db.execute(q)).one()
-    # Error chip scoped: same actionable filter as _error_user_clause.
-    from sqlalchemy import not_
-
-    err_q = (
-        select(func.count(func.distinct(User.id)))
-        .select_from(PanelAccount)
-        .join(Panel, Panel.id == PanelAccount.panel_id)
-        .join(User, User.id == PanelAccount.user_id)
-        .where(
-            active_c, _actionable_account(),
-        )
-    )
+    err_q = user_error_counts(now_ts)
     if needs_group_join:
         err_q = err_q.join(UserGroup, UserGroup.user_id == User.id)
     if filters:
@@ -2412,6 +2332,12 @@ async def _users_list_chip_counts(
         error=err_n,
         expired=int(row[2] or 0),
         limited=int(row[3] or 0),
+        expiring_soon=int(row.expiry_future_7),
+        expiry_windows={
+            direction: {days: int(row._mapping[f"expiry_{direction}_{days}"]) for days in expiry_days}
+            for direction in expiry_windows
+        },
+        created={name: row._mapping[f"created_{name}"] for name in ("today", "week", "month", "year")},
     )
 
 
@@ -2420,6 +2346,7 @@ async def users_list_counts(
     request: Request,
     search: str | None = None,
     group_id: int | None = Query(None, ge=1),
+    category_id: int | None = Query(None, ge=1),
     token: str | None = Depends(oauth2_scheme),
 ):
     """Chip totals only — loaded after the users list so the board paints fast."""
@@ -2432,6 +2359,7 @@ async def users_list_counts(
                 db,
                 search=search,
                 group_id=group_id,
+                category_id=category_id,
                 now_ts=int(time.time()),
             )
             await release_db_txn(db)
@@ -2443,7 +2371,10 @@ _USERS_SORT_KEYS = (
     "oldest",
     "most_usage",
     "least_usage",
+    "expire_newest",
+    "expire_oldest",
 )
+_EXPIRY_SORT_KEYS = {"expire_newest", "expire_oldest"}
 
 
 @router.get("/api/users", response_model=UsersListResponse)
@@ -2453,6 +2384,7 @@ async def list_users(
     limit: int = Query(10, ge=1, le=100),
     search: str | None = None,
     group_id: int | None = Query(None, ge=1),
+    category_id: int | None = Query(None, ge=1),
     filter: str | None = Query(
         None,
         pattern="^(all|active|error|expired|limited)$",
@@ -2460,8 +2392,8 @@ async def list_users(
     ),
     sort: str | None = Query(
         None,
-        pattern="^(newest|oldest|most_usage|least_usage)$",
-        description="newest|oldest|most_usage|least_usage — applies inside the active tab",
+        pattern=f"^({'|'.join(_USERS_SORT_KEYS)})$",
+        description="Order within the active filters. Service-end sorts place undated users last.",
     ),
     refresh: bool = Query(
         False,
@@ -2491,6 +2423,7 @@ async def list_users(
                 limit=limit,
                 search=search,
                 group_id=group_id,
+                category_id=category_id,
                 filter=filter,
                 sort=sort,
                 refresh=refresh,
@@ -2506,6 +2439,7 @@ async def _list_users_impl(
     limit: int,
     search: str | None,
     group_id: int | None,
+    category_id: int | None,
     filter: str | None,
     sort: str | None,
     refresh: bool,
@@ -2526,7 +2460,7 @@ async def _list_users_impl(
         limit = 40
 
     base_filters, needs_group_join, group_filter = _user_list_scope(
-        search=search, group_id=group_id
+        search=search, group_id=group_id, category_id=category_id
     )
     if group_filter is not None:
         base_filters = [*base_filters, group_filter]
@@ -2534,7 +2468,7 @@ async def _list_users_impl(
     expired_c = _expired_user_clause(now_ts)
     active_c = _active_user_clause(now_ts)
     error_c = _error_user_clause(now_ts)
-    limited_c = _limited_user_clause(now_ts)
+    limited_c = limited_user_clause(now_ts)
 
     status_extra = None
     if status_filter == "active":
@@ -2564,6 +2498,7 @@ async def _list_users_impl(
         User.data_limit_reset_strategy,
         User.note,
         User.created_at,
+        User.activated_at,
         User.sub_token,
         User.source_category_id,
     )
@@ -2600,7 +2535,7 @@ async def _list_users_impl(
         # Search: COUNT + lean rows; optional panel status for card chips.
         # Exact username path stays indexed so bots find users on main panels.
         total = await _count_users(
-            db, search=search, group_id=group_id, extra=status_extra
+            db, search=search, group_id=group_id, category_id=category_id, extra=status_extra
         )
         # Chips are for the full board; search replies only need matching total.
         counts = UsersListCounts(all=total, active=0, error=0, expired=0)
@@ -2615,7 +2550,7 @@ async def _list_users_impl(
         # Fast path: page total only. Chip breakdown arrives via /api/users/counts.
         if include_counts:
             counts = await _users_list_chip_counts(
-                db, search=search, group_id=group_id, now_ts=now_ts
+                db, search=search, group_id=group_id, category_id=category_id, now_ts=now_ts
             )
             if status_filter == "all":
                 total = counts.all
@@ -2629,11 +2564,11 @@ async def _list_users_impl(
                 total = counts.limited
             else:
                 total = await _count_users(
-                    db, search=search, group_id=group_id, extra=status_extra
+                    db, search=search, group_id=group_id, category_id=category_id, extra=status_extra
                 )
         else:
             total = await _count_users(
-                db, search=search, group_id=group_id, extra=status_extra
+                db, search=search, group_id=group_id, category_id=category_id, extra=status_extra
             )
             counts = UsersListCounts(all=total if status_filter == "all" else 0)
 
@@ -2656,8 +2591,14 @@ async def _list_users_impl(
         q = q.where(*base_filters)
     if status_extra is not None:
         q = q.where(status_extra)
-    # Sort inside the active tab. Search keeps relevance first, then the pick.
-    if sort_key == "oldest":
+    # End-date sorting is global within the filtered results, before pagination.
+    if sort_key in _EXPIRY_SORT_KEYS:
+        end_date = case((User.expire > 0, User.expire), else_=None)
+        if sort_key == "expire_newest":
+            sort_cols = (end_date.desc().nulls_last(), User.id.desc())
+        else:
+            sort_cols = (end_date.asc().nulls_last(), User.id.asc())
+    elif sort_key == "oldest":
         sort_cols = (User.id.asc(),)
     elif sort_key == "most_usage":
         sort_cols = (User.used_traffic.desc(), User.id.desc())
@@ -2666,7 +2607,7 @@ async def _list_users_impl(
     else:
         sort_cols = (User.id.desc(),)
 
-    if is_search:
+    if is_search and sort_key not in _EXPIRY_SORT_KEYS:
         raw_term = (search or "").strip()
         esc_term = _like_escape(raw_term)
         rank = case(

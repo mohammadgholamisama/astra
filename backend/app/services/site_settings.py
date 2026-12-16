@@ -40,6 +40,7 @@ KEY_STATUS_PANEL_LABEL = "status_panel_label"
 KEY_SUB_EDGE_MODE = "sub_edge_mode"
 # Config-order: when "1", ignore app ping-rank and keep admin drag order on subs
 KEY_CONFIG_ORDER_MANUAL = "config_order_manual"
+KEY_CONFIG_ORDER_APP_TESTS = "config_order_app_tests"
 
 _ALLOWED_KEYS = frozenset(
     {
@@ -57,6 +58,7 @@ _ALLOWED_KEYS = frozenset(
         KEY_STATUS_PANEL_LABEL,
         KEY_SUB_EDGE_MODE,
         KEY_CONFIG_ORDER_MANUAL,
+        KEY_CONFIG_ORDER_APP_TESTS,
     }
 )
 
@@ -490,6 +492,23 @@ async def set_config_order_manual(db: AsyncSession, enabled: bool) -> bool:
     await db.commit()
     await refresh_cache(db)
     return bool(enabled)
+
+
+def get_config_order_app_tests() -> bool:
+    _ensure_cache_hot()
+    with _lock:
+        return _cache.get(KEY_CONFIG_ORDER_APP_TESTS, "1") != "0"
+
+
+async def set_config_order_app_tests(db: AsyncSession, enabled: bool) -> None:
+    row = await db.get(SiteSetting, KEY_CONFIG_ORDER_APP_TESTS)
+    value = "1" if enabled else "0"
+    if row is None:
+        db.add(SiteSetting(key=KEY_CONFIG_ORDER_APP_TESTS, value=value))
+    else:
+        row.value = value
+    await db.commit()
+    await refresh_cache(db)
 
 
 def ssl_helper_available() -> bool:

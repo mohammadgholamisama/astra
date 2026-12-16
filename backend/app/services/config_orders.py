@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import secrets
 import threading
+import time
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -51,6 +53,8 @@ _ping_avg: dict[tuple[str, int, str], float] = {}
 _operator_ping: dict[str, dict[tuple[str, int, str], float]] = {}
 _operator_order_idx: dict[str, dict[tuple[str, int, str], int]] = {}
 _loaded = False
+_saved_order_read_at = 0.0
+_SAVED_ORDER_KEY = "astra:config-order:saved:v1"
 _op_maps_ver: int = -1
 _REDIS_OP_BLOB_KEY = b"astra:op_ping_maps:blob"
 _REDIS_OP_VER_KEY = b"astra:op_ping_maps:ver"
@@ -168,6 +172,39 @@ async def refresh_cache(db: AsyncSession) -> int:
     rows = list(result.scalars().all())
     apply_cache(rows)
     return len(rows)
+
+
+def _refresh_saved_order_from_redis() -> None:
+    global _saved_order_read_at, _order_idx
+    now = time.monotonic()
+    with _lock:
+        if now < _saved_order_read_at:
+            return
+        _saved_order_read_at = now + 1
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        raw = client.get(_SAVED_ORDER_KEY) if client is not None else None
+        if raw is not None:
+            rows = json.loads(raw)
+            with _lock:
+                _order_idx = {tuple(key): i for i, key in enumerate(rows)}
+    except Exception:  # noqa: BLE001
+        logger.debug("shared saved-order read failed", exc_info=True)
+
+
+def publish_saved_order() -> None:
+    try:
+        from app.core.redis_cache import get_redis
+
+        client = get_redis()
+        if client is not None:
+            with _lock:
+                keys = list(_order_idx)
+            client.set(_SAVED_ORDER_KEY, json.dumps(keys))
+    except Exception:  # noqa: BLE001
+        logger.warning("shared saved-order publish failed", exc_info=True)
 
 
 def order_index_map() -> dict[tuple[str, int, str], int]:
@@ -400,7 +437,9 @@ def link_order_index(link: str, *, operator: str | None = None) -> int:
     When ``operator`` has a loaded ISP map, that map's index wins; otherwise
     the global (multi-device) config-order index is used.
     """
-    _pull_operator_maps_from_redis()
+    _refresh_saved_order_from_redis()
+    if operator:
+        _pull_operator_maps_from_redis()
     op = to_ping_operator(operator)
     ep = extract_link_endpoint(link)
     if not ep:
@@ -696,11 +735,11 @@ def _ingest_link(
 
 def _endpoint_meta(host: str, port: int, match_host: str) -> dict[str, Any]:
     """Hide + flag fields for one fingerprint (same rules as subscription)."""
-    from app.services.config_hides import all_hidden_endpoints
+    from app.services.config_hides import is_endpoint_hidden
     from app.services.config_locations import resolve_location_for_endpoint
 
     match = match_host or ""
-    hidden = (host, int(port), match) in all_hidden_endpoints()
+    hidden = is_endpoint_hidden(host, int(port), match)
     loc = resolve_location_for_endpoint(host, int(port), match)
     if loc:
         return {
@@ -904,8 +943,114 @@ async def _sample_fingerprints(db: AsyncSession) -> dict[tuple[str, int, str], d
     return out
 
 
+async def _workspace_inventory(
+    db: AsyncSession,
+    samples: dict[tuple[str, int, str], dict[str, Any]],
+) -> tuple[dict[tuple[str, int, str], dict[str, Any]], int]:
+    """Inventory from current panel definitions and existing share links.
+
+    A pair of recent accounts covers legacy and current remote settings per
+    group and panel. Only dedicated sample credentials are returned to clients.
+    """
+    from types import SimpleNamespace
+    from app.models.astra_outbound import AstraOutbound
+    from app.models.group import GroupPanel
+    from app.services.astra_node import _client_links
+    from app.services.ping_category_order import normalize_order_kind
+    from app.services.sub_links import sanitize_vpn_share_link
+
+    panels = list((await db.scalars(select(Panel).where(Panel.is_active.is_(True)))).all())
+    astra_panels = {p.id: p for p in panels if p.type == PanelType.astra}
+    inventory = {key: dict(item) for key, item in samples.items()}
+    if astra_panels:
+        outbounds = (await db.scalars(
+            select(AstraOutbound).where(AstraOutbound.panel_id.in_(astra_panels))
+            .order_by(AstraOutbound.panel_id, AstraOutbound.sort_order, AstraOutbound.id)
+        )).all()
+        group_by_panel = {}
+        claims = (await db.execute(
+            select(GroupPanel.panel_id, Group.name, Group.config_tag, Group.order_kind, Group.usage_cost)
+            .join(Group, Group.id == GroupPanel.group_id)
+            .where(GroupPanel.panel_id.in_(astra_panels), Group.is_disabled.is_(False))
+            .order_by(Group.id)
+        )).all()
+        for pid, group_name, tag, kind, cost in claims:
+            group_by_panel.setdefault(pid, []).append((group_name, tag, kind, cost))
+
+        # Build route metadata from definitions without using any customer's UUID.
+        definition_client = SimpleNamespace(uuid="00000000-0000-0000-0000-000000000000")
+        native = {}
+        for outbound in outbounds:
+            panel = astra_panels[outbound.panel_id]
+            for link in _client_links(panel, definition_client, [outbound]):
+                for group_name, tag, kind, cost in group_by_panel.get(panel.id) or [("", "", "", None)]:
+                    _ingest_link(native, link, panel_name=panel.name, group_name=group_name,
+                                 label=tag, distinct_remark=True,
+                                 category_name=normalize_order_kind(kind), usage_cost=cost)
+        # Discard stale sample snapshots from panels whose outbound was disabled.
+        names = {panel.name for panel in astra_panels.values()}
+        inventory = {
+            key: row for key, row in inventory.items()
+            if key in native or not (row["panel_names"] and set(row["panel_names"]) <= names)
+        }
+        for key, row in native.items():
+            row["sample_link"] = inventory.get(key, {}).get("sample_link")
+            inventory[key] = row
+
+    if db.get_bind().dialect.name == "postgresql":
+        routes = (await db.execute(text("""
+            SELECT p.name AS panel_name, g.name AS group_name, g.config_tag,
+                   g.order_kind, g.usage_cost, cached.links
+            FROM group_panels gp
+            JOIN panels p ON p.id = gp.panel_id AND p.is_active IS TRUE AND p.type <> 'astra'
+            JOIN groups g ON g.id = gp.group_id AND g.is_disabled IS FALSE
+            CROSS JOIN LATERAL (
+                SELECT pa.links
+                FROM panel_accounts pa
+                JOIN users u ON u.id = pa.user_id AND u.status IN ('active', 'on_hold')
+                WHERE pa.panel_id = p.id AND pa.group_id = g.id
+                  AND pa.status IN ('active', 'pending', 'error') AND jsonb_typeof(pa.links::jsonb) = 'array'
+                  AND pa.links::jsonb <> '[]'::jsonb
+                ORDER BY pa.id DESC LIMIT 2
+            ) cached
+            UNION ALL
+            SELECT p.name, '', '', 'other', NULL, cached.links
+            FROM panels p
+            CROSS JOIN LATERAL (
+                SELECT pa.links FROM panel_accounts pa
+                JOIN users u ON u.id = pa.user_id AND u.status IN ('active', 'on_hold')
+                WHERE pa.panel_id = p.id
+                  AND pa.status IN ('active', 'pending', 'error') AND jsonb_typeof(pa.links::jsonb) = 'array'
+                  AND pa.links::jsonb <> '[]'::jsonb
+                ORDER BY pa.id DESC LIMIT 2
+            ) cached
+            WHERE p.is_active IS TRUE AND p.type <> 'astra'
+        """))).mappings().all()
+        fallback = {}
+        for row in routes:
+            for raw in row["links"]:
+                link = sanitize_vpn_share_link(str(raw or ""))
+                if not link or not is_share_link(link):
+                    continue
+                _ingest_link(fallback, link, panel_name=row["panel_name"],
+                             group_name=row["group_name"], label=row["config_tag"],
+                             category_name=normalize_order_kind(row["order_kind"]),
+                             usage_cost=row["usage_cost"])
+        for key, row in fallback.items():
+            if key in inventory:
+                for attr in ("panel_names", "group_names"):
+                    inventory[key][attr] = list(dict.fromkeys([*inventory[key][attr], *row[attr]]))
+            else:
+                row["sample_link"] = None
+                inventory[key] = row
+    return inventory, len(panels)
+
+
 async def list_workspace(db: AsyncSession) -> ConfigOrderWorkspaceOut:
-    samples = await _sample_fingerprints(db)
+    from app.services.site_settings import get_config_order_app_tests
+
+    dedicated_samples = await _sample_fingerprints(db)
+    samples, active_panels = await _workspace_inventory(db, dedicated_samples)
     result = await db.execute(
         select(ConfigLinkOrder).order_by(
             ConfigLinkOrder.sort_order.asc(), ConfigLinkOrder.id.asc()
@@ -930,7 +1075,14 @@ async def list_workspace(db: AsyncSession) -> ConfigOrderWorkspaceOut:
         if key in seen:
             # www./non-www (or other normalize collapses) — keep earliest row
             continue
-        sample = _find_sample(samples, host, port, match)
+        sample = samples.get(key)
+        if sample is None and "|ob|" not in match:
+            candidates = [
+                candidate for sk, candidate in samples.items()
+                if sk[:2] == key[:2] and match_host_sni_only(sk[2]) == match
+            ]
+            if len(candidates) == 1:
+                sample = candidates[0]
         # Prefer live sample fingerprint so UI / hide / sub stay aligned
         out_host, out_port, out_match = host, port, match
         if sample is not None:
@@ -996,9 +1148,12 @@ async def list_workspace(db: AsyncSession) -> ConfigOrderWorkspaceOut:
     return ConfigOrderWorkspaceOut(
         items=items,
         sample_ready=bool(samples),
-        total_sample_links=len(samples),
+        total_sample_links=len(dedicated_samples),
+        active_panel_count=active_panels,
+        inventory_panel_count=len({name for row in samples.values() for name in row["panel_names"]}),
         ordered_count=len(saved),
         manual_lock=is_manual_order_locked(),
+        app_tests_enabled=get_config_order_app_tests(),
     )
 
 
@@ -1006,32 +1161,8 @@ async def apply_ping_rank(
     db: AsyncSession,
     ranked: list[dict[str, Any]],
 ) -> ConfigOrderWorkspaceOut:
-    """Reorder config-order from multi-device pings — NEVER auto-hide.
-
-    App / hub ping tests only change sort order. Subscription visibility is
-    manual (config-order hide toggles) — failed ping must not remove from sub.
-
-    When ``manual_lock`` is on, scores are stored for display but the saved
-    drag order is left untouched (subs keep admin arrangement).
-
-    One-shot: clear leftover auto-hides from older hub builds that wrongly
-    hid dead pings (flag file under data/).
-
-    Order rules (group.order_kind only):
-    - Up to 60 مستقیم (usage_cost↑ then quality)
-    - Up to 18 تانل (usage_cost↑ then quality)
-    - Up to 2 گیمینگ (usage_cost↑ then quality)
-    - ≥2 configs from every panel inside that stable 80-head
-    - Up to 20 leftover (rotating sample of remaining)
-    Untested configs still fill their order_kind slot (sorted after scored peers).
-    """
-    from app.services.config_hides import clear_stale_ping_auto_hides_once
+    """Update ping statistics and ISP maps while retaining saved order and hides."""
     from app.services.ping_category_order import arrange_by_category_slots
-
-    # Never call set_hidden(True) here. One-shot undo of old auto-hide damage.
-    await clear_stale_ping_auto_hides_once(db)
-
-    locked = is_manual_order_locked()
 
     workspace = await list_workspace(db)
     current = list(workspace.items)
@@ -1231,111 +1362,34 @@ async def apply_ping_rank(
             it.host, int(it.port), it.match_host or ""
         )
 
-    def _avg(it: ConfigOrderItemOut) -> float:
-        key = _sk(it)
-        if key in score:
-            return float(score[key])
-        try:
-            existing = float(getattr(it, "avg_ping", None) or -1)
-        except (TypeError, ValueError):
-            existing = -1.0
-        return existing if existing > 0 else 1e18
-
     scored_n = sum(1 for it in current if _sk(it) in score)
 
-    if locked:
-        # Keep admin drag order; only refresh stored averages for the UI/sub.
-        result = await db.execute(select(ConfigLinkOrder))
-        rows = list(result.scalars().all())
-        for row in rows:
-            try:
-                key = _fp_key(
-                    normalize_host(row.host),
-                    int(row.port),
-                    normalize_match_host(row.match_host or ""),
-                )
-            except (ValueError, TypeError):
-                continue
-            hit = key if key in score else _resolve_key(
-                normalize_host(row.host),
-                int(row.port),
-                normalize_match_host(row.match_host or ""),
-            )
-            if hit is None or hit not in score:
-                continue
+    # Ping reports update scores. The saved fallback order is changed only by
+    # the admin's explicitly saving a new order.
+    saved_rows = list((await db.scalars(select(ConfigLinkOrder))).all())
+    saved_by_key = {
+        key for row in saved_rows
+        if (key := try_normalize_endpoint(row.host, int(row.port), row.match_host or "")) is not None
+    }
+    for item in current:
+        hit = _sk(item)
+        if hit not in score:
+            continue
+        key = _fp_key(item.host, int(item.port), item.match_host or "")
+        row = saved_by_key.get(key)
+        if row is not None:
             row.avg_ping = float(score[hit])
             row.device_count = int(devices.get(hit) or 1)
-        await db.commit()
-        await refresh_cache(db)
-        logger.info(
-            "apply_ping_rank manual_lock=1 scored=%s (order unchanged)",
-            scored_n,
-        )
-        workspace = await list_workspace(db)
-    else:
-        # All fingerprints fill order_kind slots — ping only ranks inside a slot.
-        arranged = arrange_by_category_slots(
-            current,
-            avg_of=_avg,
-            label_of=lambda it: it.label
-            or labels.get(_sk(it), "")
-            or labels.get(_fp_key(it.host, int(it.port), it.match_host or ""), "")
-            or "",
-            device_of=lambda it: devices.get(
-                _sk(it), getattr(it, "device_count", None) or 1
-            ),
-            download_of=lambda it: downloads.get(_sk(it), 0),
-            upload_of=lambda it: uploads.get(_sk(it), 0),
-            packet_of=lambda it: packet_loss.get(_sk(it), 101.0),
-            jitter_of=lambda it: jitters.get(_sk(it), -1.0),
-            stability_of=lambda it: stabilities.get(_sk(it), -1.0),
-            uptime_of=lambda it: uptimes.get(_sk(it), -1.0),
-            # Only group.order_kind (exposed as category_name on workspace items)
-            category_of=lambda it: getattr(it, "category_name", None) or "",
-            cost_of=lambda it: getattr(it, "usage_cost", None),
-            panel_of=lambda it: getattr(it, "panel_names", None) or (),
-        )
-        ordered = list(arranged)
-
-        payload: list[ConfigOrderItemIn] = []
-        for it in ordered:
-            key = _sk(it)
-            label = it.label or labels.get(key) or labels.get(
-                _fp_key(it.host, int(it.port), it.match_host or ""), None
-            )
-            payload.append(
-                ConfigOrderItemIn(
-                    host=it.host,
-                    port=int(it.port),
-                    match_host=it.match_host or "",
-                    label=label,
-                )
-            )
-
-        logger.info(
-            "apply_ping_rank scored=%s total=%s (order_kind slots, no hide)",
-            scored_n,
-            len(payload),
-        )
-        await save_order(db, payload)
-
-        result = await db.execute(select(ConfigLinkOrder))
-        rows = list(result.scalars().all())
-        for row in rows:
-            try:
-                key = _fp_key(
-                    normalize_host(row.host),
-                    int(row.port),
-                    normalize_match_host(row.match_host or ""),
-                )
-            except (ValueError, TypeError):
-                continue
-            if key in score:
-                row.avg_ping = float(score[key])
-                row.device_count = int(devices.get(key) or 1)
-        await db.commit()
-        await refresh_cache(db)
-        workspace = await list_workspace(db)
+    await db.commit()
+    await refresh_cache(db)
+    with _lock:
+        for item in current:
+            hit = _sk(item)
+            if hit in score:
+                _ping_avg[_fp_key(item.host, int(item.port), item.match_host or "")] = float(score[hit])
+                item.avg_ping = float(score[hit])
+                item.device_count = int(devices.get(hit) or 1)
+    logger.info("apply_ping_rank scores=%s; saved order unchanged", scored_n)
 
     # Build / refresh per-ISP order maps (even when manual_lock keeps drag order).
     # Used by /sub so Irancell vs MCI get different rankings inside category slots.
@@ -1675,78 +1729,37 @@ async def save_order(db: AsyncSession, items: list[ConfigOrderItemIn]) -> Config
         raise ValueError("هیچ دامنه معتبری برای ذخیره ترتیب نبود")
     await db.commit()
     await refresh_cache(db)
+    publish_saved_order()
     if skipped:
         logger.info("config order saved=%s skipped=%s", saved, skipped)
     return await list_workspace(db)
 
 
 async def reconcile_order_with_sample(db: AsyncSession) -> int:
-    """Drop stale order rows after rebuild; keep surviving order; append new endpoints.
-
-    Uses fuzzy fingerprint match so plain-SNI rows map onto live ``sni|ob|…``
-    sample slots instead of being wiped (which desynced order vs subscription).
-    """
+    """Append newly discovered sample routes without removing saved positions."""
     samples = await _sample_fingerprints(db)
-    result = await db.execute(
-        select(ConfigLinkOrder).order_by(
-            ConfigLinkOrder.sort_order.asc(), ConfigLinkOrder.id.asc()
-        )
-    )
-    saved = list(result.scalars().all())
-    await db.execute(delete(ConfigLinkOrder))
-    await db.flush()
-
-    seen: set[tuple[str, int, str]] = set()
-    order_i = 0
-    for row in saved:
-        try:
-            host = normalize_host(row.host)
-            port = int(row.port)
-            match = normalize_match_host(row.match_host or "")
-        except (ValueError, TypeError):
-            continue
-        sample = _find_sample(samples, host, port, match)
-        if sample is None:
-            continue
-        try:
-            sh = normalize_host(str(sample.get("host") or host))
-            sp = int(sample.get("port") or port)
-            sm = normalize_match_host(str(sample.get("match_host") or match))
-        except (ValueError, TypeError):
-            continue
-        key = _fp_key(sh, sp, sm)
-        if key in seen:
-            continue
-        seen.add(key)
-        db.add(
-            ConfigLinkOrder(
-                host=sh,
-                port=sp,
-                match_host=sm,
-                sort_order=order_i,
-                label=_normalize_label(row.label or sample.get("label")),
-            )
-        )
-        order_i += 1
-
+    saved = list((await db.scalars(select(ConfigLinkOrder))).all())
+    existing = {
+        key for row in saved
+        if (key := try_normalize_endpoint(row.host, int(row.port), row.match_host or "")) is not None
+    }
+    position = max((row.sort_order for row in saved), default=-1) + 1
+    appended = 0
     for key, sample in samples.items():
-        if key in seen:
+        if key in existing:
             continue
-        seen.add(key)
-        db.add(
-            ConfigLinkOrder(
-                host=sample["host"],
-                port=int(sample["port"]),
-                match_host=sample.get("match_host") or "",
-                sort_order=order_i,
-                label=_normalize_label(sample.get("label")),
-            )
-        )
-        order_i += 1
-
+        db.add(ConfigLinkOrder(
+            host=sample["host"],
+            port=int(sample["port"]),
+            match_host=sample.get("match_host") or "",
+            sort_order=position + appended,
+            label=_normalize_label(sample.get("label")),
+        ))
+        appended += 1
     await db.commit()
     await refresh_cache(db)
-    return order_i
+    publish_saved_order()
+    return len(saved) + appended
 
 
 def _dedupe_order_sample_targets(

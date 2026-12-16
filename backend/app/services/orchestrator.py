@@ -3,6 +3,7 @@ import logging
 import re
 import secrets
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, case, func, select
@@ -1262,6 +1263,16 @@ async def provision_user_on_panels(
         if gid:
             panel_counts[p.id] = panel_counts.get(p.id, 0) + 1
 
+    shared_panel_ids = {
+        int(panel_id) for panel_id in (await db.scalars(
+            select(GroupPanel.panel_id)
+            .join(UserGroup, UserGroup.group_id == GroupPanel.group_id)
+            .where(UserGroup.user_id == user.id, GroupPanel.panel_id.in_(panel_ids))
+            .group_by(GroupPanel.panel_id)
+            .having(func.count(func.distinct(GroupPanel.group_id)) > 1)
+        )).all()
+    }
+
     # Assign legacy merged accounts to the lowest group_id on that panel
     claimed_legacy: set[int] = set()
     for panel, _cfg, group_id in sorted(targets, key=lambda t: (t[0].id, t[2])):
@@ -1300,7 +1311,7 @@ async def provision_user_on_panels(
         else:
             account.group_id = gid or account.group_id
 
-        shared = panel_counts.get(panel.id, 0) > 1 and gid > 0
+        shared = gid > 0 and (panel.id in shared_panel_ids or panel_counts.get(panel.id, 0) > 1)
         preferred = preferred_remote_username(
             user, account, shared_panel=shared, group_id=gid or None
         )
@@ -2228,11 +2239,7 @@ async def _provision_account_now(account_id: int) -> bool:
                 user = acc.user
                 panel = acc.panel
                 uid = int(acc.user_id)
-                if user is not None and user.status in (
-                    UserStatus.limited,
-                    UserStatus.expired,
-                    UserStatus.disabled,
-                ):
+                if user is not None and not _group_apply_can_provision(user):
                     # Sale over — leave freeze path; don't mint new remotes.
                     return False
                 if user is None or panel is None or not bool(
@@ -2270,8 +2277,9 @@ async def _provision_account_now(account_id: int) -> bool:
                             )
                         )
                     ).scalar_one_or_none()
-                    if gp is not None:
-                        cfg = dict(gp.config or {})
+                    if gp is None:
+                        return False
+                    cfg = dict(gp.config or {})
                 same_panel = 0
                 if gid:
                     n = await db.execute(
@@ -2958,10 +2966,14 @@ async def apply_user_group_changes_background(
                 )
                 user = result.scalar_one_or_none()
                 if user is not None:
-                    await sync_delete_user_group_accounts(
-                        db, user, removed, fast=True
+                    current = {int(g.id) for g in user.groups}
+                    dropped = sorted(set(removed) - current)
+                    outcomes = await sync_delete_user_group_accounts(
+                        db, user, dropped, fast=False, commit_before_remote=True
                     )
                     await db.commit()
+                    if any(not outcome["ok"] for outcome in outcomes):
+                        logger.warning("group-edit remote delete incomplete user_id=%s", uid)
 
         async with AsyncSessionLocal() as db:
             result = await db.execute(
@@ -6127,6 +6139,8 @@ async def _delete_panel_accounts_remote(
     clear_links_always: bool = True,
     fast: bool = False,
     concurrency: int | None = None,
+    require_delete: bool = False,
+    commit_before_remote: bool = False,
 ) -> list[dict]:
     """Cut remotes for these accounts and mark them deleted locally.
 
@@ -6147,6 +6161,11 @@ async def _delete_panel_accounts_remote(
             a.links = []
             a.links_by_group = {}
         await db.flush()
+    if commit_before_remote:
+        for account in accounts:
+            account.status = PanelAccountStatus.deleted
+            account.error_message = "در انتظار حذف از پنل اصلی"
+        await db.commit()
 
     if concurrency is not None:
         sem = asyncio.Semaphore(max(1, min(int(concurrency), 96)))
@@ -6229,7 +6248,7 @@ async def _delete_panel_accounts_remote(
             if attempt + 1 < attempts:
                 await asyncio.sleep(0.2)
 
-        if await _disable(account, panel, uname):
+        if await _disable(account, panel, uname) and not require_delete:
             return {**base, "ok": True, "error": None}
         return {**base, "ok": False, "error": last_err}
 
@@ -6493,6 +6512,7 @@ async def sync_delete_user_group_accounts(
     group_ids: list[int],
     *,
     fast: bool = True,
+    commit_before_remote: bool = False,
 ) -> list[dict]:
     """
     Delete remote accounts that belong to the given Astra groups, then mark
@@ -6516,10 +6536,17 @@ async def sync_delete_user_group_accounts(
         .options(selectinload(PanelAccount.panel))
     )
     all_acc = list(result.scalars().all())
+    def needs_cleanup(a: PanelAccount) -> bool:
+        # A manual edit retires rows before the background call. Legacy edits
+        # left the old links on those rows, and failed deletes leave an error.
+        return a.status != PanelAccountStatus.deleted or bool(
+            a.links or a.links_by_group or a.error_message
+        )
+
     accounts = [
         a
         for a in all_acc
-        if a.status != PanelAccountStatus.deleted
+        if needs_cleanup(a)
         and getattr(a, "group_id", None) is not None
         and int(a.group_id) in want
     ]
@@ -6553,7 +6580,7 @@ async def sync_delete_user_group_accounts(
         for a in all_acc:
             if int(a.id) in seen:
                 continue
-            if a.status == PanelAccountStatus.deleted:
+            if not needs_cleanup(a):
                 continue
             if getattr(a, "group_id", None) is not None:
                 continue
@@ -6561,8 +6588,26 @@ async def sync_delete_user_group_accounts(
                 accounts.append(a)
                 seen.add(int(a.id))
 
+    protected_keys = {
+        key
+        for a in all_acc
+        if int(a.id) not in seen and a.status != PanelAccountStatus.deleted
+        for key in _account_remote_keys(a)
+    }
+    remote_cut = []
+    for a in accounts:
+        keys = _account_remote_keys(a)
+        if keys and not keys & protected_keys and owned_remote_or_none(user.username, a.remote_username):
+            remote_cut.append(a)
+        else:
+            a.status = PanelAccountStatus.deleted
+            a.links = []
+            a.links_by_group = {}
+            a.error_message = None
+
     return await _delete_panel_accounts_remote(
-        db, user, accounts, fast=bool(fast)
+        db, user, remote_cut, fast=bool(fast), require_delete=True,
+        commit_before_remote=commit_before_remote,
     )
 
 
@@ -8436,6 +8481,55 @@ async def collect_links(
     return [row["link"] for row in rows if row.get("link")]
 
 
+def subscription_header(user: User) -> list[dict]:
+    from app.services.link_remark import build_status_row, build_promo_row, quota_block_notices
+    from app.services.site_settings import (
+        get_promo_config_texts_for_user,
+        get_status_line_template,
+        get_status_panel_label,
+    )
+
+    used = int(user.used_traffic or 0)
+    limit = int(user.data_limit or 0)
+    # Status line uses login username (stable), not display_name
+    status_name = (getattr(user, "username", None) or "user").strip() or "user"
+    user_status_s = (
+        user.status.value
+        if hasattr(getattr(user, "status", None), "value")
+        else str(getattr(user, "status", "") or "")
+    )
+    expire_ts = getattr(user, "expire", None)
+    if getattr(user, "status", None) == UserStatus.on_hold:
+        hold_dur = _on_hold_duration_seconds(user)
+        if hold_dur > 0:
+            expire_ts = int(time.time()) + hold_dur
+    head: list[dict] = [
+        build_status_row(
+            username=status_name,
+            used=used,
+            limit=limit,
+            expire=expire_ts,
+            template=get_status_line_template(),
+            panel_label=get_status_panel_label(),
+            user_status=user_status_s,
+        )
+    ]
+    # Always show on feed+HTML when volume/time finished (apps can still update)
+    head.extend(quota_block_notices(user_status_s))
+    # #Time in promo = this sub update (feed fetch) as Jalali day+month.
+    from datetime import datetime, timezone as _tz
+
+    _promo_updated_at = datetime.now(_tz.utc)
+    for promo_text in get_promo_config_texts_for_user(
+        include_first=bool(getattr(user, "include_promo_first", True))
+    ):
+        promo = build_promo_row(promo_text, updated_at=_promo_updated_at)
+        if promo:
+            head.append(promo)
+
+    return head
+
+
 async def collect_links_detailed(
     user: User,
     *,
@@ -8461,34 +8555,12 @@ async def collect_links_detailed(
     in-memory group graph — no Astra live rewrite / no extra claims SQL.
     """
     from app.adapters.http_utils import is_share_link
-    from app.services.link_remark import (
-        apply_display_name,
-        build_promo_row,
-        build_status_row,
-        notice_rows_from_groups,
-        quota_block_notices,
-    )
+    from app.services.link_remark import apply_display_name, notice_rows_from_groups
     from app.services.sub_links import sanitize_vpn_share_link
-    from app.services.site_settings import (
-        get_promo_config_texts_for_user,
-        get_status_line_template,
-        get_status_panel_label,
-    )
 
     used = int(user.used_traffic or 0)
     limit = int(user.data_limit or 0)
-    # Status line uses login username (stable), not display_name
-    status_name = (getattr(user, "username", None) or "user").strip() or "user"
-    user_status_s = (
-        user.status.value
-        if hasattr(getattr(user, "status", None), "value")
-        else str(getattr(user, "status", "") or "")
-    )
-    expire_ts = getattr(user, "expire", None)
-    if getattr(user, "status", None) == UserStatus.on_hold:
-        hold_dur = _on_hold_duration_seconds(user)
-        if hold_dur > 0:
-            expire_ts = int(time.time()) + hold_dur
+    user_status_s = getattr(user.status, "value", str(user.status or ""))
     groups = list(getattr(user, "groups", None) or user.__dict__.get("groups") or [])
 
     # Prefer fresh order_kind/usage_cost from DB when available so admin
@@ -8549,30 +8621,7 @@ async def collect_links_detailed(
             cost_by_panel.get(int(pid)),
         )
 
-    head: list[dict] = [
-        build_status_row(
-            username=status_name,
-            used=used,
-            limit=limit,
-            expire=expire_ts,
-            template=get_status_line_template(),
-            panel_label=get_status_panel_label(),
-            user_status=user_status_s,
-        )
-    ]
-    # Always show on feed+HTML when volume/time finished (apps can still update)
-    head.extend(quota_block_notices(user_status_s))
-    # #Time in promo = this sub update (feed fetch) as Jalali day+month.
-    from datetime import datetime, timezone as _tz
-
-    _promo_updated_at = datetime.now(_tz.utc)
-    for promo_text in get_promo_config_texts_for_user(
-        include_first=bool(getattr(user, "include_promo_first", True))
-    ):
-        promo = build_promo_row(promo_text, updated_at=_promo_updated_at)
-        if promo:
-            head.append(promo)
-
+    head = subscription_header(user)
     notices = notice_rows_from_groups(groups) if include_notices else []
     rows: list[dict] = []
     seen: set[str] = set()
@@ -8769,7 +8818,7 @@ async def collect_links_detailed(
                 text = (link or "").strip()
                 if not text or not is_share_link(text):
                     continue
-                if not include_hidden and _config_hidden(text):
+                if _config_hidden(text):
                     continue
                 _emit(
                     text,
@@ -8789,7 +8838,7 @@ async def collect_links_detailed(
                 text = (link or "").strip()
                 if not text or not is_share_link(text):
                     continue
-                if not include_hidden and _config_hidden(text):
+                if _config_hidden(text):
                     continue
                 _emit(
                     text,
@@ -8824,7 +8873,7 @@ async def collect_links_detailed(
                 text = (link or "").strip()
                 if not text or not is_share_link(text):
                     continue
-                if not include_hidden and _config_hidden(text):
+                if _config_hidden(text):
                     continue
                 _emit(
                     text,
@@ -8841,19 +8890,9 @@ async def collect_links_detailed(
         except Exception:  # noqa: BLE001
             pass
 
-    # Dedupe by endpoint fingerprint, then arrange THIS user's inventory by
-    # group.order_kind (60 direct → 18 tunnel → 2 gaming → 20 leftover).
-    # Ping/app scores only reorder inside a slot — never move across buckets.
-    from app.services.config_locations import (
-        extract_link_client_id,
-        extract_link_endpoint,
-        extract_link_match_host,
-        extract_link_path,
-        extract_link_remark_key,
-        try_normalize_endpoint,
-    )
+    # _emit already deduplicates by share URI without the display fragment.
+    # Host and port alone cannot distinguish transports or separate accounts.
     from app.services.config_orders import (
-        has_operator_order_map,
         is_manual_order_locked,
         link_avg_ping,
         link_order_index,
@@ -8867,86 +8906,9 @@ async def collect_links_detailed(
         TUNNEL_SLOT,
         arrange_subscription_rows,
         normalize_order_kind,
-        pick_random_leftover,
     )
 
     full_sub = bool(getattr(user, "full_subscription", False))
-    # Probe / AstraPing (include_hidden): keep every distinct share URI so the
-    # app can test/clean the full inventory. Normal clients still fingerprint-
-    # collapse identical endpoints so the curated 100 feed stays clean.
-    if include_hidden:
-        for row in rows:
-            row["order_kind"] = normalize_order_kind(
-                str(row.get("order_kind") or "other")
-            )
-    else:
-        by_fp: dict[tuple, dict] = {}
-        no_fp: list[dict] = []
-        for row in rows:
-            row["order_kind"] = normalize_order_kind(
-                str(row.get("order_kind") or "other")
-            )
-            link = str(row.get("link") or "")
-            ep = extract_link_endpoint(link)
-            key: tuple | None = None
-            if full_sub:
-                # The same endpoint can have multiple valid transports or credentials.
-                key = (link.split("#", 1)[0],)
-            elif ep:
-                mh = extract_link_match_host(link) or ""
-                norm = try_normalize_endpoint(ep[0], ep[1], mh)
-                if norm:
-                    path = extract_link_path(link)
-                    remark = extract_link_remark_key(link)
-                    # Never silently collapse distinct clients that share host:port:sni
-                    # with empty path/remark (common on Guard/Marzban multi-inbound).
-                    if not path and not remark:
-                        remark = extract_link_client_id(link)
-                    key = (*norm, path, remark)
-            if key is None:
-                no_fp.append(row)
-                continue
-            prev = by_fp.get(key)
-            if prev is None:
-                # Seed panel_ids so later merges keep every source panel.
-                pid0 = row.get("panel_id")
-                if pid0 is not None and not row.get("panel_ids"):
-                    row["panel_ids"] = [int(pid0)]
-                by_fp[key] = row
-                continue
-            new_tag = str(row.get("config_tag") or "").strip()
-            old_tag = str(prev.get("config_tag") or "").strip()
-            if new_tag and not old_tag:
-                prev["config_tag"] = new_tag
-                if row.get("group_id") is not None:
-                    prev["group_id"] = row.get("group_id")
-            new_kind = normalize_order_kind(str(row.get("order_kind") or "other"))
-            old_kind = normalize_order_kind(str(prev.get("order_kind") or "other"))
-            if new_kind != "other" and old_kind == "other":
-                prev["order_kind"] = new_kind
-                prev["usage_cost"] = row.get("usage_cost")
-                if row.get("group_id") is not None:
-                    prev["group_id"] = row.get("group_id")
-            # Keep every panel that shared this fingerprint (panel floor needs it)
-            merged_pids: list[int] = []
-            seen_p: set[int] = set()
-            for src in (prev, row):
-                for raw_p in (
-                    list(src.get("panel_ids") or [])
-                    + ([src.get("panel_id")] if src.get("panel_id") is not None else [])
-                ):
-                    try:
-                        pid_i = int(raw_p)
-                    except (TypeError, ValueError):
-                        continue
-                    if pid_i and pid_i not in seen_p:
-                        seen_p.add(pid_i)
-                        merged_pids.append(pid_i)
-            if merged_pids:
-                prev["panel_ids"] = merged_pids
-                prev["panel_id"] = merged_pids[0]
-        rows = list(by_fp.values()) + no_fp
-
     # Ordering modes:
     #   • manual_lock ON  → admin drag order for the stable head, then rotate
     #     the last 20 from configs not already in that head.
@@ -8968,47 +8930,31 @@ async def collect_links_detailed(
         link = str(row.get("link") or "").strip()
         return link.split("#", 1)[0] if link else ""
 
-    from app.services.sub_quality import quality_score, subscription_quality_scores
+    from app.services.sub_quality import subscription_quality_scores, subscription_rank_key
+    from app.services.site_settings import get_config_order_app_tests
 
-    scores = {} if include_hidden or is_manual_order_locked() else subscription_quality_scores()
+    app_tests_enabled = get_config_order_app_tests()
+    use_rank = app_tests_enabled and not is_manual_order_locked()
+    scores = subscription_quality_scores() if use_rank and not include_hidden else {}
 
-    def _sub_quality(row: dict, operator: str | None = None) -> float:
+    def rank_key(row: dict) -> tuple:
         link = str(row.get("link") or "")
-        measured = quality_score(link, scores)
-        return measured if measured is not None else link_avg_ping(link, operator=operator)
+        return subscription_rank_key(
+            link, scores, rank_operator,
+            fallback_ping=lambda: link_avg_ping(link, operator=_rank_op),
+        )
 
     inventory = list(rows)
     head_n = int(DIRECT_SLOT + TUNNEL_SLOT + GAMING_SLOT)
-    if is_manual_order_locked():
+    if not use_rank:
         rows = sorted(
             rows,
             key=lambda row: link_order_index(str(row.get("link") or "")),
         )
-        # Head follows admin drag order; last 20 still rotate to unseen links.
-        if not include_hidden:
-            rows = pick_random_leftover(
-                rows,
-                head_n=head_n,
-                leftover_n=int(LEFTOVER_SLOT),
-                pool_factor=8,
-                avoid=_prev_leftover,
-                id_of=_link_fp,
-            )
-    elif _rank_op and has_operator_order_map(_rank_op):
-        # Same 60/18/2/20 category layout, ranked by THIS ISP's ping samples
-        # (Irancell vs MCI can diverge). Leftover-20 still rotates each Update.
-        rows = arrange_subscription_rows(
-            rows,
-            ping_rank_of=lambda row: _sub_quality(row, operator=_rank_op),
-            leftover_random=not include_hidden,
-            leftover_avoid=_prev_leftover if not include_hidden else None,
-        )
     else:
         rows = arrange_subscription_rows(
             rows,
-            # Rank inside slots by stored multi-device average — NOT the
-            # admin drag index (that previously made every sub ignore tests).
-            ping_rank_of=_sub_quality,
+            quality_key=rank_key,
             leftover_random=not include_hidden,
             leftover_avoid=_prev_leftover if not include_hidden else None,
         )
@@ -9041,17 +8987,8 @@ async def collect_links_detailed(
                     cost = 1e9
                 if cost != cost:  # NaN
                     cost = 1e9
-                ping = link_avg_ping(
-                    str(row.get("link") or ""),
-                    operator=_rank_op,
-                )
-                try:
-                    ping_f = float(ping)
-                except (TypeError, ValueError):
-                    ping_f = 1e18
-                if ping_f <= 0 or ping_f >= 1e6:
-                    ping_f = 1e18
-                return (cost, ping_f, _link_fp(row))
+                quality = rank_key(row) if use_rank else ()
+                return (cost, *quality, _link_fp(row))
 
             rest = [
                 r
@@ -9079,6 +9016,7 @@ async def expand_subscription_refs_for_accounts(
     accounts: list[PanelAccount],
     *,
     timeout: float = 18.0,
+    mirror: bool = True,
 ) -> int:
     """Turn PasarGuard/Marzban ``https://…/sub/…`` rows into real share links.
 
@@ -9228,17 +9166,18 @@ async def expand_subscription_refs_for_accounts(
         return 0
 
     now = datetime.now(timezone.utc)
-    # Mirror onto in-memory objects for callers that read links next
-    for aid, _refs, acc, *_rest in jobs:
-        shares = by_id.get(aid)
-        if not shares or acc is None:
-            continue
-        acc.links = shares
-        acc.links_by_group = None
-        if acc.status != PanelAccountStatus.active:
-            acc.status = PanelAccountStatus.active
-            acc.error_message = None
-        acc.last_sync_at = now
+    if mirror:
+        # Mirror onto in-memory objects for callers that read links next
+        for aid, _refs, acc, *_rest in jobs:
+            shares = by_id.get(aid)
+            if not shares or acc is None:
+                continue
+            acc.links = shares
+            acc.links_by_group = None
+            if acc.status != PanelAccountStatus.active:
+                acc.status = PanelAccountStatus.active
+                acc.error_message = None
+            acc.last_sync_at = now
 
     updated = 0
     try:
@@ -10060,11 +9999,30 @@ def _dedupe_accounts_for_weighted(
     are never summed N times.
     """
     best: dict[tuple[int, str], PanelAccount] = {}
+    retired: dict[tuple, PanelAccount] = {}
     passthrough: list[PanelAccount] = []
     for account in accounts:
         if not _account_counts_toward_usage(account):
-            # deleted / empty pending handled by caller separately
-            passthrough.append(account)
+            if account.status != PanelAccountStatus.deleted:
+                continue
+            remote_id = (account.remote_id or "").strip()
+            created = getattr(account, "created_at", None)
+            synced = getattr(account, "last_sync_at", None)
+            raw = int(account.used_traffic or 0)
+            last_raw = getattr(account, "last_remote_raw", None)
+            if not (
+                remote_id and not remote_id.startswith("{")
+                and created and synced and raw > 0 and last_raw is not None
+            ):
+                passthrough.append(account)
+                continue
+            # Identical samples from the same upstream account may have been
+            # banked by two groups. Different lifetimes or counters stay separate.
+            snapshot = (account.panel_id, _canonical_remote_key(account), remote_id, created, synced, raw, last_raw)
+            prev = retired.get(snapshot)
+            usage = account_weighted_usage(account, account.applied_coefficient or 1.0)
+            if prev is None or usage > account_weighted_usage(prev, prev.applied_coefficient or 1.0):
+                retired[snapshot] = account
             continue
         key_name = _canonical_remote_key(account)
         if not key_name:
@@ -10091,7 +10049,7 @@ def _dedupe_accounts_for_weighted(
             continue
         if _usage_status_rank(account.status) > _usage_status_rank(prev.status):
             best[key] = account
-    return list(best.values()) + [
+    return list(best.values()) + list(retired.values()) + [
         a for a in passthrough if a.status == PanelAccountStatus.deleted
     ]
 
@@ -12090,14 +12048,19 @@ async def activate_on_hold_if_used(db: AsyncSession, user: User) -> bool:
     if used <= 0 and not remote_hit and remote_expire <= 0:
         return False
     now = int(time.time())
-    expire_at = now + duration
-    # A remote that already converted on_hold keeps the earliest real deadline
-    # so unused panels match the panel the user actually connected to.
-    if remote_expire > now:
-        expire_at = min(expire_at, remote_expire)
-        if expire_at < now + 60:
-            expire_at = now + duration
+    # Keep a credible remote timer, including one that is about to end.
+    # An expiry predating the account's purchased period is stale evidence.
+    created_at = user.__dict__.get("created_at")
+    if created_at is not None and created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    earliest_start = int(created_at.timestamp()) if created_at is not None else 1
+    started_at = now
+    remote_start = remote_expire - duration
+    if remote_expire > now and earliest_start <= remote_start <= now:
+        started_at = remote_start
+    expire_at = started_at + duration
     user.status = UserStatus.active
+    user.activated_at = datetime.fromtimestamp(started_at, tz=timezone.utc)
     user.expire = expire_at
     user.on_hold_expire_duration = 0
     await db.flush()
@@ -13126,6 +13089,53 @@ async def category_group_ids(db: AsyncSession, category_id: int) -> list[int]:
     return [int(r[0]) for r in rows.all() if r[0] is not None]
 
 
+async def bind_missing_category_groups(
+    db: AsyncSession, category_id: int, group_ids: list[int] | None = None
+) -> set[int]:
+    """Add missing memberships locally before any remote provisioning."""
+    from app.models.group import Group
+
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert
+    else:
+        from sqlalchemy.dialects.sqlite import insert
+
+    next_position = (
+        select(func.coalesce(func.max(UserGroup.sort_order), -1) + 1)
+        .where(UserGroup.user_id == User.id)
+        .correlate(User)
+        .scalar_subquery()
+    )
+    existing = (
+        select(UserGroup.id)
+        .where(UserGroup.user_id == User.id, UserGroup.group_id == Group.id)
+        .correlate(User, Group)
+        .exists()
+    )
+    missing = (
+        select(
+            User.id, Group.id,
+            next_position + func.row_number().over(
+                partition_by=User.id, order_by=(Group.sort_order, Group.id)
+            ) - 1,
+        )
+        .join(Group, Group.category_id == User.source_category_id)
+        .where(
+            Group.category_id == int(category_id), Group.is_disabled.is_(False),
+            ~User.username.startswith("ag"), ~func.coalesce(User.note, "").like("%نمونه کانفیگ%"),
+            ~existing,
+        )
+    )
+    if group_ids is not None:
+        missing = missing.where(Group.id.in_(group_ids))
+    stmt = (
+        insert(UserGroup).from_select(["user_id", "group_id", "sort_order"], missing)
+        .on_conflict_do_nothing(index_elements=["user_id", "group_id"])
+        .returning(UserGroup.group_id)
+    )
+    return set((await db.scalars(stmt)).all())
+
+
 async def apply_user_group_membership(
     db: AsyncSession,
     user: User,
@@ -13722,7 +13732,11 @@ async def resync_users_for_category(
     else:
         update_job(job_id, message="در حال پیدا کردن کاربران دسته…")
 
+    from app.models.group import Group
+
     desired = await category_group_ids(db, cid)
+    category_scope = set((await db.scalars(select(Group.id).where(Group.category_id == cid))).all())
+    category_scope.update(force_removed)
 
     result = await db.execute(
         select(UserModel)
@@ -13902,8 +13916,16 @@ async def resync_users_for_category(
                 user.source_category_id = cid
 
             changed = False
-            # Always drive membership to exactly ``desired`` (including []).
-            if await apply_user_group_membership(db, user, desired):
+            existing_groups = (await db.scalars(
+                select(UserGroup.group_id).where(UserGroup.user_id == uid)
+                .order_by(UserGroup.sort_order, UserGroup.id)
+            )).all()
+            desired_set = set(desired)
+            wanted = list(dict.fromkeys([
+                *(gid for gid in existing_groups if gid not in category_scope or gid in desired_set),
+                *desired,
+            ]))
+            if await apply_user_group_membership(db, user, wanted):
                 changed = True
                 # Finish leftovers after the longer membership provision wait.
                 try:
@@ -13915,10 +13937,11 @@ async def resync_users_for_category(
                         uname,
                         exc_info=True,
                     )
-            elif heal_gids:
+            elif heal_gids and _group_apply_can_provision(user):
                 # Membership already matches — provision heal targets fully
                 # (longer wait + retry so main-panel remotes are not left pending).
                 panels = await resolve_panels_for_groups(db, heal_gids)
+                panels = _filter_provision_gaps(user, panels)
                 if panels:
                     stats = await provision_users_now(
                         db, [user], panels, wait=14.0
@@ -14029,229 +14052,46 @@ async def resync_users_for_category(
     return ok
 
 
-async def _bulk_cut_removed_group_panels(
-    *,
-    gid: int,
-    removed_pids: set[int],
-    ops_job_id: str | None = None,
-) -> tuple[int, int]:
-    """High-concurrency remote delete for every live orphan of this group.
-
-    Local rows are retired + sub links cleared FIRST (quota banked), then remotes
-    are cut in parallel without holding a DB session across HTTP — that was
-    closing connections mid-wave and leaving ghosts on the main panel.
-    Returns (ok, fail).
-    """
-    from app.core.database import AsyncSessionLocal
-    from app.services.ops_progress import bump_phase, note_job_error, set_phase
-
-    pids = {int(p) for p in removed_pids if p is not None}
-    if not pids:
-        return 0, 0
-
-    jobs: list[dict] = []
-    local_only = 0
-    touched_uids: set[int] = set()
-
-    async with AsyncSessionLocal() as db:
-        rows = await db.execute(
-            select(PanelAccount).where(
-                PanelAccount.group_id == int(gid),
-                PanelAccount.panel_id.in_(sorted(pids)),
-                PanelAccount.status != PanelAccountStatus.deleted,
-            )
-        )
-        accounts = list(rows.scalars().all())
-        if not accounts:
-            return 0, 0
-
-        user_ids = sorted({int(a.user_id) for a in accounts if a.user_id is not None})
-        sib_rows = await db.execute(
-            select(PanelAccount).where(
-                PanelAccount.user_id.in_(user_ids or [-1]),
-                PanelAccount.panel_id.in_(sorted(pids)),
-                PanelAccount.status != PanelAccountStatus.deleted,
-                PanelAccount.id.notin_([int(a.id) for a in accounts] or [-1]),
-            )
-        )
-        sib_keys: set[tuple[int, int, str]] = set()
-        for s in sib_rows.scalars().all():
-            uname = (s.remote_username or "").strip().lower()
-            if uname:
-                sib_keys.add((int(s.user_id), int(s.panel_id), uname))
-
-        panel_ids = sorted({int(a.panel_id) for a in accounts})
-        panels = {
-            int(p.id): p
-            for p in (
-                await db.execute(select(Panel).where(Panel.id.in_(panel_ids or [-1])))
-            ).scalars().all()
-        }
-
-        for a in accounts:
-            uname = (a.remote_username or "").strip()
-            floor = max(0, int(a.used_traffic or 0))
-            a.links = []
-            a.links_by_group = {}
-            a.status = PanelAccountStatus.deleted
-            a.error_message = None
-            if floor > int(a.used_traffic or 0):
-                a.used_traffic = floor
-            touched_uids.add(int(a.user_id))
-            key_uname = uname.lower()
-            if key_uname and (int(a.user_id), int(a.panel_id), key_uname) in sib_keys:
-                local_only += 1
-                continue
-            panel = panels.get(int(a.panel_id))
-            if panel is None or not uname:
-                continue
-            jobs.append(
-                {
-                    "account_id": int(a.id),
-                    "user_id": int(a.user_id),
-                    "panel_id": int(a.panel_id),
-                    "panel_name": str(getattr(panel, "name", "") or a.panel_id),
-                    "remote_username": uname,
-                    "remote_id": (a.remote_id or "").strip() or None,
-                    "panel": panel,
-                }
-            )
-
-        await db.commit()
-
-        # Bank meters for touched users (fresh objects after commit)
-        for uid in sorted(touched_uids):
-            try:
-                u = await db.get(User, int(uid))
-                if u is not None:
-                    await recount_user_used_traffic(db, u)
-            except Exception:  # noqa: BLE001
-                try:
-                    await db.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
-        try:
-            await db.commit()
-        except Exception:  # noqa: BLE001
-            try:
-                await db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-
-        if ops_job_id:
-            set_phase(
-                ops_job_id,
-                "delete",
-                status="running",
-                total=max(len(jobs) + local_only, 1),
-                message=f"حذف سریع از پنل اصلی — {len(jobs)} ریموت…",
-            )
-
-    if touched_uids:
-        try:
-            from app.api.subscription import invalidate_user_feed_cache
-
-            invalidate_user_feed_cache(*sorted(touched_uids))
-        except Exception:  # noqa: BLE001
-            pass
-
-    if not jobs:
-        return local_only, 0
-
-    sem = asyncio.Semaphore(min(64, max(12, len(jobs))))
-    ok_n = 0
-    fail_n = 0
-    ok_lock = asyncio.Lock()
-
-    async def _remote_one(job: dict) -> None:
-        nonlocal ok_n, fail_n
-        async with sem:
-            if group_resync_should_cancel(gid):
-                return
-            panel = job["panel"]
-            uname = job["remote_username"]
-            last_err = "حذف از پنل ناموفق بود"
-            ok = False
-            for attempt in range(2):
-                adapter = get_adapter(panel)
-                try:
-                    res = await asyncio.wait_for(
-                        adapter.delete_user(uname, job.get("remote_id") or uname),
-                        timeout=6.0,
-                    )
-                    if res is not None and (res.success or _is_not_found_err(res.error)):
-                        ok = True
-                        break
-                    if res is not None:
-                        last_err = res.error or last_err
-                except Exception as exc:  # noqa: BLE001
-                    last_err = _exc_msg(exc) or last_err
-                finally:
-                    try:
-                        await adapter.close()  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                if attempt == 0:
-                    await asyncio.sleep(0.15)
-            if not ok:
-                # Disable fallback — still counts as cut for traffic
-                adapter = get_adapter(panel)
-                try:
-                    payload = UserPayload(
-                        username=uname,
-                        status="disabled",
-                        data_limit=1,
-                        expire=1,
-                        config={
-                            "_remote_id": (job.get("remote_id") or "").strip(),
-                            "_astra_skip_nginx": True,
-                        },
-                    )
-                    res = await asyncio.wait_for(
-                        adapter.modify_user(payload), timeout=6.0
-                    )
-                    if res and res.success:
-                        ok = True
-                except Exception as exc:  # noqa: BLE001
-                    last_err = _exc_msg(exc) or last_err
-                finally:
-                    try:
-                        await adapter.close()  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-            async with ok_lock:
-                if ok:
-                    ok_n += 1
-                else:
-                    fail_n += 1
-            if ops_job_id:
-                bump_phase(ops_job_id, "delete", ok=ok)
-                if not ok:
-                    note_job_error(
-                        ops_job_id,
-                        f"حذف از پنل {job['panel_name']}: {last_err}",
-                    )
-            if not ok:
-                try:
-                    async with AsyncSessionLocal() as sdb:
-                        acc = await sdb.get(PanelAccount, int(job["account_id"]))
-                        if acc is not None:
-                            acc.error_message = last_err
-                            await sdb.commit()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    await asyncio.gather(*[_remote_one(j) for j in jobs])
-    logger.info(
-        "group %s bulk orphan cut panels=%s remotes=%s ok=%s fail=%s local_only=%s",
-        gid,
-        sorted(pids),
-        len(jobs),
-        ok_n,
-        fail_n,
-        local_only,
+def _group_apply_can_provision(user: User) -> bool:
+    return (
+        user.status in (UserStatus.active, UserStatus.on_hold)
+        and not (0 < int(user.expire or 0) <= int(time.time()))
+        and not quota_math.is_quota_exhausted(int(user.used_traffic or 0), int(user.data_limit or 0))
     )
-    return ok_n + local_only, fail_n
+
+
+def _group_apply_should_remove(account, group_id, current_panels, claimed_panels, removed_panels) -> bool:
+    if account.status == PanelAccountStatus.deleted and not account.error_message:
+        return False
+    panel_id = int(account.panel_id)
+    if panel_id in current_panels:
+        return False
+    if account.group_id == group_id:
+        return True
+    return account.group_id is None and panel_id in removed_panels and panel_id not in claimed_panels
+
+
+@asynccontextmanager
+async def _group_apply_database_lock(
+    db: AsyncSession, group_id: int, *, skip_if_running: bool = False
+):
+    # The lock must survive the commits made by each provisioning wave.
+    if db.get_bind().dialect.name != "postgresql":
+        yield True
+        return
+    async with db.bind.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        if skip_if_running:
+            acquired = await conn.scalar(select(func.pg_try_advisory_lock(174951, group_id)))
+            if not acquired:
+                yield False
+                return
+        else:
+            await conn.execute(select(func.pg_advisory_lock(174951, group_id)))
+        try:
+            yield True
+        finally:
+            await conn.execute(select(func.pg_advisory_unlock(174951, group_id)))
 
 
 async def resync_users_for_group(
@@ -14259,6 +14099,7 @@ async def resync_users_for_group(
     group_id: int,
     *,
     removed_panel_ids: list[int] | None = None,
+    skip_if_running: bool = False,
 ) -> int:
     """After group panel membership / coefficient / config change.
 
@@ -14267,8 +14108,7 @@ async def resync_users_for_group(
     1. Delete upstream accounts for panels no longer linked to this group
        (remove from panel + Astra DB — not only from the sub feed).
     2. Provision newly added panels and hydrate share links.
-    3. If Astra quota is exhausted (limited/expired/disabled), freeze remotes
-       so new configs stay cut like the rest of the sub.
+    3. Skip provision for disabled, expired or quota-exhausted users.
     4. Recount weighted usage.
 
     Users run in a parallel pool (separate DB sessions); provision uses
@@ -14283,13 +14123,17 @@ async def resync_users_for_group(
         int(p) for p in (removed_panel_ids or []) if p is not None
     }
     if lock.locked() or gid in _group_resync_running:
-        mark_group_resync_dirty(gid, list(seed_removed))
-        logger.info("group %s resync queued restart (already running)", gid)
+        if not skip_if_running:
+            mark_group_resync_dirty(gid, list(seed_removed))
+            logger.info("group %s resync queued restart (already running)", gid)
         return 0
 
     followup = False
     total_ok = 0
-    async with lock:
+    async with lock, _group_apply_database_lock(db, gid, skip_if_running=skip_if_running) as acquired:
+        if not acquired:
+            logger.info("group %s manual apply joined the existing job", gid)
+            return 0
         _group_resync_running.add(gid)
         try:
             while True:
@@ -14388,6 +14232,7 @@ async def _resync_users_for_group_locked(
         select(GroupPanel.panel_id).where(GroupPanel.group_id == gid)
     )
     desired_panel_ids = {int(pid) for (pid,) in gp_ids.all() if pid is not None}
+    removed_hint.difference_update(desired_panel_ids)
 
     # Manual «اعمال روی ساب» often passes removed_panel_ids=[] after save —
     # discover panels that still have live rows for THIS group but left GroupPanel.
@@ -14404,10 +14249,6 @@ async def _resync_users_for_group_locked(
 
     # Provision only active panels (same as create-user / heal).
     targets = await resolve_panels_for_groups(db, [gid])
-    # Serializable specs so worker sessions can rebuild Panel objects safely.
-    panel_specs: list[tuple[int, dict, int]] = [
-        (int(p.id), dict(cfg or {}), int(g)) for p, cfg, g in targets
-    ]
     astra_panel_ids = {
         int(p.id) for p, _, _ in targets if getattr(p, "type", None) == PanelType.astra
     }
@@ -14429,72 +14270,11 @@ async def _resync_users_for_group_locked(
         )
     await db.flush()
 
-    def _stale_for_user(
-        accounts: list[PanelAccount],
-        still_claimed: set[int],
-    ) -> list[PanelAccount]:
-        """Accounts that must leave sub + (usually) the upstream panel.
+    async def _load_user_targets(sdb: AsyncSession) -> list[tuple[Panel, dict, int]]:
+        return await resolve_panels_for_groups(sdb, [gid])
 
-        Always cut rows owned by this sales group when the panel left the group,
-        even if another of the user's groups still claims the same panel
-        (those keep their own PanelAccount rows).
-        """
-        stale: list[PanelAccount] = []
-        seen_acc: set[int] = set()
-        for a in accounts:
-            if a.status == PanelAccountStatus.deleted:
-                continue
-            aid = int(a.id)
-            pid = int(a.panel_id)
-            agid = getattr(a, "group_id", None)
-            # This group's own row for a panel no longer linked here
-            if agid is not None and int(agid) == gid and pid not in desired_panel_ids:
-                stale.append(a)
-                seen_acc.add(aid)
-                continue
-            # Explicit / auto-detected remove list — this group's row always
-            if pid in removed_hint and aid not in seen_acc:
-                if agid is not None and int(agid) == gid:
-                    stale.append(a)
-                    seen_acc.add(aid)
-                    continue
-                # Legacy null-group row: only if no other group still needs the panel
-                if agid is None and pid not in still_claimed:
-                    stale.append(a)
-                    seen_acc.add(aid)
-                    continue
-            if agid is None and pid not in still_claimed and aid not in seen_acc:
-                stale.append(a)
-                seen_acc.add(aid)
-        return stale
-
-    async def _user_claims(sdb: AsyncSession, user_id: int) -> set[int]:
-        ug_all = await sdb.execute(
-            select(UserGroup.group_id).where(UserGroup.user_id == user_id)
-        )
-        user_gids = [int(r[0]) for r in ug_all.all() if r[0] is not None]
-        if not user_gids:
-            return set()
-        claim_q = await sdb.execute(
-            select(GroupPanel.panel_id).where(GroupPanel.group_id.in_(user_gids))
-        )
-        return {int(pid) for (pid,) in claim_q.all() if pid is not None}
-
-    async def _load_user_targets(
-        sdb: AsyncSession,
-    ) -> list[tuple[Panel, dict, int]]:
-        if not panel_specs:
-            return []
-        pids = list({pid for pid, _, _ in panel_specs})
-        rows = await sdb.execute(select(Panel).where(Panel.id.in_(pids or [-1])))
-        by_id = {int(p.id): p for p in rows.scalars().all()}
-        return [
-            (by_id[pid], cfg, g)
-            for pid, cfg, g in panel_specs
-            if pid in by_id and bool(getattr(by_id[pid], "is_active", True))
-        ]
-
-    async def _phase_delete_user(sdb: AsyncSession, user: User) -> None:
+    async def _phase_delete_user(sdb: AsyncSession, user: User) -> int:
+        await sdb.execute(select(Group.id).where(Group.id == gid).with_for_update(read=True))
         acc_q = await sdb.execute(
             select(PanelAccount)
             .where(PanelAccount.user_id == user.id)
@@ -14502,10 +14282,19 @@ async def _resync_users_for_group_locked(
         )
         accounts = list(acc_q.scalars().all())
         user.panel_accounts = accounts
-        still_claimed = await _user_claims(sdb, int(user.id))
-        stale = _stale_for_user(accounts, still_claimed)
+        claims = (await sdb.execute(
+            select(GroupPanel.group_id, GroupPanel.panel_id)
+            .join(UserGroup, UserGroup.group_id == GroupPanel.group_id)
+            .where(UserGroup.user_id == user.id)
+        )).all()
+        current_panels = {int(pid) for owner, pid in claims if int(owner) == gid}
+        claimed_panels = {int(pid) for _, pid in claims}
+        stale = [
+            account for account in accounts
+            if _group_apply_should_remove(account, gid, current_panels, claimed_panels, removed_hint)
+        ]
         if not stale:
-            return
+            return 0
 
         # Snapshot quota BEFORE cut — removing a panel must never refund volume.
         before_used = int(user.used_traffic or 0)
@@ -14526,19 +14315,15 @@ async def _resync_users_for_group_locked(
         local_only: list[PanelAccount] = []
         for a in stale:
             uname = (a.remote_username or "").strip().lower()
-            if not uname:
-                remote_cut.append(a)
-                continue
-            sibling = next(
-                (
-                    o
-                    for o in keep_alive
-                    if int(o.panel_id) == int(a.panel_id)
-                    and (o.remote_username or "").strip().lower() == uname
-                ),
-                None,
+            remote_id = (a.remote_id or "").strip()
+            sibling = any(
+                other.panel_id == a.panel_id and (
+                    bool(uname and uname == (other.remote_username or "").strip().lower())
+                    or bool(remote_id and remote_id == (other.remote_id or "").strip())
+                )
+                for other in keep_alive
             )
-            if sibling is not None:
+            if sibling or not (uname or remote_id) or (uname and not owned_remote_or_none(user.username, uname)):
                 local_only.append(a)
             else:
                 remote_cut.append(a)
@@ -14549,6 +14334,7 @@ async def _resync_users_for_group_locked(
             a.links_by_group = {}
         await sdb.flush()
 
+        failed_removals = 0
         if remote_cut:
             outcomes = await _delete_panel_accounts_remote(
                 sdb,
@@ -14556,7 +14342,7 @@ async def _resync_users_for_group_locked(
                 remote_cut,
                 clear_links_always=True,
                 fast=True,
-                concurrency=24,
+                require_delete=True,
             )
             for row in outcomes:
                 pid = row.get("panel_id")
@@ -14567,6 +14353,7 @@ async def _resync_users_for_group_locked(
                         pass
                 if row.get("ok"):
                     continue
+                failed_removals += 1
                 note_job_error(
                     ops_job_id or "",
                     (
@@ -14645,6 +14432,8 @@ async def _resync_users_for_group_locked(
             invalidate_user_feed_cache(int(user.id))
         except Exception:  # noqa: BLE001
             pass
+        return failed_removals
+
     async def _phase_add_user(
         sdb: AsyncSession,
         user: User,
@@ -14652,6 +14441,8 @@ async def _resync_users_for_group_locked(
         *,
         skip_rebuild: bool,
     ) -> None:
+        if not _group_apply_can_provision(user):
+            return
         # Only create/repair gaps for THIS group — never re-provision healthy
         # active remotes when the admin only added one new panel.
         gaps = _filter_provision_gaps(
@@ -14676,39 +14467,7 @@ async def _resync_users_for_group_locked(
                 overall_timeout=gap_budget,
                 skip_astra_rebuild=skip_rebuild,
             )
-        # Always expand /sub refs for this group's rows (even when create
-        # already succeeded earlier and left only a subscription URL).
-        try:
-            await sdb.refresh(user, attribute_names=["panel_accounts"])
-        except Exception:  # noqa: BLE001
-            pass
-        group_accs = [
-            a
-            for a in (user.panel_accounts or [])
-            if getattr(a, "group_id", None) is not None
-            and int(a.group_id) == gid
-            and a.status != PanelAccountStatus.deleted
-        ]
-        if group_accs:
-            try:
-                n_exp = await expand_subscription_refs_for_accounts(
-                    group_accs, timeout=12.0
-                )
-                if n_exp:
-                    await sdb.flush()
-                    try:
-                        from app.api.subscription import invalidate_user_feed_cache
-
-                        invalidate_user_feed_cache(int(user.id))
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "group %s expand-sub user=%s failed",
-                    gid,
-                    user.username,
-                    exc_info=True,
-                )
+        await _expand_group_links(sdb, user)
         if user.status in (
             UserStatus.limited,
             UserStatus.expired,
@@ -14730,71 +14489,84 @@ async def _resync_users_for_group_locked(
                     exc_info=True,
                 )
 
-    async def _phase_retry_user(sdb: AsyncSession, user: User) -> None:
-        # Expand /sub refs first — cheap and unblocks the client sub.
-        try:
-            group_accs = [
-                a
-                for a in (user.panel_accounts or [])
-                if getattr(a, "group_id", None) is not None
-                and int(a.group_id) == gid
-                and a.status
-                in (
-                    PanelAccountStatus.active,
-                    PanelAccountStatus.pending,
-                    PanelAccountStatus.error,
-                )
-            ]
-            if group_accs:
-                n_exp = await expand_subscription_refs_for_accounts(
-                    group_accs, timeout=10.0
-                )
-                if n_exp:
-                    await sdb.flush()
-                    try:
-                        from app.api.subscription import invalidate_user_feed_cache
+    async def _expand_group_links(sdb: AsyncSession, user: User) -> None:
+        from app.adapters.http_utils import is_subscription_ref
 
-                        invalidate_user_feed_cache(int(user.id))
-                    except Exception:  # noqa: BLE001
-                        pass
-        except Exception:  # noqa: BLE001
-            logger.debug(
-                "group %s retry expand user=%s failed",
-                gid,
-                getattr(user, "username", "?"),
-                exc_info=True,
+        accounts = (await sdb.scalars(
+            select(PanelAccount)
+            .where(
+                PanelAccount.user_id == user.id,
+                PanelAccount.group_id == gid,
+                PanelAccount.status != PanelAccountStatus.deleted,
             )
-        # error/pending next (shorter — hard panel failures must not block apply)
-        await retry_failed_accounts(
-            sdb, user, group_id=gid, overall_timeout=28.0
+            .options(selectinload(PanelAccount.panel))
+        )).all()
+        candidates = [
+            account for account in accounts
+            if any(is_subscription_ref(link) for link in (account.links or []))
+        ]
+        if candidates:
+            # Release the user lock and checkout before the expander does
+            # remote HTTP and persists links in its own session.
+            await sdb.commit()
+            if await expand_subscription_refs_for_accounts(candidates, timeout=10.0, mirror=False):
+                from app.api.subscription import invalidate_user_feed_cache
+
+                await sdb.execute(
+                    select(PanelAccount)
+                    .where(PanelAccount.id.in_([account.id for account in candidates]))
+                    .execution_options(populate_existing=True)
+                )
+                invalidate_user_feed_cache(int(user.id))
+        await sdb.refresh(
+            user, attribute_names=["panel_accounts", "status", "expire", "used_traffic", "data_limit"]
         )
-        # …then active remotes that never got share links (PasarGuard fast-create
-        # + short hydrate). Without this, «اعمال پنل» leaves empty sub rows.
-        try:
-            await sdb.refresh(user, attribute_names=["panel_accounts"])
-        except Exception:  # noqa: BLE001
-            pass
-        reload = await sdb.execute(
-            select(User)
-            .where(User.id == int(user.id))
-            .options(
-                selectinload(User.panel_accounts).selectinload(PanelAccount.panel)
-            )
-        )
-        fresh = reload.scalars().unique().first() or user
-        gaps = _filter_provision_gaps(
-            fresh, await _load_user_targets(sdb), only_group_id=gid
-        )
-        if gaps:
+
+    async def _phase_retry_user(sdb: AsyncSession, user: User) -> None:
+        if not _group_apply_can_provision(user):
+            return
+
+        from app.adapters.http_utils import is_share_link
+        from app.services.panel_usage_bulk import QUOTA_FROZEN_MARK
+
+        await _expand_group_links(sdb, user)
+        user_targets = await _load_user_targets(sdb)
+        if not _group_apply_can_provision(user):
+            return
+        wanted = {int(panel.id) for panel, _, _ in user_targets}
+
+        def ready_panel_ids() -> set[int]:
+            return {
+                int(account.panel_id) for account in user.panel_accounts
+                if account.group_id == gid and account.status == PanelAccountStatus.active
+                and any(is_share_link(link) for link in (account.links or []))
+            }
+
+        missing = wanted - ready_panel_ids()
+        if missing:
+            gaps = [target for target in user_targets if int(target[0].id) in missing]
             gap_budget = min(45.0, max(20.0, 12.0 * len(gaps) + 8.0))
             await provision_user_on_panels(
-                sdb,
-                fresh,
-                gaps,
-                fast=True,
-                overall_timeout=gap_budget,
-                skip_astra_rebuild=True,
+                sdb, user, gaps, fast=True,
+                overall_timeout=gap_budget, skip_astra_rebuild=True,
             )
+            await _expand_group_links(sdb, user)
+
+        missing = wanted - ready_panel_ids()
+        if missing and _group_apply_can_provision(user):
+            # Leave linkless successful creates in the existing durable retry
+            # queue instead of reporting an active account with an empty sub.
+            for account in user.panel_accounts:
+                if account.group_id != gid or int(account.panel_id) not in missing:
+                    continue
+                if account.status != PanelAccountStatus.active:
+                    continue
+                if (account.error_message or "").startswith(QUOTA_FROZEN_MARK):
+                    continue
+                account.status = PanelAccountStatus.pending
+                account.error_message = "ساخت شد ولی لینک اشتراک خالی است"
+            await sdb.commit()
+            raise RuntimeError(f"لینک ساب برای پنل‌های {sorted(missing)} آماده نشد")
 
     # Sample probe first — keeps Configs page + hide rules panel-aligned
     sample_name = sample_username_for_group(gid)
@@ -14815,110 +14587,69 @@ async def _resync_users_for_group_locked(
             except Exception:  # noqa: BLE001
                 pass
 
-    ug = await db.execute(select(UserGroup.user_id).where(UserGroup.group_id == gid))
-    user_ids = [int(row[0]) for row in ug.all() if row[0] is not None]
-
-    # Category-bound buyers must be on the work list even if membership
-    # insert lagged (or category resync was skipped). Align each missing
-    # user to FULL category groups (not a lone UserGroup at sort 900) so
-    # their sub matches every group of the sales category.
     cat_id = getattr(group_row, "category_id", None) if group_row else None
     if cat_id is not None:
-        crow = await db.execute(
-            select(User.id).where(User.source_category_id == int(cat_id))
-        )
-        cat_uids = [int(r[0]) for r in crow.all() if r[0] is not None]
-        have = set(user_ids)
-        missing = [uid for uid in cat_uids if uid not in have]
-        if missing:
-            desired_cat = await category_group_ids(db, int(cat_id))
-            for uid in missing:
-                try:
-                    urow = await db.execute(
-                        select(User)
-                        .where(User.id == int(uid))
-                        .options(
-                            selectinload(User.panel_accounts).selectinload(
-                                PanelAccount.panel
-                            )
-                        )
-                    )
-                    u = urow.scalars().unique().first()
-                    if u is None:
-                        continue
-                    await apply_user_group_membership(db, u, desired_cat)
-                    user_ids.append(int(uid))
-                except Exception:  # noqa: BLE001
-                    logger.warning(
-                        "group %s bind category user=%s failed",
-                        gid,
-                        uid,
-                        exc_info=True,
-                    )
-                    try:
-                        await db.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
-                await db.flush()
-            except Exception:  # noqa: BLE001
-                logger.warning(
-                    "group %s bind category users flush failed n=%s",
-                    gid,
-                    len(missing),
-                    exc_info=True,
-                )
-                try:
-                    await db.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
-                ug2 = await db.execute(
-                    select(UserGroup.user_id).where(UserGroup.group_id == gid)
-                )
-                user_ids = [int(row[0]) for row in ug2.all() if row[0] is not None]
+        await bind_missing_category_groups(db, int(cat_id), [gid])
 
-    if not user_ids:
-        await db.flush()
-        ops_job_id = start_group_resync(
-            group_id=gid, group_name=group_name, users_total=0
-        )
-        finish_group_job(
-            gid,
-            ok=0,
-            failed=0,
-            message=(
-                "کاربری برای اعمال نبود"
-                + (
-                    " — اول همگام دسته را بزنید یا source_category کاربران را چک کنید"
-                    if cat_id is not None
-                    else ""
-                )
+    # Select only users with a missing target or a removal to finish.
+    # Healthy accounts are never loaded into the provisioning workers.
+    from sqlalchemy import String, cast, exists, or_
+    from app.adapters.http_utils import SHARE_LINK_PREFIXES
+
+    target_ids = {int(panel.id) for panel, _, _ in targets}
+    share_links = or_(*(
+        func.lower(cast(PanelAccount.links, String)).contains(f'"{prefix}')
+        for prefix in SHARE_LINK_PREFIXES
+    ))
+    ready = exists(
+        select(PanelAccount.id).where(
+            PanelAccount.user_id == User.id,
+            PanelAccount.group_id == gid,
+            PanelAccount.panel_id == GroupPanel.panel_id,
+            PanelAccount.status == PanelAccountStatus.active,
+            share_links,
+        ).correlate(User, GroupPanel)
+    )
+    has_gap = exists(
+        select(GroupPanel.id).where(
+            GroupPanel.group_id == gid, GroupPanel.panel_id.in_(target_ids), ~ready
+        ).correlate(User)
+    )
+    now_ts = int(time.time())
+    eligible = and_(
+        User.status.in_((UserStatus.active, UserStatus.on_hold)),
+        or_(User.expire.is_(None), User.expire <= 0, User.expire > now_ts),
+        or_(User.data_limit.is_(None), User.data_limit <= 0, func.coalesce(User.used_traffic, 0) < User.data_limit),
+    )
+    stale = exists(
+        select(PanelAccount.id).where(
+            PanelAccount.user_id == User.id,
+            or_(PanelAccount.status != PanelAccountStatus.deleted, PanelAccount.error_message.is_not(None)),
+            or_(
+                and_(PanelAccount.group_id == gid, PanelAccount.panel_id.notin_(desired_panel_ids)),
+                and_(
+                    PanelAccount.group_id.is_(None), PanelAccount.panel_id.in_(removed_hint)
+                ),
             ),
+        ).correlate(User)
+    )
+    work_ids = list((await db.scalars(
+        select(User.id).join(UserGroup, UserGroup.user_id == User.id)
+        .where(
+            UserGroup.group_id == gid,
+            User.username != sample_name,
+            ~User.username.startswith(f"ag{gid}s"),
+            ~func.coalesce(User.note, "").like("%نمونه کانفیگ%"),
+            or_(stale, and_(eligible, has_gap)),
         )
-        return 0, ops_job_id
-
-    # Stable order — newest first so recent buyers get slots sooner
-    user_ids = sorted(set(user_ids), reverse=True)
-    # Drop sample-probe accounts from the work list (and from progress totals)
-    sample_skip: set[int] = set()
-    if user_ids:
-        probe_rows = await db.execute(
-            select(User.id, User.username, User.note).where(User.id.in_(user_ids))
-        )
-        for uid, uname, note in probe_rows.all():
-            name = str(uname or "")
-            if (
-                name == sample_name
-                or name.startswith(f"ag{gid}s")
-                or "نمونه کانفیگ" in (note or "")
-            ):
-                sample_skip.add(int(uid))
-    work_ids = [uid for uid in user_ids if uid not in sample_skip]
+        .order_by(User.id.desc())
+    )).all())
+    await db.commit()
     if not work_ids:
         ops_job_id = start_group_resync(
             group_id=gid, group_name=group_name, users_total=0
         )
-        finish_group_job(gid, ok=0, failed=0, message="کاربری برای اعمال نبود")
+        finish_group_job(gid, ok=0, failed=0, message="پنل‌های کاربران به‌روز هستند")
         return 0, ops_job_id
 
     ops_job_id = start_group_resync(
@@ -14927,23 +14658,11 @@ async def _resync_users_for_group_locked(
         users_total=len(work_ids),
     )
 
-    # Fast path: cut every live orphan on removed panels in one parallel wave
-    # before the per-user sync (fixes ghosts left on the main panel).
-    if removed_hint:
-        try:
-            await _bulk_cut_removed_group_panels(
-                gid=gid,
-                removed_pids=set(removed_hint),
-                ops_job_id=ops_job_id,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception("group %s bulk orphan cut failed", gid)
-
     ok = 0
     failed = 0
     touched_uids: list[int] = []
     # Group apply must feel concurrent — 8 was far too low for panel remove/add.
-    user_conc = min(48, max(8, len(work_ids)))
+    user_conc = min(12, len(work_ids))
     user_sem = asyncio.Semaphore(user_conc)
     ok_lock = asyncio.Lock()
 
@@ -14984,6 +14703,9 @@ async def _resync_users_for_group_locked(
                     "server closed the connection",
                     "connection was closed",
                     "cannot call transaction",
+                    "deadlock detected",
+                    "lock timeout",
+                    "could not serialize",
                 )
             )
 
@@ -14992,7 +14714,11 @@ async def _resync_users_for_group_locked(
             async with AsyncSessionLocal() as sdb:
                 result = await sdb.execute(
                     select(User)
-                    .where(User.id == uid)
+                    .where(
+                        User.id == uid,
+                        User.id.in_(select(UserGroup.user_id).where(UserGroup.group_id == gid)),
+                    )
+                    .with_for_update()
                     .options(
                         selectinload(User.panel_accounts).selectinload(
                             PanelAccount.panel
@@ -15058,6 +14784,7 @@ async def _resync_users_for_group_locked(
                     gid,
                     phase_id,
                     uid,
+                    exc_info=last_exc,
                 )
 
         wave = max(user_conc * 4, 12)
@@ -15084,24 +14811,19 @@ async def _resync_users_for_group_locked(
         )
         return phase_ok, phase_fail, cancelled
 
-    async def _add_handler(sdb: AsyncSession, user: User) -> None:
-        await _phase_add_user(
-            sdb,
-            user,
-            await _load_user_targets(sdb),
-            skip_rebuild=True,
-        )
-
     async def _sync_handler(sdb: AsyncSession, user: User) -> None:
         # Delete then add on the same user — remotes move together without
         # waiting for the whole group to finish the delete wave first.
-        await _phase_delete_user(sdb, user)
+        failed_removals = await _phase_delete_user(sdb, user)
+        await sdb.commit()
         await _phase_add_user(
             sdb,
             user,
             await _load_user_targets(sdb),
             skip_rebuild=True,
         )
+        if failed_removals:
+            raise RuntimeError(f"حذف {failed_removals} حساب روی پنل مقصد تأیید نشد")
 
     t_wave = time.monotonic()
     aborted = False
@@ -15169,8 +14891,8 @@ async def _resync_users_for_group_locked(
         if r_cancel:
             aborted = True
 
-    ok = max(d_ok, a_ok, r_ok)
-    failed = d_fail + a_fail + r_fail
+    ok = a_ok if aborted else r_ok
+    failed = a_fail + r_fail
 
     if aborted:
         finish_group_job(
@@ -15299,7 +15021,7 @@ async def _resync_users_for_group_locked(
         logger.debug("group %s coverage snapshot failed", gid, exc_info=True)
 
     finish_msg = (
-        f"تمام شد — {ok} از {len(work_ids)} کاربر"
+        f"اعمال بررسی شد — {ok} از {len(work_ids)} کاربر بدون کار معوق"
         + (f" · خطای موج: {failed}" if failed else "")
         + f" · اکانت فعال: {active_acc}"
         + (f" · در انتظار: {pending_acc}" if pending_acc else "")

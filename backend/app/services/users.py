@@ -1,10 +1,22 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text
 
-from app.models.user import PanelAccountStatus, User
+from app.models.user import PanelAccountStatus, User, UserStatus
 from app.schemas.user import PanelAccountOut, UserResponse
 from app.services.site_settings import get_sub_base_url
+
+
+def limited_user_clause(now_ts: int):
+    """Match UI chip «اتمام حجم»: status=limited and not time-expired."""
+    return and_(
+        User.status == UserStatus.limited,
+        or_(
+            User.expire.is_(None),
+            User.expire <= 0,
+            User.expire > int(now_ts),
+        ),
+    )
 
 
 def subscription_url(user: User) -> str:
@@ -247,6 +259,7 @@ def to_user_response(
         data_limit_reset_strategy=user.data_limit_reset_strategy,
         note=user.note,
         created_at=created_at,
+        activated_at=user.__dict__.get("activated_at"),
         links=links,
         subscription_url=subscription_url(user),
         proxies=proxies,

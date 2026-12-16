@@ -157,6 +157,21 @@ EOF
   echo "ping-hub-install: wrote $HUB_ENV"
 }
 
+install_asn_database() (
+  local destination="${HUB_DIR}/asn.mmdb" stage
+  [[ -s "$destination" ]] && return 0
+  stage="$(mktemp -d "${HUB_DIR}/.asn.XXXXXX")"
+  trap 'rm -rf -- "$stage"' EXIT
+  curl -fsSL --retry 2 --max-time 120 \
+    'https://registry.npmjs.org/@ip-location-db/asn-mmdb/-/asn-mmdb-2.3.2026061719.tgz' \
+    -o "$stage/asn.tgz"
+  tar -xOzf "$stage/asn.tgz" package/asn.mmdb > "$stage/asn.mmdb"
+  printf '%s  %s\n' '6c3815c7063103697de914a054453836688df961324acb72caac524dead78042' \
+    "$stage/asn.mmdb" | sha256sum -c -
+  chmod 644 "$stage/asn.mmdb"
+  mv "$stage/asn.mmdb" "$destination"
+)
+
 build_binary() {
   ensure_golang
   mkdir -p "$BIN_DIR"
@@ -192,6 +207,7 @@ install_unit() {
 }
 
 ensure_redis
+install_asn_database
 write_hub_env
 build_binary
 install_unit

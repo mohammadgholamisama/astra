@@ -126,8 +126,8 @@ function TopUserRow({
   rank: number;
   maxUsed: number;
 }) {
-  const pctBar = usageShare(user.used_traffic, maxUsed);
   const limitPct = usagePercent(user.used_traffic, user.data_limit);
+  const pctBar = limitPct ?? usageShare(user.used_traffic, maxUsed);
   const name = (user.display_name || "").trim() || user.username;
   const st = statusFa(user.status);
 
@@ -379,6 +379,13 @@ export default function DashboardPage() {
           icon: <Server size={18} strokeWidth={2.1} />,
         },
         {
+          key: "group-categories",
+          label: "دسته‌بندی‌ها",
+          value: toFaDigits(data.group_categories_total),
+          to: "/groups",
+          icon: <Layers size={18} strokeWidth={2.1} />,
+        },
+        {
           key: "groups",
           label: "گروه‌های فروش",
           value: toFaDigits(data.groups_total),
@@ -394,7 +401,7 @@ export default function DashboardPage() {
             (data.users_with_errors || 0) > 0
               ? "برای رفع، فیلتر خطا در کاربران"
               : "بدون خطای پنل فعال",
-          to: "/users",
+          to: "/users?filter=error",
           icon:
             (data.users_with_errors || 0) > 0 ? (
               <AlertTriangle size={18} strokeWidth={2.1} />
@@ -941,7 +948,7 @@ export default function DashboardPage() {
                     <strong>{toFaDigits(data.users_limited || 0)}</strong>
                   </div>
                   <div className="board-pulse-item">
-                    <span>خطای همگام‌سازی</span>
+                    <span>حساب پنل با خطای همگام‌سازی</span>
                     <strong
                       className={data.sync_errors ? "is-danger" : undefined}
                     >

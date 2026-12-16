@@ -131,7 +131,7 @@ async def _refresh_tiers_and_enqueue_hot() -> None:
     Never shares a session across concurrent tasks, never holds a checkout
     across ``await asyncio.sleep``, and never uses nested ``selectinload``.
     """
-    from sqlalchemy import and_, select
+    from sqlalchemy import and_, or_, select
 
     from app.core.database import AsyncSessionLocal
     from app.models.panel import Panel
@@ -157,9 +157,10 @@ async def _refresh_tiers_and_enqueue_hot() -> None:
                 select(User.id, User.used_traffic, User.data_limit)
                 .where(
                     User.status.in_(
-                        (UserStatus.active, UserStatus.on_hold, UserStatus.limited)
+                        (UserStatus.active, UserStatus.on_hold)
                     ),
                     User.data_limit > 0,
+                    or_(User.expire.is_(None), User.expire <= 0, User.expire > int(time.time())),
                 )
                 .order_by(
                     User.updated_at.desc().nulls_last(),

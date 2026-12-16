@@ -366,6 +366,7 @@ export interface User {
   source_category_id?: number | null;
   panel_accounts: PanelAccount[];
   created_at?: string;
+  activated_at?: string | null;
 }
 
 export interface FullSubscriptionResult {
@@ -490,6 +491,7 @@ export interface SystemStats {
   panels_total: number;
   panels_active: number;
   groups_total: number;
+  group_categories_total: number;
   sync_errors: number;
   total_used_traffic: number;
   total_used_traffic_raw?: number;

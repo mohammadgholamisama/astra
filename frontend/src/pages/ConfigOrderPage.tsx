@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Globe2,
@@ -19,6 +21,102 @@ import { ToastStack, useToastStack } from "../components/ToastStack";
 import { ApiError, api } from "../lib/api";
 import { countriesForPicker, countryName } from "../lib/countries";
 import { toFaDigits } from "../lib/format";
+
+type QualityWindow = {
+  start: number;
+  end: number;
+  samples: number;
+  responsive: number;
+  device_count: number;
+  run_count: number;
+  pages: number;
+  devices: Array<{
+    id: string;
+    last_seen: number;
+    samples: number;
+    responsive: number;
+    run_count: number;
+    network_details: Array<{ name: string; source: string; samples: number; responsive: number }>;
+    latest_run: {
+      selected: number;
+      eligible: number;
+      measured: number;
+      received: number;
+      samples: number;
+      responsive: number;
+    } | null;
+  }>;
+};
+
+function QualityStats() {
+  const [page, setPage] = useState(1);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const { data, isError } = useQuery({
+    queryKey: ["v2plus-quality", page],
+    queryFn: () => api<QualityWindow>(`/api/admin/config-order/quality?page=${page}`),
+    refetchInterval: 10000,
+  });
+  const time = (seconds: number) => new Date(seconds * 1000).toLocaleTimeString("fa-IR");
+  const number = (value: number) => value.toLocaleString("fa-IR");
+  return (
+    <section className="admin-card quality-stats" aria-label="تست‌های دریافتی v2Plus">
+      <header className="quality-heading">
+        <h2>تست‌های دریافتی v2Plus</h2>
+        <span>۶۰ دقیقهٔ اخیر</span>
+      </header>
+      {isError ? <p role="status">دریافت آمار ناموفق بود.</p> : !data ? <p>در حال دریافت آمار…</p> : <>
+        <dl>
+          <div><dt>دستگاه</dt><dd>{number(data.device_count)}</dd></div>
+          <div><dt>تست گروهی</dt><dd>{number(data.run_count)}</dd></div>
+          <div><dt>نتیجهٔ ثبت‌شده</dt><dd>{number(data.samples)}</dd></div>
+        </dl>
+        {data.device_count === 0 && <p>در این بازه گزارشی دریافت نشده.</p>}
+        {data.devices.length > 0 && <div className="quality-table-scroll">
+          <table className="quality-table">
+            <thead><tr><th>دستگاه</th><th>تست گروهی</th><th>پاسخ‌دار</th><th>بی‌پاسخ</th><th>آخرین دریافت</th></tr></thead>
+            <tbody>{data.devices.map(device => {
+              const open = expanded === device.id;
+              const test = device.latest_run;
+              const sources: Record<string, string> = {
+                asn: "شبکهٔ IP گزارش (ASN)", legacy: "ثبت قدیمی · تأییدنشده", unknown: "نامشخص",
+              };
+              return <Fragment key={device.id}>
+                <tr>
+                  <th scope="row"><button type="button" className="quality-device-toggle"
+                    aria-expanded={open} aria-controls={open ? `quality-device-${device.id}` : undefined}
+                    onClick={() => setExpanded(open ? null : device.id)}>
+                    <bdi>{device.id.slice(0, 12)}</bdi>
+                    {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                  </button></th>
+                  <td>{number(device.run_count)}</td>
+                  <td>{number(device.responsive)}</td>
+                  <td>{number(device.samples - device.responsive)}</td>
+                  <td>{time(device.last_seen)}</td>
+                </tr>
+                {open && <tr id={`quality-device-${device.id}`}><td colSpan={5} className="quality-device-body">
+                  <table className="quality-table" aria-label="نتایج به تفکیک اینترنت">
+                    <thead><tr><th>اپراتور</th><th>منبع تشخیص</th><th>نتیجه</th><th>پاسخ‌دار</th></tr></thead>
+                    <tbody>{device.network_details.map(row => <tr key={`${row.name}-${row.source}`}>
+                      <th scope="row">{row.source === "legacy" ? "تأییدنشده" : row.name}</th>
+                      <td title={row.source === "legacy" ? row.name : undefined}>{sources[row.source]}</td>
+                      <td>{number(row.samples)}</td><td>{number(row.responsive)}</td>
+                    </tr>)}</tbody>
+                  </table>
+                  {test && <p>آخرین تست گروهی · {time(test.received)} · {number(test.samples)} از {number(test.measured)} نتیجه ثبت شد</p>}
+                </td></tr>}
+              </Fragment>;
+            })}</tbody>
+          </table>
+        </div>}
+        {(page > 1 || data.pages > 1) && <nav className="quality-pager" aria-label="صفحات دستگاه‌ها">
+          <button type="button" className="btn" disabled={page === 1} onClick={() => setPage(page - 1)}>قبلی</button>
+          <span>{number(page)} از {number(data.pages)}</span>
+          <button type="button" className="btn" disabled={page >= data.pages} onClick={() => setPage(page + 1)}>بعدی</button>
+        </nav>}
+      </>}
+    </section>
+  );
+}
 
 type OrderItem = {
   host: string;
@@ -45,9 +143,12 @@ type Workspace = {
   items: OrderItem[];
   sample_ready: boolean;
   total_sample_links: number;
+  active_panel_count?: number;
+  inventory_panel_count?: number;
   ordered_count: number;
   /** ON = ignore app tests; keep admin drag order on every sub */
   manual_lock?: boolean;
+  app_tests_enabled?: boolean;
 };
 
 type SamplePanelRow = {
@@ -204,6 +305,16 @@ export default function ConfigOrderPage() {
   const totalSample = data?.total_sample_links ?? 0;
 
   const manualLock = !!data?.manual_lock;
+  const appTests = data?.app_tests_enabled ?? true;
+  const setAppTests = useMutation({
+    mutationFn: (enabled: boolean) => api<{ enabled: boolean }>("/api/admin/config-order/app-tests", {
+      method: "PUT", body: JSON.stringify({ enabled }),
+    }),
+    onSuccess: ({ enabled }) => qc.setQueryData<Workspace>(["config-order"], current =>
+      current ? { ...current, app_tests_enabled: enabled } : current
+    ),
+    onError: (error) => pushToast("err", error instanceof Error ? error.message : "ذخیرهٔ تنظیم ناموفق بود"),
+  });
 
   const save = useMutation({
     mutationFn: (next: OrderItem[]) =>
@@ -751,14 +862,8 @@ export default function ConfigOrderPage() {
           <p className="configs-kicker">سابسکریپشن</p>
           <h1 className="page-title">ترتیب کانفیگ‌ها</h1>
           <p className="page-sub">
-            شمارهٔ <strong>#</strong> همان شمارهٔ صفحهٔ ساب است. نوع هر کانفیگ از{" "}
-            <strong>گزینهٔ «نوع ترتیب ساب»</strong> روی گروه می‌آید (نه از اسم کانفیگ).
-            چیدمان خودکار: اول <strong>۶۰ مستقیم</strong>، سپس{" "}
-            <strong>۱۸ تانل</strong>، سپس <strong>۲ گیمینگ</strong> (داخل این
-            ۸۰ تا از <strong>هر پنل حداقل ۲ کانفیگ</strong>)، سپس{" "}
-            <strong>۲۰ باقی‌مانده چرخشی</strong> — بر اساس میانگین تست اپ. اگر
-            «ترتیب دستی» روشن باشد، همین ترتیب ذخیره‌شده اعمال می‌شود و اپ دیگر
-            ترتیب را عوض نمی‌کند. ساب کاربر حداکثر <strong>۱۰۰</strong>.
+            فهرست کانفیگ‌های پنل‌ها به‌همراه ترتیب ذخیره‌شده. وقتی تست اپ خاموش باشد،
+            ترتیب ذخیره‌شده در ساب اعمال می‌شود. موارد مخفی از ساب و تست حذف می‌شوند.
           </p>
         </div>
         <div className="config-order-hero-actions">
@@ -796,32 +901,24 @@ export default function ConfigOrderPage() {
           </button>
         </div>
       </header>
+      <QualityStats />
 
       <div className="config-order-meta">
         <span>
           <ListOrdered size={14} aria-hidden />
-          {toFaDigits(items.length)} اندپوینت یکتا
+          {toFaDigits(items.length - missingCount)} کانفیگ موجود
         </span>
         <span>
-          {totalSample > 0
-            ? `${toFaDigits(totalSample)} از نمونه پنل‌ها (نه تعداد پنل)`
-            : "نمونه خالی — اول «ساخت کانفیگ‌ها»"}
+          {toFaDigits(items.filter((item) => item.in_sample && !item.hidden).length)} قابل نمایش در ساب
         </span>
-        {hiddenCount > 0 ? (
-          <span className="warn">
-            {toFaDigits(hiddenCount)} مخفی از ساب
+        {hiddenCount > 0 && <span className="warn">{toFaDigits(hiddenCount)} مخفی</span>}
+        {missingCount > 0 && <span className="muted">{toFaDigits(missingCount)} ذخیره‌شده بدون لینک موجود</span>}
+        {data && (
+          <span>
+            پوشش {toFaDigits(data.inventory_panel_count ?? 0)} از {toFaDigits(data.active_panel_count ?? 0)} پنل فعال
           </span>
-        ) : null}
-        {totalSample > 0 && missingCount > 0 ? (
-          <span className="warn">
-            {toFaDigits(missingCount)} فعلاً در نمونه نیست
-          </span>
-        ) : null}
-        {totalSample <= 0 && items.length > 0 ? (
-          <span className="warn">
-            ترتیب ذخیره‌شده هست؛ لینک زندهٔ نمونه هنوز ساخته نشده
-          </span>
-        ) : null}
+        )}
+        <span className="muted">{toFaDigits(totalSample)} لینک نمونهٔ تست</span>
         {dirty ? <span className="dirty">تغییرات ذخیره‌نشده</span> : null}
       </div>
 
@@ -907,6 +1004,12 @@ export default function ConfigOrderPage() {
               </button>
             ))}
           </div>
+          <label className={`configs-switch${appTests ? " on" : ""}`}>
+            <span className="configs-switch-label">اثر تست اپ در ترتیب ساب</span>
+            <input type="checkbox" checked={appTests} disabled={setAppTests.isPending}
+              onChange={() => setAppTests.mutate(!appTests)} />
+            <span className="configs-switch-track" aria-hidden />
+          </label>
           <label
             className={`configs-switch config-order-manual-lock${
               setManualLock.isPending ? " busy" : ""
@@ -1067,7 +1170,7 @@ export default function ConfigOrderPage() {
                   }`}
                   title={
                     !it.in_sample
-                      ? "دیگر در نمونه نیست — در اپ/ساب نمی‌آید"
+                      ? "لینک زنده‌ای برای این ردیف ذخیره‌شده پیدا نشد"
                       : it.hidden
                         ? "مخفی از ساب — شماره‌ای در ساب ندارد"
                         : `شماره در ساب: #${toFaDigits(subN ?? 0)}`
@@ -1088,11 +1191,11 @@ export default function ConfigOrderPage() {
                       <span className="badge muted">{it.protocol}</span>
                     ) : null}
                     {!it.in_sample ? (
-                      <span className="badge warn">دیگر در نمونه نیست</span>
+                      <span className="badge warn">بدون لینک موجود</span>
                     ) : it.hidden ? (
                       <span className="badge warn">مخفی از ساب</span>
                     ) : (
-                      <span className="badge ok">در ساب</span>
+                      <span className="badge ok">قابل نمایش در ساب</span>
                     )}
                   </div>
                   {it.source_remark &&

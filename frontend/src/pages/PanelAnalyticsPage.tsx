@@ -107,12 +107,7 @@ type Overview = {
     current_total: number;
     online: number;
   }[];
-  global_hourly: {
-    hour_ts: number;
-    raw_bytes: number;
-    weighted_bytes?: number;
-    is_current?: boolean;
-  }[];
+  global_hourly: HourPoint[];
   hour_of_day: { bytes: number[]; peak_hour: number | null; peak_bytes: number };
   panels: PanelRow[];
   note?: string;
@@ -130,7 +125,7 @@ type AccountInterval = {
 type HourTotals = {
   start: string; end: string; complete: boolean; missing_remote?: number;
   remote: (number | null)[]; astra: (number | null)[]; counts: number[];
-  paired_remote: number | null; paired_astra: number | null; catchup: number | null; resets: number;
+  paired_remote: number | null; paired_astra: number | null; catchup: number | null; panel_catchup?: number | null; resets: number;
 };
 
 type AccountComparison = AccountInterval & {
@@ -156,7 +151,7 @@ function HourReport({ hours }: { hours: HourTotals[] }) {
   return <section className="meter-box">
     <h4>مصرف ثبت‌شده در هر بازه</h4>
     <div className="meter-scroll"><table>
-      <thead><tr><th>بازه</th><th>پاسارگاد</th><th>آسترا</th><th>اختلاف</th></tr></thead>
+      <thead><tr><th>بازه</th><th>پاسارگاد</th><th>آسترا</th><th>اختلاف حساب‌های مقایسه‌شده</th></tr></thead>
       <tbody>{hours.map(hour => {
         const remote = hour.paired_remote;
         const astra = hour.paired_astra;
@@ -168,8 +163,12 @@ function HourReport({ hours }: { hours: HourTotals[] }) {
             {missing > 0 && <small className="meter-warn">در بعضی برداشت‌ها تا {toFaDigits(missing)} حساب خوانده نشد</small>}
             {hour.resets > 0 && <small className="meter-warn">{toFaDigits(hour.resets)} مورد کاهش شمارنده کنار گذاشته شد</small>}
           </td>
-          <td>{remote == null ? "—" : formatTraffic(remote)}</td>
-          <td>{astra == null ? "—" : formatTraffic(astra)}</td>
+          <td>{remote == null ? "—" : formatTraffic(remote)}
+            {(hour.panel_catchup ?? 0) > 0 && <small>ثبت از بازه‌های قبلی {formatTraffic(hour.panel_catchup ?? 0)}</small>}
+          </td>
+          <td>{astra == null ? "—" : formatTraffic(astra)}
+            {(hour.catchup ?? 0) > 0 && <small>ثبت از بازه‌های قبلی {formatTraffic(hour.catchup ?? 0)}</small>}
+          </td>
           <td>{remote == null || astra == null ? "—" : gapText(remote - astra)}</td>
         </tr>;
       })}</tbody>
@@ -305,10 +304,15 @@ type HourPoint = {
   raw_bytes: number;
   weighted_bytes?: number;
   is_current?: boolean;
+  registration_excess?: { panel_id: number; name: string; raw_bytes: number }[];
 };
 
+function registrationExcess(p: HourPoint): number {
+  return (p.registration_excess ?? []).reduce((sum, row) => sum + row.raw_bytes, 0);
+}
+
 function hourValue(p: HourPoint, mode: "weighted" | "raw"): number {
-  if (mode === "raw") return Number(p.raw_bytes || 0);
+  if (mode === "raw") return Math.max(0, Number(p.raw_bytes || 0) - registrationExcess(p));
   const w = Number(p.weighted_bytes ?? 0);
   return p.weighted_bytes != null ? w : Number(p.raw_bytes || 0);
 }
@@ -346,6 +350,7 @@ function HourlyUsageChart({
   const max = Math.max(1, ...vals);
   const total = vals.reduce((s, v) => s + v, 0);
   const totalRaw = series.reduce((s, p) => s + Number(p.raw_bytes || 0), 0);
+  const excessTotal = series.reduce((s, p) => s + registrationExcess(p), 0);
   const peakIdx = vals.reduce(
     (best, v, i, arr) => (v > arr[best] ? i : best),
     0
@@ -385,8 +390,9 @@ function HourlyUsageChart({
       {mode === "weighted" && <small className="muted">برای ساعت‌های قدیمی فاقد ثبت ضریب، مقدار با ضریب برآوردی است.</small>}
       <div className="pan-chart-meta">
         <div>
-          <span>جمع {toFaDigits(series.length)} ساعت · {mode === "weighted" ? "با ضریب" : "خام"}</span>
+          <span>جمع {toFaDigits(series.length)} ساعت · {mode === "weighted" ? "با ضریب" : excessTotal > 0 ? "خام پس از تطبیق" : "خام"}</span>
           <b>{formatTraffic(total)}</b>
+          {excessTotal > 0 && <small>{mode === "raw" ? "جداشده در تطبیق" : "اختلاف در ثبت خام"} {formatTraffic(excessTotal)}</small>}
           {mode === "weighted" &&
           totalRaw > 0 &&
           Math.abs(totalRaw - total) > 1 ? (
@@ -423,6 +429,12 @@ function HourlyUsageChart({
               {hourLabelLocal(tip.hour_ts)}
             </b>
             <span>{tip?.observed === false ? "بدون داده" : formatTraffic(tipVal)}</span>
+            {registrationExcess(tip) > 0 && (
+              <small>
+                ثبت خام آسترا {formatTraffic(tip.raw_bytes)} · اختلاف با شمارندهٔ پنل‌ها {formatTraffic(registrationExcess(tip))}
+                {tip.registration_excess?.map((row) => ` · ${row.name} ${formatTraffic(row.raw_bytes)}`).join("")}
+              </small>
+            )}
             {mode === "weighted" &&
             Number(tip.raw_bytes || 0) > 0 &&
             Math.abs(Number(tip.raw_bytes || 0) - tipVal) > 1 ? (
@@ -468,7 +480,7 @@ function HourlyUsageChart({
                 onMouseLeave={() => setHover(null)}
                 onFocus={() => setHover(i)}
                 onBlur={() => setHover(null)}
-                title={`${hourLabelLocal(p.hour_ts)} — ${p.observed === false ? "بدون داده" : formatTraffic(v)}`}
+                title={`${hourLabelLocal(p.hour_ts)} — ${p.observed === false ? "بدون داده" : formatTraffic(v)}${registrationExcess(p) ? ` · اختلاف ثبت ${formatTraffic(registrationExcess(p))}` : ""}`}
               >
                 <i className={p.observed === false ? "meter-missing" : undefined} />
                 {showLabel ? (
@@ -899,7 +911,7 @@ export default function PanelAnalyticsPage() {
             <div className="an-block-head">
               <h3>مصرف کل پنل‌ها — ۲۴ ساعت</h3>
               <span className="muted">
-                بر اساس زمان ثبت در آسترا · به‌روز خودکار هر ۳ دقیقه
+                ثبت آسترا و تطبیق مصرف خام با شمارندهٔ پنل · به‌روز خودکار هر ۳ دقیقه
                 {data?.generated_at
                   ? ` · ${new Date(data.generated_at).toLocaleTimeString("fa-IR")}`
                   : ""}

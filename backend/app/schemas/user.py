@@ -139,12 +139,25 @@ class UserResponse(ORMModel):
     data_limit_reset_strategy: str = "no_reset"
     note: str | None = None
     created_at: datetime | None = None
+    activated_at: datetime | None = None
     links: list[str] = Field(default_factory=list)
     subscription_url: str = ""
     proxies: dict[str, Any] = Field(default_factory=dict)
     group_ids: list[int] = Field(default_factory=list)
     source_category_id: int | None = None
     panel_accounts: list[PanelAccountOut] = Field(default_factory=list)
+
+
+class CreatedUsersCounts(BaseModel):
+    today: int = 0
+    week: int = 0
+    month: int = 0
+    year: int = 0
+
+
+class UserExpiryCounts(BaseModel):
+    future: dict[int, int] = Field(default_factory=dict)
+    past: dict[int, int] = Field(default_factory=dict)
 
 
 class UsersListCounts(BaseModel):
@@ -154,7 +167,10 @@ class UsersListCounts(BaseModel):
     active: int = 0
     error: int = 0
     expired: int = 0
+    expiring_soon: int = 0
+    expiry_windows: UserExpiryCounts = Field(default_factory=UserExpiryCounts)
     limited: int = 0
+    created: CreatedUsersCounts = Field(default_factory=CreatedUsersCounts)
 
 
 class UsersListResponse(BaseModel):

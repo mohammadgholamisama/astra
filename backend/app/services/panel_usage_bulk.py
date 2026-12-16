@@ -444,6 +444,7 @@ async def apply_usage_map_to_panel(
     allow_shrink: bool = False,
     live_read: bool = False,
     live_names: set[str] | None = None,
+    sample_times: dict[str, int] | None = None,
 ) -> set[int]:
     """High-water delta apply + period-locked user increment. Returns dirty ids.
 
@@ -481,8 +482,9 @@ async def apply_usage_map_to_panel(
             PanelAccountStatus.pending,
         )
     )
-    user_ok = User.status.in_(
-        (UserStatus.active, UserStatus.on_hold, UserStatus.limited)
+    user_ok = (
+        User.status.in_((UserStatus.active, UserStatus.on_hold, UserStatus.limited))
+        & or_(User.expire.is_(None), User.expire <= 0, User.expire > int(time.time()))
     )
     # Always case-insensitive — worker cache sync lowercases remotes; PG IN is
     # case-sensitive and previously dropped mixed-case panel_accounts so meters
@@ -501,6 +503,13 @@ async def apply_usage_map_to_panel(
         )
         for off in range(0, len(keys), chunk_sz):
             chunk = keys[off : off + chunk_sz]
+            identity = or_(
+                func.lower(PanelAccount.remote_username).in_(chunk),
+                func.lower(User.username).in_(chunk),
+            )
+            numeric_ids = [name for name in chunk if name.isascii() and name.isdecimal()]
+            if numeric_ids:
+                identity = or_(identity, PanelAccount.remote_id.in_(numeric_ids))
             result = await db.execute(
                 select(PanelAccount, User.username)
                 .join(User, User.id == PanelAccount.user_id)
@@ -508,10 +517,7 @@ async def apply_usage_map_to_panel(
                     PanelAccount.panel_id == int(panel_id),
                     status_ok,
                     user_ok,
-                    or_(
-                        func.lower(PanelAccount.remote_username).in_(chunk),
-                        func.lower(User.username).in_(chunk),
-                    ),
+                    identity,
                 )
             )
             rows.extend(result.all())
@@ -589,29 +595,28 @@ async def apply_usage_map_to_panel(
     now = datetime.now(timezone.utc)
     dirty: set[int] = set()
     user_weighted: dict[int, int] = {}
-    # (account_id, new_used, last_remote_raw)
-    bulk_rows: list[tuple[int, int, int]] = []
+    bulk_rows: list[tuple[int, int, int, int]] = []
     # Matched but unchanged — still stamp last_sync_at for fleet freshness.
-    sync_touch_ids: list[int] = []
+    sync_touches: dict[int, int] = {}
     matched = 0
     seen_acc: set[int] = set()
 
-    # Index siblings sharing the same remote on this panel so one meter
-    # updates every group row (weighted path dedupes; freshness needs all).
+    from app.services.orchestrator import remote_belongs_to_astra_user
+
+    # A stale foreign mapping must not block a verified owner of the meter.
     siblings_by_remote: dict[str, list[PanelAccount]] = {}
     astra_by_acc: dict[int, str] = {}
-    users_by_remote: dict[str, set[int]] = {}
+    owners_by_remote: dict[str, set[int]] = {}
     for acc, uname in rows:
-        astra_by_acc[int(acc.id)] = str(uname or "")
+        name = str(uname or "")
+        astra_by_acc[int(acc.id)] = name
         rem = (acc.remote_username or "").strip().lower()
         if rem:
             siblings_by_remote.setdefault(rem, []).append(acc)
-            users_by_remote.setdefault(rem, set()).add(int(acc.user_id))
+            if remote_belongs_to_astra_user(name, rem):
+                owners_by_remote.setdefault(rem, set()).add(int(acc.user_id))
 
-    from app.services.orchestrator import remote_belongs_to_astra_user
-
-    # Distinct Astra users sharing one remote — classic ``sus`` contamination.
-    SHARED_OWNER_MIN = 3
+    meter_keys = {name.lower() for name in usage_exact}
 
     for i, (name, got_raw) in enumerate(usage_exact.items()):
         acc = lookup.get(name.lower()) or lookup.get(name)
@@ -620,7 +625,7 @@ async def apply_usage_map_to_panel(
         aid = int(acc.id)
         rem_exact = (acc.remote_username or "").strip().lower()
         is_exact = bool(rem_exact) and name.strip().lower() == rem_exact
-        if aid in seen_acc and not is_exact:
+        if not is_exact and (aid in seen_acc or rem_exact in meter_keys):
             # A numeric-id or alias key must not raise this meter above the
             # remote's own username counter (that froze fake tens of GB).
             continue
@@ -629,9 +634,9 @@ async def apply_usage_map_to_panel(
         for sib in siblings_by_remote.get(rem_key, []):
             if int(sib.id) != aid:
                 targets.append(sib)
+        sampled = (sample_times or {}).get(name.lower(), 0) if sample_times is not None else int(now.timestamp())
         got = int(got_raw)
-        distinct_owners = len(users_by_remote.get(rem_key, set()) or {int(acc.user_id)})
-        shared_hot = distinct_owners >= SHARED_OWNER_MIN
+        shared_hot = len(owners_by_remote.get(rem_key, ())) > 1
         for ti, tgt in enumerate(targets):
             tid = int(tgt.id)
             if tid in seen_acc and tid != aid and not is_exact:
@@ -649,9 +654,11 @@ async def apply_usage_map_to_panel(
             # Foreign remotes never charge this user. Multi-owner remotes also
             # refused — one shared meter must not bill every co-mapped Astra user.
             if not belongs or shared_hot:
-                sync_touch_ids.append(tid)
                 continue
             c = _norm_coeff(getattr(tgt, "applied_coefficient", None) or 1.0)
+            old_sync = tgt.last_sync_at
+            if sampled and old_sync is not None and sampled < int(old_sync.timestamp()):
+                continue
             before_used = int(tgt.used_traffic or 0)
             before_last = getattr(tgt, "last_remote_raw", None)
             # Sibling rows share one remote counter — sync their raw watermark,
@@ -676,10 +683,12 @@ async def apply_usage_map_to_panel(
                         tid,
                         int(tgt.used_traffic or 0),
                         int(tgt.last_remote_raw or 0),
+                        sampled,
                     )
                 )
             else:
-                sync_touch_ids.append(tid)
+                if sampled and got == before_used and before_last == got:
+                    sync_touches[tid] = sampled
         if i and i % 500 == 0:
             await asyncio.sleep(0)
 
@@ -689,8 +698,8 @@ async def apply_usage_map_to_panel(
         for off in range(0, len(bulk_rows), 800):
             chunk = bulk_rows[off : off + 800]
             values_sql = ", ".join(
-                f"({aid}::int, {used}::bigint, {last}::bigint)"
-                for aid, used, last in chunk
+                f"({aid}::int, {used}::bigint, {last}::bigint, {sample}::bigint)"
+                for aid, used, last, sample in chunk
             )
             await db.execute(
                 text(
@@ -703,7 +712,8 @@ async def apply_usage_map_to_panel(
                             ELSE pa.error_message
                         END,
                         last_remote_raw = GREATEST(pa.last_remote_raw, v.last),
-                        last_sync_at = :now,
+                        last_sync_at = CASE WHEN v.sample > 0 THEN
+                            GREATEST(pa.last_sync_at, to_timestamp(v.sample)) ELSE pa.last_sync_at END,
                         status = CASE
                             -- Keep ASTRA_QUOTA_FROZEN sticky (do not revive error
                             -- rows that are mid-kill); only promote pending→active.
@@ -712,29 +722,29 @@ async def apply_usage_map_to_panel(
                             WHEN pa.status = 'pending' AND v.used > 0 THEN 'active'
                             ELSE pa.status
                         END
-                    FROM (VALUES {values_sql}) AS v(id, used, last)
+                    FROM (VALUES {values_sql}) AS v(id, used, last, sample)
                     WHERE pa.id = v.id
                     """
                 ),
-                {"now": now, "frozen": QUOTA_FROZEN_MARK},
+                {"frozen": QUOTA_FROZEN_MARK},
             )
 
-    if sync_touch_ids:
+    if sync_touches:
         from sqlalchemy import text
 
-        uniq_touch = sorted({int(x) for x in sync_touch_ids})
+        uniq_touch = sorted(sync_touches.items())
         for off in range(0, len(uniq_touch), 900):
             chunk = uniq_touch[off : off + 900]
-            ids_sql = ", ".join(str(i) for i in chunk)
+            values_sql = ", ".join(f"({aid}::int, {sample}::bigint)" for aid, sample in chunk)
             await db.execute(
                 text(
                     f"""
-                    UPDATE panel_accounts
-                    SET last_sync_at = :now
-                    WHERE id IN ({ids_sql})
+                    UPDATE panel_accounts AS pa
+                    SET last_sync_at = GREATEST(pa.last_sync_at, to_timestamp(v.sample))
+                    FROM (VALUES {values_sql}) AS v(id, sample)
+                    WHERE pa.id = v.id
                     """
                 ),
-                {"now": now},
             )
 
     # Absolute account meters already snapped. Do NOT delta-bump
@@ -1378,6 +1388,7 @@ async def find_lagging_usage_user_ids(*, limit: int = 800) -> list[int]:
                     JOIN panel_accounts pa ON pa.user_id = u.id
                       AND pa.status IN ('active', 'error', 'pending')
                     WHERE u.status IN ('active', 'on_hold', 'limited')
+                      AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now)
                     GROUP BY u.id, u.used_traffic
                     HAVING (
                         coalesce(
@@ -1405,7 +1416,7 @@ async def find_lagging_usage_user_ids(*, limit: int = 800) -> list[int]:
                     LIMIT :lim
                     """
                 ),
-                {"lim": lim},
+                {"lim": lim, "now": int(time.time())},
             )
         ).all()
     return [int(r[0]) for r in rows]
@@ -1435,6 +1446,7 @@ async def find_stale_sync_user_ids(
                     JOIN panel_accounts pa ON pa.user_id = u.id
                       AND pa.status IN ('active', 'error')
                     WHERE u.status IN ('active', 'on_hold', 'limited')
+                      AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now)
                     GROUP BY u.id
                     HAVING
                       min(pa.last_sync_at) IS NULL
@@ -1444,7 +1456,7 @@ async def find_stale_sync_user_ids(
                     LIMIT :lim
                     """
                 ),
-                {"age": age, "lim": lim},
+                {"age": age, "lim": lim, "now": int(time.time())},
             )
         ).all()
         await db.rollback()

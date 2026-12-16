@@ -133,6 +133,7 @@ class WorkerUsageMeter(BaseModel):
 
 class WorkerUsageReport(BaseModel):
     panel_id: int
+    sampled_at: int | None = None
     meters: list[WorkerUsageMeter] = Field(default_factory=list)
     listed: int = 0
     worker_id: int | None = None

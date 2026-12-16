@@ -12,6 +12,7 @@ _BROWSER_UA = re.compile(
 )
 
 _CLIENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("v2Plus", re.compile(r"\bv2plus(?:/|\b)", re.I)),
     ("v2rayNG", re.compile(r"v2rayng", re.I)),
     ("v2rayN", re.compile(r"v2rayn(?!g)", re.I)),
     ("Streisand", re.compile(r"streisand", re.I)),
@@ -487,13 +488,20 @@ def parse_client_device(
     model = parse_device_model(ua, hints)
     os_name = parse_client_os(ua, hints)
     app = parse_client_app(ua, hints)
-    browser = parse_browser_name(ua, hints)
+    client_headers = {key.lower(): value for key, value in (headers or {}).items()}
+    if (re.fullmatch(r"v2plus(?:/[0-9]+(?:\.[0-9]+)*)?", client_headers.get("x-v2plus-client", ""), re.I)
+            or client_headers.get("x-v2plus-quality") == "3"):
+        app = "v2Plus"
+    if app == "v2Plus":
+        if not os_name.startswith("Android"):
+            brand, model, os_name = "Android", None, "Android"
+    browser = None if app == "v2Plus" else parse_browser_name(ua, hints)
     channel = detect_client_channel(ua, app)
     label = device_label(brand=brand, model=model, os_name=os_name)
 
     mobile = hints.get("mobile", "")
     low = ua.lower()
-    if mobile == "?1":
+    if app == "v2Plus" or mobile == "?1":
         form = "phone"
     elif mobile == "?0":
         form = "desktop"

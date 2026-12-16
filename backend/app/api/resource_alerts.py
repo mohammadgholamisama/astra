@@ -241,6 +241,16 @@ async def report(kind: Kind, body: Settings):
     return await collect_and_send(cfg, kind)
 
 
+@router.post("/sample")
+async def sample_all_resources():
+    cfg = await read(CONFIG)
+    groups = await asyncio.gather(*(collect(kind) for kind in cfg.get("kinds", LABELS)))
+    rows = [row for group in groups for row in group]
+    for row in rows:
+        row["metrics"] = {"cpu": {}, "ram": {}}
+    return rows
+
+
 @router.post("/sample/{kind}/{item_id}")
 async def sample_resource(kind: Kind, item_id: int):
     rows = await collect(kind, item_id=item_id)

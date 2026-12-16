@@ -38,8 +38,11 @@ class ConfigOrderWorkspaceOut(BaseModel):
     sample_ready: bool = False
     total_sample_links: int = 0
     ordered_count: int = 0
+    active_panel_count: int = 0
+    inventory_panel_count: int = 0
     # True = ignore app ping-rank; keep admin drag order on every sub
     manual_lock: bool = False
+    app_tests_enabled: bool = True
 
 
 class ConfigOrderManualLockBody(BaseModel):

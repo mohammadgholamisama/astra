@@ -105,6 +105,54 @@ async def summary(db, panel):
                 stale=(datetime.now(timezone.utc)-row["sampled_at"]).total_seconds() > 300)
 
 
+async def hourly_registration_excess(db, start: int, end: int) -> dict:
+    """Find recorded bytes that exceed even a wider upstream interval.
+
+    Only compare a closed hour bracketed by continuous observations of the
+    same administrator counter. Small reporting lags remain in the chart.
+    """
+    if db.get_bind().dialect.name != "postgresql":
+        return {}
+    rows = (await db.execute(text("""
+        SELECT b.panel_id, p.name, b.hour_ts, b.raw_bytes - (r.lifetime-l.lifetime) AS excess
+        FROM panel_usage_hour_buckets b JOIN panels p ON p.id=b.panel_id
+        JOIN LATERAL (
+            SELECT sampled_at, identity_key, lifetime
+            FROM astra_admin_samples WHERE panel_id=b.panel_id
+              AND sampled_at BETWEEN to_timestamp(b.hour_ts-180) AND to_timestamp(b.hour_ts)
+            ORDER BY sampled_at DESC LIMIT 1
+        ) l ON true
+        JOIN LATERAL (
+            SELECT sampled_at, identity_key, lifetime
+            FROM astra_admin_samples WHERE panel_id=b.panel_id
+              AND sampled_at BETWEEN to_timestamp(b.hour_ts+3600) AND to_timestamp(b.hour_ts+3780)
+            ORDER BY sampled_at LIMIT 1
+        ) r ON r.identity_key=l.identity_key AND r.lifetime>=l.lifetime
+        WHERE b.hour_ts>=:start AND b.hour_ts<:end
+          AND b.raw_bytes >= 10737418240 + (r.lifetime-l.lifetime)
+          AND b.raw_bytes/2 > r.lifetime-l.lifetime
+          AND NOT EXISTS (
+              SELECT 1 FROM (
+                  SELECT identity_key, lifetime, sampled_at,
+                         lag(lifetime) OVER w AS prior_lifetime,
+                         lag(sampled_at) OVER w AS prior_sample
+                  FROM astra_admin_samples WHERE panel_id=b.panel_id
+                    AND sampled_at BETWEEN l.sampled_at AND r.sampled_at
+                  WINDOW w AS (ORDER BY sampled_at)
+              ) samples
+              WHERE identity_key<>l.identity_key OR lifetime<prior_lifetime
+                 OR sampled_at-prior_sample > interval '6 minutes'
+          )
+        ORDER BY b.hour_ts, excess DESC, b.panel_id
+    """), {"start": start, "end": end})).all()
+    by_hour = {}
+    for pid, name, hour, excess in rows:
+        by_hour.setdefault(int(hour), []).append({
+            "panel_id": int(pid), "name": name, "raw_bytes": int(excess),
+        })
+    return by_hour
+
+
 async def detail(db, panel):
     if panel.type != PanelType.pasarguard or db.get_bind().dialect.name != "postgresql":
         return None

@@ -51,7 +51,7 @@ const navSections: NavSection[] = [
     links: [
       { to: "/", label: "داشبورد", end: true, icon: LayoutDashboard },
       { to: "/panels", label: "پنل‌ها", icon: Server },
-      { to: "/groups", label: "گروه‌ها", icon: Layers },
+      { to: "/groups", label: "دسته‌بندی‌ها", icon: Layers },
       { to: "/users", label: "کاربران", icon: Users },
       { to: "/analytics", label: "آمار کاربران", icon: Activity },
       { to: "/panel-analytics", label: "آمار پنل‌ها", icon: Server },

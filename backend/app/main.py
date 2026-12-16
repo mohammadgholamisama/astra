@@ -1242,19 +1242,13 @@ async def lifespan(_app: FastAPI):
             )
         await db.rollback()
 
-    from app.services.config_hides import clear_stale_ping_auto_hides_once
-    from app.services.config_orders import (
-        relayout_order_slots_once,
-        seed_order_kind_from_folders_once,
-    )
+    from app.services.config_orders import seed_order_kind_from_folders_once
 
     async def _bg_order_kind_boot() -> None:
         try:
             await asyncio.sleep(15)
             async with AsyncSessionLocal() as s:
-                await clear_stale_ping_auto_hides_once(s)
                 await seed_order_kind_from_folders_once(s)
-                await relayout_order_slots_once(s)
         except Exception:  # noqa: BLE001
             logging.getLogger("astra").exception("order_kind boot task failed")
 

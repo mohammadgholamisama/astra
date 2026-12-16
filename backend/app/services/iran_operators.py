@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from pathlib import Path
 
 OPERATOR_LABELS = {
     "irancell": "ایرانسل",
@@ -137,12 +138,36 @@ _NETS: list[tuple[str, list[ipaddress.IPv4Network]]] = [
 ]
 
 
+def _tci_routes():
+    path = Path(__file__).resolve().parents[3] / "deploy" / "tci-as58224.cidrs"
+    if not path.is_file():
+        return ()
+    return tuple(
+        ipaddress.ip_network(line) for line in path.read_text().splitlines()
+        if line and not line.startswith("#")
+    )
+
+
+_TCI_ORIGIN = _tci_routes()
+
+
+def is_tci_origin(ip: str | None) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip or "")
+    except ValueError:
+        return False
+    return any(addr in prefix for prefix in _TCI_ORIGIN)
+
+
+
 def classify_operator(ip: str | None) -> str:
     """Return irancell|mci|rightel|shatel|tci|other."""
     raw = (ip or "").strip().split(",")[0].strip()
     if not raw or raw in ("unknown", "127.0.0.1", "::1"):
         return "other"
-    # IPv6: no reliable public prefix map here — keep other (UI labels IPv6)
+    if is_tci_origin(raw):
+        return "tci"
+    # Other operators use the built-in IPv4 ranges.
     if ":" in raw:
         return "other"
     if not re.match(r"^\d{1,3}(\.\d{1,3}){3}$", raw):

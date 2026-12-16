@@ -135,6 +135,7 @@ panel_locations() {
 
     # Multi-device ping hub (Go) — only panel host; does not touch /api Astra routes
     location /ping-api/ {
+        include /opt/astra/deploy/astra-ping-cloudflare.conf;
         proxy_pass http://127.0.0.1:18080/;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -954,7 +955,11 @@ cmd_apply_update() {
       visudo -cf /etc/sudoers.d/astra >/dev/null || die "invalid sudoers"
     fi
   fi
+  local api_unit_changed=0
   if [[ -f "${ASTRA_ROOT}/deploy/astra.service" ]]; then
+    if ! cmp -s "${ASTRA_ROOT}/deploy/astra.service" /etc/systemd/system/astra.service; then
+      api_unit_changed=1
+    fi
     install -m 644 "${ASTRA_ROOT}/deploy/astra.service" /etc/systemd/system/astra.service
   fi
   # Keep SSH usable — multi-worker API may use a few cores, never the whole box
@@ -1005,7 +1010,13 @@ EOF
     echo "astra-helper: installing / refreshing astra-ping-hub…"
     bash "${ASTRA_ROOT}/deploy/ping-hub-install.sh" || echo "astra-helper: WARNING — ping-hub install failed (panel still up)" >&2
   fi
-  cmd_restart_astra
+  if [[ "$api_unit_changed" == 0 ]] && systemctl is-active --quiet astra &&
+     [[ -f "${ASTRA_ROOT}/deploy/astra-reload.py" ]]; then
+    # Leave existing workers up if a new worker fails to become ready.
+    systemctl reload astra || die "rolling API reload failed; see journalctl -u astra"
+  else
+    cmd_restart_astra
+  fi
 
   # Push matching Worker agent (create/usage/delete offload) — hot self-update, no SSH.
   echo "astra-helper: syncing Astra Workers…"

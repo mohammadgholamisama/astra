@@ -60,6 +60,7 @@ class User(Base):
     expire: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # Seconds of validity after first use. Used while status=on_hold (expire=0).
     on_hold_expire_duration: Mapped[int] = mapped_column(Integer, default=0)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When False, subscription omits settings «تبلیغ اول» (promo_config_text).
     # Default True — existing users keep the first promo unless opted out at create.
     include_promo_first: Mapped[bool] = mapped_column(

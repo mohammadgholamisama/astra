@@ -82,6 +82,7 @@ async def enqueue_usage_report(
     allow_shrink: bool = False,
     full_sync: bool = False,
     mode: str | None = None,
+    sampled_at: int | None = None,
 ) -> dict[str, Any]:
     """Merge meters into per-panel pending map (O(1) accept, deferred apply)."""
     await ensure_usage_report_worker()
@@ -90,17 +91,7 @@ async def enqueue_usage_report(
         row = _REPORT_PENDING.get(pid)
         if row is None:
             if len(_REPORT_PENDING) >= 120:
-                # Drop an arbitrary oldest non-priority panel to keep master responsive.
-                drop_pid = next(
-                    (
-                        p
-                        for p, r in _REPORT_PENDING.items()
-                        if not r.get("priority")
-                    ),
-                    next(iter(_REPORT_PENDING)),
-                )
-                _REPORT_PENDING.pop(drop_pid, None)
-                _REPORT_STATS["dropped"] += 1
+                return {"queued": False, "overloaded": True}
             row = {
                 "worker_id": int(worker_id),
                 "usage_map": {},
@@ -115,6 +106,7 @@ async def enqueue_usage_report(
         else:
             _REPORT_STATS["merged"] += 1
         umap: dict[str, int] = row["usage_map"]
+        sample_times = row.setdefault("sample_times", {})
         live_names = row.setdefault("live_names", set())
         # Agents report dt_ms=0 for cache replays and a measured duration for
         # a fresh remote scan. Fresh bulk readings are authoritative too.
@@ -126,14 +118,16 @@ async def enqueue_usage_report(
             name = str(k).strip().lower()
             if not name:
                 continue
-            if not live_probe and name in live_names:
+            if (not live_probe and name in live_names) or (sampled_at and sample_times.get(name, 0) > sampled_at):
                 continue
             nv = max(0, int(v or 0))
             # Last write wins so remote resets reach high-water apply intact.
             umap[name] = nv
             if live_probe:
+                sample_times[name] = int(time.time()) if sampled_at is None else sampled_at
                 live_names.add(name)
             else:
+                sample_times.pop(name, None)
                 live_names.discard(name)
         row["allow_shrink"] = shrink
         row["worker_id"] = int(worker_id)
@@ -180,6 +174,7 @@ async def _usage_report_consumer() -> None:
                 "worker_id": int(row["worker_id"]),
                 "usage_map": row.get("usage_map") or {},
                 "live_names": row.get("live_names") or set(),
+                "sample_times": row.get("sample_times") or {},
                 "listed": int(row.get("listed") or 0),
                 "allow_shrink": bool(row.get("allow_shrink")),
                 "full_sync": bool(row.get("full_sync")),
@@ -205,7 +200,7 @@ async def _usage_report_consumer() -> None:
                             pid, job["worker_id"], job["usage_map"],
                             allow_shrink=job["allow_shrink"], full_sync=job["full_sync"],
                             mode=job["mode"], priority=job["priority"],
-                            live_names=job["live_names"], retries=job["retries"] + 1,
+                            live_names=job["live_names"], sample_times=job["sample_times"], retries=job["retries"] + 1,
                         )
                     await asyncio.sleep(.8)
             # Let API / create breathe between heavy applies.
@@ -267,6 +262,7 @@ def _requeue_usage_job(
     priority: bool = False,
     live_names: set[str] | None = None,
     retries: int = 0,
+    sample_times: dict[str, int] | None = None,
 ) -> None:
     """Merge meters back into the pending coalesce map."""
     # Called under/without lock — take the async lock at call sites when needed.
@@ -280,6 +276,7 @@ def _requeue_usage_job(
         "enqueued_at": time.monotonic(),
     }
     umap: dict[str, int] = row["usage_map"]
+    times = row.setdefault("sample_times", {})
     confirmed = row.setdefault("live_names", set())
     shrink = bool(row.get("allow_shrink")) or bool(allow_shrink)
     for k, v in usage_map.items():
@@ -291,6 +288,8 @@ def _requeue_usage_job(
             continue
         umap[name] = nv
         if is_live:
+            if sample_times and name in sample_times:
+                times[name] = sample_times[name]
             confirmed.add(name)
     row["usage_map"] = umap
     row["worker_id"] = wid
@@ -304,8 +303,61 @@ def _requeue_usage_job(
     _REPORT_PENDING[pid] = row
 
 
+async def _refresh_report_user_totals(db: AsyncSession, user_ids: set[int]):
+    """Recompute changed users from stored account meters in bounded batches."""
+    from sqlalchemy import or_
+    from sqlalchemy.orm import load_only
+
+    from app.models.user import PanelAccount, User, UserStatus
+    from app.services.orchestrator import (
+        _assign_user_used_traffic,
+        _weighted_total_from_stored,
+        remote_belongs_to_astra_user,
+    )
+
+    await db.flush()
+    ids = sorted(user_ids)
+    now = int(time.time())
+    refreshed = []
+    for off in range(0, len(ids), 400):
+        users = (await db.scalars(
+            select(User)
+            .where(
+                User.id.in_(ids[off : off + 400]),
+                User.status.in_((UserStatus.active, UserStatus.on_hold, UserStatus.limited)),
+                or_(User.expire.is_(None), User.expire <= 0, User.expire > now),
+            )
+            .order_by(User.id)
+            .with_for_update()
+        )).all()
+        if not users:
+            continue
+        by_user = {user.id: [] for user in users}
+        accounts = await db.scalars(
+            select(PanelAccount)
+            .where(PanelAccount.user_id.in_(by_user))
+            .options(load_only(
+                PanelAccount.user_id, PanelAccount.panel_id, PanelAccount.status,
+                PanelAccount.remote_username, PanelAccount.remote_id,
+                PanelAccount.used_traffic, PanelAccount.applied_coefficient,
+                PanelAccount.coeff_anchor_raw, PanelAccount.coeff_anchor_weighted,
+            ))
+        )
+        for account in accounts:
+            by_user[account.user_id].append(account)
+        for user in users:
+            owned = [
+                account for account in by_user[user.id]
+                if not (account.remote_username or "").strip()
+                or remote_belongs_to_astra_user(user.username, account.remote_username)
+            ]
+            _assign_user_used_traffic(user, _weighted_total_from_stored(owned))
+            refreshed.append(user)
+    return refreshed
+
+
 async def _apply_usage_report_job(job: dict[str, Any]) -> None:
-    from app.core.database import AsyncSessionLocal, _IS_SQLITE
+    from app.core.database import AsyncSessionLocal
     from app.services.panel_usage_bulk import apply_usage_map_to_panel
 
     pid = int(job["panel_id"])
@@ -333,6 +385,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 mode=mode or None,
                 priority=priority,
                 live_names=live_names,
+                sample_times=job.get("sample_times"),
                 retries=int(job.get("retries") or 0),
             )
         await asyncio.sleep(1.0)
@@ -351,6 +404,7 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 mode=mode or None,
                 priority=priority,
                 live_names=live_names,
+                sample_times=job.get("sample_times"),
                 retries=int(job.get("retries") or 0),
             )
         await asyncio.sleep(0.8)
@@ -374,73 +428,44 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 usage_map,
                 allow_shrink=allow_shrink,
                 live_names=live_names,
+                sample_times=job.get("sample_times"),
             )
-            # apply_usage_map_to_panel timestamps only meters in this report.
-            # Instant quota flip for users whose weighted total just crossed limit.
-            if dirty:
-                from app.models.user import (
-                    PanelAccount as PA,
-                    PanelAccountStatus,
-                    User,
-                    UserStatus,
-                )
-                from app.services.quota import is_quota_exhausted
-
-                # apply_usage_map bumps users.used_traffic via raw SQL — expire
-                # the identity map so this SELECT sees the post-delta totals
-                # (stale ORM values were skipping exhausted flips).
-                db.expire_all()
-                urows = (
-                    await db.execute(
-                        select(
-                            User.id,
-                            User.used_traffic,
-                            User.data_limit,
-                            User.status,
-                        ).where(User.id.in_(list(dirty)))
-                    )
-                ).all()
-                for uid, used, lim, st in urows:
-                    used_i = int(used or 0)
-                    lim_i = int(lim or 0)
-                    if st == UserStatus.active and is_quota_exhausted(used_i, lim_i):
-                        user_obj = await db.get(User, int(uid))
-                        if user_obj is not None and user_obj.status == UserStatus.active:
-                            user_obj.status = UserStatus.limited
-                            # Drop share links immediately so /sub cannot keep
-                            # serving cached configs while KILL is in flight.
-                            try:
-                                await db.execute(
-                                    update(PA)
-                                    .where(PA.user_id == int(uid))
-                                    .where(PA.status != PanelAccountStatus.deleted)
-                                    .values(links=[], links_by_group=None)
-                                )
-                            except Exception:  # noqa: BLE001
-                                pass
-                            exhausted.append(int(uid))
-                    elif (
-                        st == UserStatus.active
-                        and lim_i > 0
-                        and used_i >= int(0.85 * lim_i)
-                    ):
-                        near_limit_uids.append(int(uid))
-                        # ≥90% → push split/shrunk remote ceilings before overshoot.
-                        if used_i >= int(0.90 * lim_i):
-                            tighten_uids.append(int(uid))
-            worker = (
-                await db.execute(select(WorkerNode).where(WorkerNode.id == wid))
-            ).scalar_one_or_none()
-            if worker is not None:
-                worker.last_seen_at = datetime.now(timezone.utc)
-                worker.status = "online"
-                worker.last_error = None
             await db.commit()
             job["committed"] = True
-        if dirty and _IS_SQLITE:
-            async with _REPORT_DIRTY_LOCK:
-                _REPORT_DIRTY.update(int(x) for x in dirty)
-            _dirty_recount_wake().set()
+        if dirty:
+            try:
+                # The meter transaction releases account locks before totals
+                # lock user rows, avoiding a lock-order cycle with quota edits.
+                async with AsyncSessionLocal() as db:
+                    from app.models.user import UserStatus
+                    from app.services.quota import is_quota_exhausted
+
+                    for user in await _refresh_report_user_totals(db, dirty):
+                        if user.status != UserStatus.active:
+                            continue
+                        uid, used, limit = int(user.id), int(user.used_traffic or 0), int(user.data_limit or 0)
+                        if is_quota_exhausted(used, limit):
+                            user.status = UserStatus.limited
+                            exhausted.append(uid)
+                        elif limit > 0 and used * 100 >= 85 * limit:
+                            near_limit_uids.append(uid)
+                            if used * 100 >= 90 * limit:
+                                tighten_uids.append(uid)
+                    await db.commit()
+            except Exception:
+                exhausted.clear()
+                near_limit_uids.clear()
+                tighten_uids.clear()
+                logger.exception("usage totals deferred panel=%s users=%s", pid, len(dirty))
+                await ensure_dirty_recount_worker()
+                async with _REPORT_DIRTY_LOCK:
+                    _REPORT_DIRTY.update(dirty)
+                _dirty_recount_wake().set()
+            else:
+                if exhausted:
+                    from app.api.subscription import invalidate_user_feed_cache
+
+                    invalidate_user_feed_cache(*exhausted)
         _LOCAL_APPLY_TS[pid] = time.monotonic()
         # Near-limit + dirty → Hot via ONE bulk session (not N opens).
         from app.services import usage_priority as uprio
@@ -1184,6 +1209,10 @@ async def apply_usage_report(
     Previously applied + recounted inline → 500s under concurrent 20×32k maps.
     Now: validate panel, touch heartbeat lightly, enqueue, return immediately.
     """
+    received_at = int(time.time())
+    sampled_at = report.sampled_at or received_at
+    if not received_at - 86400 <= sampled_at <= received_at + 30:
+        sampled_at = 0
     pid = int(report.panel_id)
     panel = (
         await db.execute(select(Panel.id, Panel.worker_id).where(Panel.id == pid))
@@ -1234,6 +1263,7 @@ async def apply_usage_report(
         allow_shrink=False,
         full_sync=bool(getattr(report, "full_sync", False)),
         mode=getattr(report, "mode", None),
+        sampled_at=sampled_at,
     )
     # Hot reports from priority-probe must jump the apply queue.
     try:
@@ -1249,6 +1279,7 @@ async def apply_usage_report(
         "listed": len(usage_map),
         "queued": bool(qinfo.get("queued")),
         "qsize": int(qinfo.get("qsize") or 0),
+        "overloaded": bool(qinfo.get("overloaded")),
         "dropped": bool(qinfo.get("dropped") or qinfo.get("dropped_oldest")),
     }
 
@@ -1300,7 +1331,7 @@ async def assignment_payload_for_worker(
         "ok": True,
         "worker_id": int(worker.id),
         "interval_sec": 20,
-        "cold_every_sec": 60,
+        "cold_every_sec": 180,
         "panels": panels,
         "tiers": tier_map,
     }

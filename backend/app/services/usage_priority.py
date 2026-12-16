@@ -231,7 +231,8 @@ async def _take_from_db_fair(
             JOIN users u ON u.id = a.user_id
             WHERE a.panel_id = p.id
               AND a.status IN ('active', 'error')
-              AND u.status IN ('active', 'on_hold', 'limited')
+              AND u.status IN ('active', 'on_hold')
+              AND (u.expire IS NULL OR u.expire <= 0 OR u.expire > :now_ts)
               AND a.remote_username IS NOT NULL
               AND btrim(a.remote_username) <> ''
               AND left(a.remote_username, 1) <> '{'
@@ -248,7 +249,7 @@ async def _take_from_db_fair(
     try:
         async with AsyncSessionLocal() as db:
             rows = (
-                await db.execute(sql, {"wid": wid, "cap": cap, "lim": lim})
+                await db.execute(sql, {"wid": wid, "cap": cap, "lim": lim, "now_ts": int(time.time())})
             ).all()
             await db.rollback()
         for pid, name in rows:
@@ -317,6 +318,36 @@ def _merge_fair(
     return out
 
 
+async def _eligible_boosts(worker_id: int, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Revalidate queued targets after expiry, disable, or a panel lease change."""
+    from sqlalchemy import or_, select, tuple_
+    from app.core.database import AsyncSessionLocal
+    from app.models.panel import Panel
+    from app.models.user import PanelAccount, PanelAccountStatus, User, UserStatus
+
+    if not items:
+        return []
+    def key(item):
+        return int(item["panel_id"]), str(item["remote_username"])
+
+    async with AsyncSessionLocal() as db:
+        rows = (await db.execute(
+            select(PanelAccount.panel_id, PanelAccount.remote_username)
+            .join(User, User.id == PanelAccount.user_id)
+            .join(Panel, Panel.id == PanelAccount.panel_id)
+            .where(
+                tuple_(PanelAccount.panel_id, PanelAccount.remote_username).in_([key(item) for item in items]),
+                Panel.worker_id == worker_id,
+                Panel.is_active.is_(True),
+                PanelAccount.status.in_((PanelAccountStatus.active, PanelAccountStatus.error)),
+                User.status.in_((UserStatus.active, UserStatus.on_hold)),
+                or_(User.expire.is_(None), User.expire <= 0, User.expire > int(time.time())),
+            )
+        )).all()
+    active = {(pid, name) for pid, name in rows}
+    return [item for item in items if key(item) in active]
+
+
 async def take_for_worker(
     worker_id: int, *, limit: int = 400
 ) -> list[dict[str, Any]]:
@@ -356,6 +387,32 @@ async def take_for_worker(
             boosts = _fair_rr_select(
                 boosts, limit=lim, per_panel=_PER_PANEL_CAP
             )
+
+    if boosts:
+        try:
+            eligible = await _eligible_boosts(wid, boosts)
+            admitted = {(it["panel_id"], it["remote_username"]) for it in eligible}
+            stale = [it for it in boosts if (it["panel_id"], it["remote_username"]) not in admitted]
+            if stale:
+                def prune_stale():
+                    from app.core.redis_cache import get_redis
+
+                    client = get_redis()
+                    if client is not None:
+                        client.zrem(_redis_key(wid), *[
+                            _member(it["panel_id"], it["remote_username"]) for it in stale
+                        ])
+
+                await asyncio.to_thread(prune_stale)
+                async with _LOCK:
+                    for it in stale:
+                        key = (wid, it["panel_id"], it["remote_username"].lower())
+                        _QUEUE.pop(key, None)
+                        _EXPIRE.pop(key, None)
+            boosts = eligible
+        except Exception:
+            logger.debug("priority boost validation failed", exc_info=True)
+            boosts = []
 
     out = _merge_fair(
         boosts, db_items, limit=lim, per_panel=_PER_PANEL_CAP
@@ -409,7 +466,7 @@ async def enqueue_users_remotes(
     Only exact ``panel_accounts`` rows — never invents panels. Avoids the
     N× session open that made cold applies take multi-seconds.
     """
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
 
     from app.core.database import AsyncSessionLocal
     from app.models.panel import Panel
@@ -429,9 +486,9 @@ async def enqueue_users_remotes(
                             (
                                 UserStatus.active,
                                 UserStatus.on_hold,
-                                UserStatus.limited,
                             )
                         ),
+                        or_(User.expire.is_(None), User.expire <= 0, User.expire > int(time.time())),
                     )
                 )
             ).scalars().all()

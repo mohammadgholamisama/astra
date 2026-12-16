@@ -293,6 +293,8 @@ async def worker_usage_report(
         stats = await ops.apply_usage_report(db, worker, body)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if stats.get("overloaded"):
+        raise HTTPException(status_code=503, detail="Usage queue at capacity")
     return {"ok": True, **stats}
 
 
@@ -303,25 +305,33 @@ async def worker_priority_probe(
     limit: int = 400,
 ):
     """Hot-tier keep-alive (~3s). Fair ≤15/panel across ALL panels, ≤400 total."""
+    from datetime import datetime, timezone
+
+    from app.core.database import release_db_txn
     from app.services import usage_priority as uprio
 
     token = _bearer(authorization)
     worker = await ops.authenticate_worker_token(db, token)
     if worker is None:
         raise HTTPException(status_code=401, detail="Invalid worker token")
-    try:
+    worker_id = int(worker.id)
+    last_seen = worker.last_seen_at
+    if last_seen is None or (
+        datetime.now(timezone.utc) - last_seen.replace(tzinfo=timezone.utc)
+    ).total_seconds() >= 10:
         await ops.touch_heartbeat(db, worker)
-    except Exception:  # noqa: BLE001
-        pass
+    # The agent sends a separate heartbeat every three seconds. Keep this
+    # read-only in normal operation and release the connection before dispatch.
+    await release_db_txn(db)
     lim = max(1, min(400, int(limit or 400)))
-    items = await uprio.take_for_worker(int(worker.id), limit=lim)
+    items = await uprio.take_for_worker(worker_id, limit=lim)
     # Dual keys (`items` + `probes`) so older/newer Worker parsers both work.
     return {
         "ok": True,
         "items": items,
         "probes": items,
         "count": len(items),
-        "worker_id": int(worker.id),
+        "worker_id": worker_id,
     }
 
 

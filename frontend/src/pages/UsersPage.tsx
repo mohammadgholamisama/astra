@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   BarChart3,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -60,7 +61,18 @@ import {
 } from "../lib/format";
 
 type FilterKey = "all" | "active" | "error" | "expired" | "limited";
-type SortKey = "newest" | "oldest" | "most_usage" | "least_usage";
+const createdPeriodLabels = {
+  today: "امروز",
+  week: "این هفته",
+  month: "این ماه",
+  year: "امسال",
+} as const;
+type CreatedPeriod = keyof typeof createdPeriodLabels;
+const expiryDaysOptions = [1, 7, 14, 30] as const;
+type ExpiryDays = (typeof expiryDaysOptions)[number];
+type ExpiryDirection = "future" | "past";
+
+type SortKey = "newest" | "oldest" | "most_usage" | "least_usage" | "expire_newest" | "expire_oldest";
 
 const PAGE_SIZE = 10;
 
@@ -293,8 +305,40 @@ function userIsExpired(u: User) {
   return ts > 0 && ts <= Math.floor(Date.now() / 1000);
 }
 
+const subscriptionDateFormat = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+  timeZone: "Asia/Tehran",
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function waitingForFirstUse(user: User) {
+  return user.status === "on_hold" ||
+    (!user.activated_at && Number(user.on_hold_expire_duration) > 0 && !(Number(user.expire) > 0));
+}
+
+function SubscriptionDate({ value }: { value?: string | number | null }) {
+  if (!value) return <>—</>;
+  // Older database rows can serialize UTC timestamps without an offset.
+  const instant = typeof value === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(value)
+    ? value + "Z"
+    : value;
+  const date = new Date(instant);
+  if (Number.isNaN(date.getTime())) return <>—</>;
+  const label = subscriptionDateFormat.format(date);
+  return <time dateTime={date.toISOString()} title={label}>{label}</time>;
+}
+
+function ServiceEndDate({ user }: { user: User }) {
+  if (waitingForFirstUse(user)) return <>پس از اولین استفاده</>;
+  const end = Number(user.expire);
+  if (Number.isFinite(end) && end > 0) return <SubscriptionDate value={end * 1000} />;
+  return <>{user.status === "limited" || user.status === "expired"
+    ? "تاریخ پایان ثبت نشده"
+    : "بدون تاریخ انقضا"}</>;
+}
+
 function expireChip(u: User) {
-  if (u.status === "on_hold") {
+  if (waitingForFirstUse(u)) {
     const dur = Number(u.on_hold_expire_duration) || 0;
     const days = dur > 0 ? Math.max(1, Math.ceil(dur / 86400)) : 0;
     return {
@@ -641,10 +685,19 @@ function groupUsageRows(u: User, groups: Group[]): GroupUsageRow[] {
   const want = new Set(u.group_ids || []);
   const meters = pickUniqueMeters(u, groups);
   const byGroup = new Map<number, MeterPick[]>();
+  const archived = -2;
+  const noGroup = -3;
   const ungrouped: MeterPick[] = [];
+  const archivedMeters: MeterPick[] = [];
 
   for (const m of meters) {
     if (m.groupId == null) {
+      // A retired meter lost its group reference when the group was deleted.
+      // A current group using the same panel does not own those bytes.
+      if (m.banked) {
+        archivedMeters.push(m);
+        continue;
+      }
       // Legacy null group_id: attribute to a current membership that links this panel.
       let attributed = false;
       for (const gid of [...want].sort((a, b) => a - b)) {
@@ -683,7 +736,7 @@ function groupUsageRows(u: User, groups: Group[]): GroupUsageRow[] {
     }
     rows.push({
       groupId: gid,
-      name: banked && !want.has(gid) ? `${name} · ریمو شده` : name,
+      name: gid > 0 && banked && !want.has(gid) ? `${name} · ریمو شده` : name,
       raw,
       weighted,
       panels,
@@ -702,16 +755,14 @@ function groupUsageRows(u: User, groups: Group[]): GroupUsageRow[] {
   // Banked meters on groups the user left.
   for (const gid of [...byGroup.keys()].sort((a, b) => a - b)) {
     if (seen.has(gid)) continue;
-    const list = (byGroup.get(gid) || []).filter((m) => m.banked && m.raw > 0);
+    const list = byGroup.get(gid) || [];
     if (!list.length) continue;
     const g = groups.find((x) => x.id === gid);
-    push(gid, g?.name || `گروه #${gid}`, list, true);
+    push(gid, g?.name || `گروه #${gid}`, list, list.every((m) => m.banked));
   }
 
-  // Orphan meters with no group tag and no membership link — residual via caller.
-  if (ungrouped.some((m) => m.raw > 0 || m.weighted > 0)) {
-    // Fold into residual path by leaving them out of group rows; panel rows still show them.
-  }
+  if (archivedMeters.length) push(archived, "مصرف ثبت‌شدهٔ حساب‌های حذف‌شده", archivedMeters, true);
+  if (ungrouped.length) push(noGroup, "مصرف پنل‌های بدون گروه", ungrouped, false);
 
   rows.sort(
     (a, b) =>
@@ -730,8 +781,12 @@ export default function UsersPage() {
   const navigate = useNavigate();
   const [search, setSearch] = useState(() => searchParams.get("q")?.trim() || "");
   const [page, setPage] = useState(0);
-  const [filter, setFilter] = useState<FilterKey>("all");
+  const [filter, setFilter] = useState<FilterKey>(() => searchParams.get("filter") === "error" ? "error" : "all");
+  const [createdPeriod, setCreatedPeriod] = useState<CreatedPeriod>("today");
+  const [expiryDays, setExpiryDays] = useState<ExpiryDays>(7);
+  const [expiryDirection, setExpiryDirection] = useState<ExpiryDirection>("future");
   const [sort, setSort] = useState<SortKey>("newest");
+  const [filterCategoryId, setFilterCategoryId] = useState<number | "">("");
   const [filterGroupId, setFilterGroupId] = useState<number | "">("");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -827,6 +882,15 @@ export default function UsersPage() {
   // Dashboard «پرمصرف‌ها» → /users?q=username (also when already on this page)
   useEffect(() => {
     const q = searchParams.get("q")?.trim() || "";
+    if (searchParams.get("filter") === "error") {
+      setSearch("");
+      setSearchDebounced("");
+      setFilterGroupId("");
+      setFilterCategoryId("");
+      setPage(0);
+      setFilter("error");
+      return;
+    }
     if (!q) return;
     setSearch(q);
     setSearchDebounced(q);
@@ -850,15 +914,18 @@ export default function UsersPage() {
 
   useEffect(() => {
     setPage(0);
-  }, [searchDebounced, filterGroupId, filter, sort]);
+  }, [searchDebounced, filterGroupId, filterCategoryId, filter, sort]);
 
   type UsersListCounts = {
-      all: number;
-      active: number;
-      error: number;
-      expired: number;
+    all: number;
+    active: number;
+    error: number;
+    expired: number;
     limited: number;
-    };
+    expiring_soon: number;
+    expiry_windows?: Record<ExpiryDirection, Record<ExpiryDays, number>>;
+    created?: Record<CreatedPeriod, number>;
+  };
 
   type UsersListPayload = {
     users: User[];
@@ -870,6 +937,7 @@ export default function UsersPage() {
     "users",
     searchDebounced,
     filterGroupId,
+    filterCategoryId,
     filter,
     sort,
     page,
@@ -880,6 +948,7 @@ export default function UsersPage() {
     "counts",
     searchDebounced,
     filterGroupId,
+    filterCategoryId,
   ] as const;
 
   function buildUsersQs(opts: {
@@ -898,6 +967,7 @@ export default function UsersPage() {
     });
     if (searchDebounced.trim()) qs.set("search", searchDebounced.trim());
     if (filterGroupId !== "") qs.set("group_id", String(filterGroupId));
+    if (filterCategoryId !== "") qs.set("category_id", String(filterCategoryId));
     return qs;
   }
 
@@ -970,15 +1040,16 @@ export default function UsersPage() {
       const qs = new URLSearchParams();
       if (searchDebounced.trim()) qs.set("search", searchDebounced.trim());
       if (filterGroupId !== "") qs.set("group_id", String(filterGroupId));
+      if (filterCategoryId !== "") qs.set("category_id", String(filterCategoryId));
       const q = qs.toString();
       return api<UsersListCounts>(
         `/api/users/counts${q ? `?${q}` : ""}`,
         { timeoutMs: 30_000 }
       );
     },
-    staleTime: 30_000,
-    refetchInterval: 60_000,
-    refetchOnWindowFocus: false,
+    staleTime: 0,
+    refetchInterval: 8_000,
+    refetchOnWindowFocus: true,
   });
 
   // Prefetch neighbors so prev/next feel instant
@@ -987,7 +1058,7 @@ export default function UsersPage() {
     const neighbors = [page - 1, page + 1].filter((p) => p >= 0);
     for (const p of neighbors) {
       void qc.prefetchQuery({
-        queryKey: ["users", searchDebounced, filterGroupId, filter, sort, p],
+        queryKey: ["users", searchDebounced, filterGroupId, filterCategoryId, filter, sort, p],
         queryFn: () =>
           api<UsersListPayload>(
             `/api/users?${buildUsersQs({
@@ -1001,7 +1072,7 @@ export default function UsersPage() {
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, isSuccess, searchDebounced, filterGroupId, filter, sort]);
+  }, [page, isSuccess, searchDebounced, filterGroupId, filterCategoryId, filter, sort]);
 
   async function syncUsageNow(silent = false) {
     setSyncingUsage(true);
@@ -1728,7 +1799,7 @@ export default function UsersPage() {
     setEditInitialGroupIds(ids);
     setEditGroupIds(ids);
     setEditGroupSearch("");
-    setEditCatTab("all");
+    setEditCatTab(u.source_category_id ?? "all");
     setEditBoundCategoryId(u.source_category_id ?? null);
     setEditFullSubscription(Boolean(u.full_subscription));
   }
@@ -1807,7 +1878,7 @@ export default function UsersPage() {
       rows.push({
         key: "residual-astra-gap",
         panelId: -1,
-        name: "اختلاف متر (بدون ردیف پنل)",
+        name: "اختلاف جمع مصرف با ردیف‌های پنل",
         raw: gap,
         coefficient: 1,
         coefficients: [1],
@@ -1829,7 +1900,7 @@ export default function UsersPage() {
     if (gap >= USAGE_RESIDUAL_MIN) {
       rows.push({
         groupId: -1,
-        name: "اختلاف متر (بدون ردیف گروه)",
+        name: "اختلاف جمع مصرف با ردیف‌های گروه",
         raw: gap,
         weighted: gap,
         panels: 0,
@@ -1893,6 +1964,13 @@ export default function UsersPage() {
     for (const g of groups) m.set(g.id, g);
     return m;
   }, [groups]);
+
+  const editGroupCategoryIds = [...new Set(editGroupIds.flatMap((id) => {
+    const categoryId = groupsById.get(id)?.category_id;
+    return categoryId == null ? [] : [categoryId];
+  }))];
+  const editCategoryLabel = (id: number) =>
+    groupCategories.find((category) => category.id === id)?.name ?? `#${toFaDigits(id)}`;
 
   const activeGroups = useMemo(
     () => groups.filter((g) => !g.is_disabled),
@@ -2095,22 +2173,16 @@ export default function UsersPage() {
 
   const counts = chipCounts ?? data?.counts;
   const countsReady = Boolean(chipCounts);
+  const expiryCount = chipCounts?.expiry_windows?.[expiryDirection]?.[expiryDays]
+    ?? (expiryDirection === "future" && expiryDays === 7 ? chipCounts?.expiring_soon : undefined);
   const stats = useMemo(() => {
-    const now = Math.floor(Date.now() / 1000);
-    let expiringSoon = 0;
-    let usedSum = 0;
-    for (const u of users) {
-      usedSum += Number(u.used_traffic) || 0;
-      const exp = Number(u.expire) || 0;
-      if (exp > now && exp - now <= 7 * 86400) expiringSoon += 1;
-    }
+    const usedSum = users.reduce((sum, user) => sum + (Number(user.used_traffic) || 0), 0);
     return {
       total: counts?.all ?? totalUsers,
       active: counts?.active ?? 0,
       withError: counts?.error ?? 0,
       expired: counts?.expired ?? 0,
       limited: counts?.limited ?? 0,
-      expiringSoon,
       usedSum,
       loaded: users.length,
     };
@@ -2131,6 +2203,10 @@ export default function UsersPage() {
     );
   }, [errorsUser]);
 
+  const filterCategoryName = groupCategories.find((category) => category.id === filterCategoryId)?.name;
+  const filterGroupOptions = filterCategoryId === ""
+    ? groups
+    : groups.filter((group) => group.category_id === filterCategoryId);
   const filterGroupName =
     filterGroupId === "" ? null : groupsById.get(Number(filterGroupId))?.name || null;
 
@@ -2158,10 +2234,13 @@ export default function UsersPage() {
     !!search.trim() ||
     filter !== "all" ||
     filterGroupId !== "" ||
+    filterCategoryId !== "" ||
     sort !== "newest";
   const sortOptions: { value: SortKey; label: string }[] = [
     { value: "newest", label: "جدیدترین" },
     { value: "oldest", label: "قدیمی‌ترین" },
+    { value: "expire_newest", label: "جدیدترین پایان سرویس" },
+    { value: "expire_oldest", label: "قدیمی‌ترین پایان سرویس" },
     { value: "most_usage", label: "بیشترین مصرف" },
     { value: "least_usage", label: "کمترین مصرف" },
   ];
@@ -2173,6 +2252,7 @@ export default function UsersPage() {
           <h1 className="page-title">کاربران</h1>
           <p className="page-sub users-head-sub">
             {countsReady ? toFaDigits(stats.total) : "…"} کاربر
+            {filterCategoryName ? ` · ${filterCategoryName}` : ""}
             {filterGroupName ? ` · ${filterGroupName}` : ""}
             {syncingUsage
               ? " · همگام‌سازی…"
@@ -2264,6 +2344,29 @@ export default function UsersPage() {
               <span>فعال</span>
             </div>
           </article>
+          <article className="users-stat users-stat-created">
+            <span className="users-stat-ico" aria-hidden>
+              <Plus size={15} />
+            </span>
+            <div className="users-stat-body">
+              <strong aria-live="polite">
+                {chipCounts?.created ? toFaDigits(chipCounts.created[createdPeriod]) : "…"}
+              </strong>
+              <span>کاربران جدید</span>
+              <label className="users-created-period">
+                <select
+                  aria-label="بازهٔ شمارش کاربران جدید"
+                  value={createdPeriod}
+                  onChange={(event) => setCreatedPeriod(event.target.value as CreatedPeriod)}
+                >
+                  {(Object.keys(createdPeriodLabels) as CreatedPeriod[]).map((period) => (
+                    <option key={period} value={period}>{createdPeriodLabels[period]}</option>
+                  ))}
+                </select>
+                <ChevronDown size={13} aria-hidden />
+              </label>
+            </div>
+          </article>
           <article className={`users-stat ${stats.withError ? "danger" : ""}`}>
             <span className="users-stat-ico" aria-hidden>
               <AlertTriangle size={15} />
@@ -2275,13 +2378,38 @@ export default function UsersPage() {
               <span>خطا</span>
             </div>
           </article>
-          <article className={`users-stat ${stats.expiringSoon ? "warn" : ""}`}>
+          <article className={`users-stat ${expiryCount ? "warn" : ""}`}>
             <span className="users-stat-ico" aria-hidden>
               <Clock size={15} />
             </span>
             <div className="users-stat-body">
-              <strong>{toFaDigits(stats.expiringSoon)}</strong>
-              <span>انقضا ۷روز</span>
+              <strong aria-live="polite">{expiryCount == null ? "…" : toFaDigits(expiryCount)}</strong>
+              <div className="users-expiry-period">
+                <span>انقضا در</span>
+                <label className="users-created-period">
+                  <select
+                    aria-label="تعداد روزهای بازهٔ انقضا"
+                    value={expiryDays}
+                    onChange={(event) => setExpiryDays(Number(event.target.value) as ExpiryDays)}
+                  >
+                    {expiryDaysOptions.map((days) => (
+                      <option key={days} value={days}>{toFaDigits(days)} روز</option>
+                    ))}
+                  </select>
+                  <ChevronDown size={11} aria-hidden />
+                </label>
+                <label className="users-created-period">
+                  <select
+                    aria-label="جهت بازهٔ انقضا"
+                    value={expiryDirection}
+                    onChange={(event) => setExpiryDirection(event.target.value as ExpiryDirection)}
+                  >
+                    <option value="future">آینده</option>
+                    <option value="past">گذشته</option>
+                  </select>
+                  <ChevronDown size={11} aria-hidden />
+                </label>
+              </div>
             </div>
           </article>
           <article className="users-stat wide">
@@ -2318,16 +2446,33 @@ export default function UsersPage() {
               </button>
             )}
           </div>
+          <div className="users-group-filter users-category-filter" aria-label="فیلتر دسته‌بندی">
+            <Select<number | "">
+              value={filterCategoryId}
+              options={[
+                { value: "", label: "همه دسته‌بندی‌ها" },
+                ...groupCategories.map((category) => ({ value: category.id, label: category.name })),
+              ]}
+              onChange={(value) => {
+                if (value !== "" && groupsById.get(Number(filterGroupId))?.category_id !== value) {
+                  setFilterGroupId("");
+                }
+                setFilterCategoryId(value);
+              }}
+            />
+          </div>
           <div className="users-group-filter">
-            <Select
+            <Select<number | "">
               value={filterGroupId}
-              placeholder="همه گروه‌ها"
-              options={groups.map((g) => ({
-                value: g.id,
-                label: g.name,
-                hint: `${g.panels?.length || 0} پنل`,
-              }))}
-              onChange={(v) => setFilterGroupId(v)}
+              options={[
+                { value: "", label: "همه گروه‌ها" },
+                ...filterGroupOptions.map((g) => ({
+                  value: g.id,
+                  label: g.name,
+                  hint: `${g.panels?.length || 0} پنل`,
+                })),
+              ]}
+              onChange={setFilterGroupId}
             />
           </div>
           <div className="users-sort-filter" aria-label="مرتب‌سازی لیست">
@@ -2363,6 +2508,7 @@ export default function UsersPage() {
                 setSearch("");
                 setFilter("all");
                 setFilterGroupId("");
+                setFilterCategoryId("");
                 setSort("newest");
               }}
             >
@@ -2450,105 +2596,104 @@ export default function UsersPage() {
             const hiddenGroupCount = Math.max(0, userGroupList.length - CARD_GROUP_SHOW);
             const barTone =
               pct == null ? "muted" : pct >= 90 ? "danger" : pct >= 70 ? "warn" : "ok";
-            const isOff = u.status === "disabled";
             const menuOpen = menuUser?.username === u.username;
-            const initial = (u.username || "?").trim().charAt(0).toUpperCase() || "?";
+            const name = u.display_name?.trim() || u.username;
+            const initial = name.trim().charAt(0).toUpperCase() || "?";
+            const progress = pct == null ? null : Math.max(0, Math.min(100, pct));
             return (
               <article
                 key={u.username}
                 role="listitem"
-                className={`user-card tone-${st.tone}${errors.length ? " has-err" : ""}${isOff ? " is-off" : ""}${menuOpen ? " menu-open" : ""}`}
+                className={`user-card${errors.length ? " has-err" : ""}${menuOpen ? " menu-open" : ""}`}
               >
-                <span className={`user-card-rail ${st.tone}`} aria-hidden />
                 <div className="user-card-top">
                   <div className={`user-card-avatar ${st.tone}`} aria-hidden>
                     {initial}
                   </div>
                   <div className="user-card-who">
                     <div className="user-card-name">
-                      <b dir="ltr" title={u.username}>
-                        {u.username}
-                      </b>
+                      <b dir="auto" title={name}>{name}</b>
                       <span className={`badge ${st.tone}`}>{st.text}</span>
                     </div>
-                    {u.display_name ? (
-                      <div className="user-card-display" title={u.display_name}>
-                        {u.display_name}
+                    {name !== u.username && (
+                      <div className="user-card-display" title={u.username}>
+                        <bdi dir="ltr">{u.username}</bdi>
                       </div>
-                    ) : null}
-                    <div className="user-card-groups" title={groupTitle || undefined}>
-                      {userGroupList.length === 0 ? (
-                        <span className="user-group-empty">بدون گروه</span>
-                      ) : userGroupList.length === 1 ? (
-                        <span className="user-group-pill">{userGroupList[0].name}</span>
-                      ) : (
-                        <>
-                          <span className="user-group-count">
-                            <Layers size={11} />
-                            {toFaDigits(userGroupList.length)} گروه
-                          </span>
-                          {shownGroups.map((g) => (
-                            <span key={g.id} className="user-group-pill soft">
-                              {g.name}
-                            </span>
-                          ))}
-                          {hiddenGroupCount > 1 ? (
-                            <span className="user-group-more">
-                              +{toFaDigits(hiddenGroupCount)}
-                            </span>
-                          ) : null}
-                        </>
-                      )}
-                    </div>
+                    )}
                   </div>
                   <button
                     type="button"
                     className={`user-menu-btn${menuOpen ? " open" : ""}`}
-                    aria-label="منوی عملیات"
+                    aria-label={`عملیات ${u.username}`}
                     aria-expanded={menuOpen}
                     aria-haspopup="dialog"
                     onClick={() =>
                       setMenuUser((cur) => (cur?.username === u.username ? null : u))
                     }
                   >
-                    <Menu size={18} strokeWidth={2.2} />
+                    <Menu size={18} />
                   </button>
                 </div>
 
-                <div className={`user-card-usage ${barTone}`}>
-                  <div className="user-card-usage-line">
-                    <span className="user-card-usage-label">مصرف</span>
-                    <span className="user-card-usage-vals">
-                      {formatTraffic(u.used_traffic, { empty: "۰" })}
-                      <em> / {formatDataLimit(u.data_limit)}</em>
-                    </span>
-                    <strong>{pct == null ? "∞" : `${toFaDigits(pct)}٪`}</strong>
-                  </div>
-                  <div
-                    className={`user-bar ${barTone}${pct != null && pct > 0 ? " has-use" : ""}`}
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={pct == null ? undefined : pct}
-                    title={pct == null ? undefined : `${pct}%`}
-                    style={
-                      {
-                        ["--bar-pct"]:
-                          pct == null
-                            ? "0%"
-                            : `${Math.min(100, Math.max(0, pct))}%`,
-                      } as CSSProperties
-                    }
-                  />
-                  <div className="user-card-usage-remain">
-                    {remain != null
-                      ? `باقی‌مانده: ${formatTraffic(remain, { empty: "۰" })}`
-                      : "حجم نامحدود"}
-                  </div>
+                <div className="user-card-groups" title={groupTitle || undefined}>
+                  <Layers size={14} aria-hidden />
+                  {shownGroups.length ? shownGroups.map((g) => (
+                    <span key={g.id} className="user-group-pill soft">{g.name}</span>
+                  )) : <span className="user-group-empty">بدون گروه</span>}
+                  {hiddenGroupCount > 0 && (
+                    <span className="user-group-more">+{toFaDigits(hiddenGroupCount)}</span>
+                  )}
                 </div>
 
+                <div className={`user-card-usage ${barTone}`}>
+                  <div className="user-card-metric">
+                    <span>حجم کل</span>
+                    <strong>{formatDataLimit(u.data_limit)}</strong>
+                  </div>
+                  <div className="user-card-metric">
+                    <span>مصرف‌شده</span>
+                    <strong>{formatTraffic(u.used_traffic, { empty: "۰" })}</strong>
+                  </div>
+                  <div className="user-card-metric">
+                    <span>باقی‌مانده</span>
+                    <strong>{remain == null ? "نامحدود" : formatTraffic(remain, { empty: "۰" })}</strong>
+                  </div>
+                  {progress != null && (
+                    <div className="user-card-meter">
+                      <div
+                        className={`user-bar ${barTone}${progress > 0 ? " has-use" : ""}`}
+                        role="progressbar"
+                        aria-label="درصد مصرف حجم"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={progress}
+                        title={`سقف حجم ${formatDataLimit(u.data_limit)}`}
+                        style={{ "--bar-pct": `${progress}%` } as CSSProperties}
+                      />
+                      <span>{toFaDigits(progress)}٪</span>
+                    </div>
+                  )}
+                </div>
+
+                <dl className="user-card-dates">
+                  <div>
+                    <dt>تاریخ ساخت</dt>
+                    <dd><SubscriptionDate value={u.created_at} /></dd>
+                  </div>
+                  <div>
+                    <dt>تاریخ شروع</dt>
+                    <dd>{waitingForFirstUse(u)
+                      ? "در انتظار اولین استفاده"
+                      : <SubscriptionDate value={u.activated_at ?? u.created_at} />}</dd>
+                  </div>
+                  <div className={`user-card-end ${exp.tone}${u.status === "limited" ? " quota-exhausted" : ""}`}>
+                    <dt><Clock size={12} aria-hidden /> تاریخ پایان سرویس</dt>
+                    <dd><ServiceEndDate user={u} /></dd>
+                  </div>
+                </dl>
+
                 <div className="user-card-foot">
-                  <span className={`user-card-chip ${exp.tone}`}>
+                  <span className={`user-card-time ${exp.tone}`}>
                     <Clock size={12} />
                     {exp.label}
                   </span>
@@ -2556,15 +2701,15 @@ export default function UsersPage() {
                     <Wifi size={12} />
                     {toFaDigits(ok)}/{toFaDigits(panels)} پنل
                   </span>
-                  {u.full_subscription ? (
+                  {u.full_subscription && (
                     <span
-                      className="user-card-chip ok"
-                      title="ساب کامل: ۱۰۰ اول مرتب + بقیه کانفیگ‌ها"
+                      className="user-card-chip full-subscription"
+                      title="نمایش کانفیگ‌های بیشتر از سقف ۱۰۰"
                     >
-                      <Infinity size={12} />
+                      <Infinity size={14} aria-hidden />
                       ساب کامل
                     </span>
-                  ) : null}
+                  )}
                   {errorPanels > 0 && (
                     <button
                       type="button"
@@ -2693,7 +2838,7 @@ export default function UsersPage() {
         );
         const { ok, total: panels } = uniquePanelStats(u);
         const remain = remainingBytes(u.used_traffic, u.data_limit);
-        const exp = expireChip(u);
+        const exp = formatExpire(u.expire);
         const menuGroups = (u.group_ids || [])
           .map((id) => groupsById.get(id))
           .filter((g): g is Group => !!g);
@@ -2744,7 +2889,7 @@ export default function UsersPage() {
                     </span>
                     <span className={exp.tone}>
                       <Clock size={12} />
-                      {exp.label}
+                      <ServiceEndDate user={u} />
                     </span>
                   </div>
                   {menuGroups.length > 0 ? (
@@ -4111,6 +4256,17 @@ export default function UsersPage() {
                 <div className="user-create-groups-head">
                   <label>گروه‌های کاربر</label>
                 </div>
+                <div className="user-create-selected" aria-label="دسته‌بندی‌های کاربر">
+                  <span className="field-hint">دستهٔ ثبت‌شده</span>
+                  <span className="user-create-chip">
+                    {editBoundCategoryId == null ? "انتخاب دستی گروه‌ها" : editCategoryLabel(editBoundCategoryId)}
+                  </span>
+                  {editGroupCategoryIds.filter((id) => id !== editBoundCategoryId).map((id) => (
+                    <span className="user-create-chip" key={id} title="دستهٔ یکی از گروه‌های انتخاب‌شده">
+                      {editCategoryLabel(id)}
+                    </span>
+                  ))}
+                </div>
                 <p className="field-hint">
                   گروه اضافه کنید تا کانفیگ روی پنل ساخته و به ساب بیاید. حذف گروه،
                   کانفیگ همان گروه را از پنل اصلی و ساب برمی‌دارد. حداقل یک گروه لازم است.
@@ -4510,7 +4666,7 @@ export default function UsersPage() {
                             <i style={{ width: `${width}%` }} />
                           </div>
                           <div className="usage-panel-meta">
-                            <span>خام: {formatTraffic(row.raw, { empty: "۰" })}</span>
+                            {!row.residual && <span>خام: {formatTraffic(row.raw, { empty: "۰" })}</span>}
                             {!row.residual ? (
                               <span>
                                 ضریب ×
@@ -4524,7 +4680,7 @@ export default function UsersPage() {
                               </span>
                             ) : null}
                             {row.residual ? (
-                              <span>در هیچ پنل زنده‌ای نیست — معمولاً تورم متر</span>
+                              <span>اختلاف مصرف محاسبه‌شده با جمع ردیف‌های پنل</span>
                             ) : row.banked ? (
                               <span>ریمو شده · مصرف در سقف می‌ماند</span>
                             ) : (
@@ -4624,7 +4780,7 @@ export default function UsersPage() {
                             <i style={{ width: `${width}%` }} />
                           </div>
                           <div className="usage-panel-meta">
-                            <span>خام: {formatTraffic(row.raw, { empty: "۰" })}</span>
+                            {!row.residual && <span>خام: {formatTraffic(row.raw, { empty: "۰" })}</span>}
                             {!row.residual ? (
                             <span>ضریب ×{toFaDigits(coeffLabel)}</span>
                             ) : null}
@@ -4633,9 +4789,9 @@ export default function UsersPage() {
                             ) : null}
                             <span>
                               {row.residual
-                                ? "در هیچ گروه زنده‌ای نیست — معمولاً تورم متر"
+                                ? "اختلاف مصرف محاسبه‌شده با جمع ردیف‌های گروه"
                                 : row.banked
-                                  ? "ریمو شده · مصرف در سقف می‌ماند"
+                                  ? "مصرف قبلی در سقف اشتراک حساب می‌شود"
                                   : `${toFaDigits(row.configs)} کانفیگ`}
                             </span>
                             <span>{toFaDigits(shareOfGroups)}٪ از ردیف‌ها</span>

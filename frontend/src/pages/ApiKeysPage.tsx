@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, KeyRound, Plus, Shield, Trash2 } from "lucide-react";
+import { Copy, KeyRound, Plus, Search, Shield, Trash2 } from "lucide-react";
 import { ApiError, api } from "../lib/api";
 import { toFaDigits } from "../lib/format";
 
@@ -307,7 +307,10 @@ export default function ApiKeysPage() {
         </div>
         <div className="docs-access-bar api-keys-scope-bar">
           <label className="docs-access-search">
+            <Search size={16} aria-hidden />
             <input
+              type="search"
+              aria-label="جستجوی دسترسی‌های API"
               value={scopeQ}
               onChange={(e) => setScopeQ(e.target.value)}
               placeholder="جستجو با نام فارسی، مسیر یا متد…"
@@ -315,6 +318,7 @@ export default function ApiKeysPage() {
           </label>
           <select
             className="docs-access-select"
+            aria-label="فیلتر بخش‌های API"
             value={scopeCat}
             onChange={(e) => setScopeCat(e.target.value)}
           >

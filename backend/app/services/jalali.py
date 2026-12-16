@@ -67,6 +67,24 @@ def gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:
     return jy, jm, jd
 
 
+def tehran_period_starts(now):
+    """Start of the current day, Saturday-based week, and Jalali month/year."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+
+    day = now.astimezone(ZoneInfo("Asia/Tehran")).replace(
+        hour=0, minute=0, second=0, microsecond=0,
+    )
+    _, month, month_day = gregorian_to_jalali(day.year, day.month, day.day)
+    days_before_month = min(month - 1, 6) * 31 + max(month - 7, 0) * 30
+    return {
+        "today": day,
+        "week": day - timedelta(days=(day.weekday() - 5) % 7),
+        "month": day - timedelta(days=month_day - 1),
+        "year": day - timedelta(days=days_before_month + month_day - 1),
+    }
+
+
 def _as_datetime(value):
     """Best-effort parse datetime / unix / ISO string → aware UTC datetime."""
     from datetime import datetime, timezone

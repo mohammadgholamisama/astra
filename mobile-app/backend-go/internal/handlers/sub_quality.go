@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -24,6 +25,7 @@ const qualityIDBytes = 12
 
 // Limit the authenticated scope and save the batch in one Redis round trip.
 var storeQualityBatch = redis.NewScript(`
+if redis.call('EXISTS', KEYS[6]) == 1 then return 1 end
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then
     redis.call('EXPIRE', KEYS[1], 120)
@@ -31,24 +33,54 @@ end
 if count > 30 then
     return 0
 end
+local network = ARGV[#ARGV-1]
+local count_samples = tonumber(ARGV[2])/2
+redis.call('HINCRBY', KEYS[4], 'samples', count_samples)
+redis.call('HINCRBY', KEYS[4], 'batches', 1)
+redis.call('HINCRBY', KEYS[4], 'op:'..network, count_samples)
+redis.call('HSET', KEYS[4], 'last', ARGV[#ARGV-2], 'operator', network, 'ping', ARGV[#ARGV-3], 'jitter', ARGV[#ARGV-4])
+redis.call('EXPIRE', KEYS[4], 86400)
 local last_sample_arg = 2 + tonumber(ARGV[2])
 redis.call('HSET', KEYS[2], unpack(ARGV, 3, last_sample_arg))
-redis.call('HSET', KEYS[3], unpack(ARGV, last_sample_arg + 1))
+redis.call('HSET', KEYS[3], unpack(ARGV, last_sample_arg + 1, #ARGV-5))
 redis.call('EXPIREAT', KEYS[2], ARGV[1])
 redis.call('EXPIREAT', KEYS[3], ARGV[1])
+local timestamp = tonumber(ARGV[#ARGV-2])
+redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', timestamp - 3600)
+redis.call('ZADD', KEYS[5], timestamp, ARGV[#ARGV])
+redis.call('EXPIRE', KEYS[5], 3600)
+redis.call('SET', KEYS[6], '1', 'EX', 3600)
+-- Keep the previous subscription-scoped device ID readable for the report window.
+redis.call('SET', KEYS[7], cjson.decode(ARGV[#ARGV])[2], 'EX', 7200)
 return 1
 `)
 
+var networks = []string{"other", "mci", "irancell", "rightel", "shatel", "tci"}
+
 type qualitySample struct {
-	Proof  string `json:"proof"`
-	Ping   int    `json:"ping_ms"`
-	Jitter *int   `json:"jitter_ms"`
-	Loss   *int   `json:"loss_pct"`
+	Operator string `json:"operator"`
+	Proof    string `json:"proof"`
+	Ping     int    `json:"ping_ms"`
+	Jitter   *int   `json:"jitter_ms"`
+	Loss     *int   `json:"loss_pct"`
 }
 
 type qualityBatch struct {
-	Device  string          `json:"device"`
-	Samples []qualitySample `json:"samples"`
+	BatchID  string          `json:"batch_id"`
+	RunID    string          `json:"run_id"`
+	Selected int             `json:"selected"`
+	Eligible int             `json:"eligible"`
+	Measured int             `json:"measured"`
+	Device   string          `json:"device"`
+	Samples  []qualitySample `json:"samples"`
+}
+
+func validReportID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	raw, err := hex.DecodeString(strings.ReplaceAll(id, "-", ""))
+	return err == nil && len(raw) == 16
 }
 
 func verifiedQualityEndpoint(proof, scope, secret string) string {
@@ -98,6 +130,7 @@ func qualityDirectory(hour int64) string {
 }
 
 func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
+	asn := openQualityASN()
 	app.Post("/api/v1/sub-quality", func(c *fiber.Ctx) error {
 		now := time.Now()
 		scope := qualityGrant(strings.TrimPrefix(c.Get("Authorization"), "Bearer "), secret, now)
@@ -115,6 +148,12 @@ func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
 			return c.SendStatus(fiber.StatusBadRequest)
 		}
 
+		if (req.BatchID != "" && !validReportID(req.BatchID)) ||
+			(req.RunID != "" && (!validReportID(req.RunID) || req.Selected > 50000 ||
+				req.Eligible > req.Selected || req.Measured > req.Eligible || req.Measured < len(req.Samples))) {
+			return c.SendStatus(fiber.StatusBadRequest)
+		}
+
 		ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Second)
 		defer cancel()
 		rateKey := subQualityKey + ":rate:" + scope + ":" + strconv.FormatInt(now.Unix()/60, 10)
@@ -124,7 +163,18 @@ func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
 		args := make([]any, 0, 2+4*len(req.Samples))
 		args = append(args, (hour+1)*3600+900, 2*len(req.Samples))
 		endpoints := make(map[string]string, len(req.Samples))
+		ip := c.IP()
+		if ip == "127.0.0.1" || ip == "::1" {
+			ip = c.Get("X-Real-IP")
+		}
+		// Record the routed network for this upload. SIM branding and broad
+		// historical prefixes cannot establish which network carried the test.
+		identity := resolveQualityNetwork(asn, ip, req.Samples[0].Operator == "vpn")
+		network := identity.index
 		for _, sample := range req.Samples {
+			if sample.Operator != req.Samples[0].Operator {
+				return c.SendStatus(fiber.StatusBadRequest)
+			}
 			fp := verifiedQualityEndpoint(sample.Proof, scope, secret)
 			if fp == "" {
 				return c.SendStatus(fiber.StatusForbidden)
@@ -138,7 +188,8 @@ func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
 			id := string(digest[:qualityIDBytes])
 			endpoints[id] = fp
 
-			var value [5]byte
+			var value [6]byte
+			value[5] = network
 			if sample.Ping > 0 {
 				binary.BigEndian.PutUint16(value[:2], uint16(sample.Ping))
 			}
@@ -150,12 +201,53 @@ func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
 			if sample.Loss != nil {
 				value[4] = byte(*sample.Loss)
 			}
-			args = append(args, id+string(device[:qualityIDBytes]), string(value[:]))
+			args = append(args, id+string(device[:qualityIDBytes])+string([]byte{network}), string(value[:]))
 		}
 		for id, fp := range endpoints {
 			args = append(args, id, fp)
 		}
-		keys := []string{rateKey, qualityBucket(hour, shard), qualityDirectory(hour)}
+		last := req.Samples[len(req.Samples)-1]
+		jitter := -1
+		if last.Jitter != nil {
+			jitter = *last.Jitter
+		}
+		batchID := req.BatchID
+		if batchID == "" {
+			var randomID [16]byte
+			if _, err := rand.Read(randomID[:]); err != nil {
+				return c.SendStatus(fiber.StatusServiceUnavailable)
+			}
+			batchID = hex.EncodeToString(randomID[:])
+		}
+		receipt := sha256.Sum256([]byte(scope + ":" + req.Device + ":" + batchID))
+		var runID string
+		if req.RunID != "" {
+			runHash := sha256.Sum256([]byte(req.Device + ":" + req.RunID))
+			runID = hex.EncodeToString(runHash[:16])
+		}
+		loss := -1
+		if last.Loss != nil {
+			loss = *last.Loss
+		}
+		successful := 0
+		for _, sample := range req.Samples {
+			if sample.Ping > 0 {
+				successful++
+			}
+		}
+		deviceKey := hmac.New(sha256.New, []byte(secret))
+		fmt.Fprintf(deviceKey, "v2plus-device:%s", req.Device)
+		event, err := json.Marshal([]any{
+			hex.EncodeToString(receipt[:16]), hex.EncodeToString(deviceKey.Sum(nil)[:qualityIDBytes]),
+			networks[network], len(req.Samples), successful, last.Ping, jitter, loss,
+			runID, req.Selected, req.Eligible, req.Measured, identity.source, identity.number, identity.organization,
+		})
+		if err != nil {
+			return c.SendStatus(fiber.StatusServiceUnavailable)
+		}
+		args = append(args, jitter, last.Ping, now.Unix(), networks[network], event)
+		keys := []string{rateKey, qualityBucket(hour, shard), qualityDirectory(hour), fmt.Sprintf("%s:stats:%d", subQualityKey, hour), subQualityKey + ":recent", subQualityKey + ":receipt:" + hex.EncodeToString(receipt[:16]),
+			subQualityKey + ":device-alias:" + hex.EncodeToString(device[:qualityIDBytes])}
 		saved, err := storeQualityBatch.Run(ctx, rdb, keys, args...).Int()
 		if err != nil {
 			return c.SendStatus(fiber.StatusServiceUnavailable)
@@ -167,18 +259,24 @@ func RegisterSubQuality(app *fiber.App, rdb *redis.Client, secret string) {
 	})
 }
 
+const subQualityRankKey = "astra:sub-quality:rank:v2"
+
 type qualityTotals struct {
-	ping, jitter, good, jitterCount, failed, loss, lossCount int64
+	ping, jitter, good, jitterCount int64
+}
+
+type qualityRank struct {
+	Ping   float64  `json:"ping_ms"`
+	Jitter *float64 `json:"jitter_ms"`
 }
 
 func (t *qualityTotals) add(raw string) {
-	if len(raw) != 5 {
+	if len(raw) < 5 {
 		return
 	}
 	data := []byte(raw)
 	ping := binary.BigEndian.Uint16(data[:2])
 	if ping == 0 {
-		t.failed++
 		return
 	}
 	t.good++
@@ -187,20 +285,16 @@ func (t *qualityTotals) add(raw string) {
 		t.jitter += int64(jitter)
 		t.jitterCount++
 	}
-	if data[4] <= 100 {
-		t.loss += int64(data[4])
-		t.lossCount++
-	}
 }
 
-func publishSubQuality(ctx context.Context, rdb *redis.Client, hour int64) error {
+func publishSubQuality(ctx context.Context, rdb *redis.Client, hour int64, finalized bool) error {
 	endpoints, err := rdb.HGetAll(ctx, qualityDirectory(hour)).Result()
 	if err != nil || len(endpoints) == 0 {
 		return err
 	}
 	totals := make(map[string]*qualityTotals)
 	for shard := 0; shard < qualityShards; shard++ {
-		// Closed buckets are immutable. Redis can repeat a field during HSCAN.
+		// Redis can repeat a field during HSCAN.
 		seen := make(map[string]struct{})
 		key := qualityBucket(hour, shard)
 		var cursor uint64
@@ -215,7 +309,7 @@ func publishSubQuality(ctx context.Context, rdb *redis.Client, hour int64) error
 					continue
 				}
 				seen[field] = struct{}{}
-				if len(field) != 2*qualityIDBytes {
+				if len(field) != 2*qualityIDBytes && len(field) != 2*qualityIDBytes+1 {
 					continue
 				}
 				fp, exists := endpoints[field[:qualityIDBytes]]
@@ -225,7 +319,15 @@ func publishSubQuality(ctx context.Context, rdb *redis.Client, hour int64) error
 				if totals[fp] == nil {
 					totals[fp] = &qualityTotals{}
 				}
-				totals[fp].add(page[i+1])
+				raw := page[i+1]
+				totals[fp].add(raw)
+				if len(raw) == 6 && raw[5] > 0 && int(raw[5]) < len(networks) {
+					key := networks[raw[5]] + ":" + fp
+					if totals[key] == nil {
+						totals[key] = &qualityTotals{}
+					}
+					totals[key].add(raw)
+				}
 			}
 			cursor = next
 			if cursor == 0 {
@@ -233,29 +335,29 @@ func publishSubQuality(ctx context.Context, rdb *redis.Client, hour int64) error
 			}
 		}
 	}
-	scores := make(map[string]float64, len(totals))
+	scores := make(map[string]qualityRank, len(totals))
+	// Publish both averages so jitter can break ping ties without
+	// displacing a lower-ping route. A zero ping denotes no successful sample.
 	for fp, t := range totals {
-		if t.good == 0 {
-			scores[fp] = 999999
-			continue
+		rank := qualityRank{}
+		if t.good > 0 {
+			rank.Ping = float64(t.ping) / float64(t.good)
 		}
-		jitter := 0.0
 		if t.jitterCount > 0 {
-			jitter = float64(t.jitter) / float64(t.jitterCount)
+			jitter := float64(t.jitter) / float64(t.jitterCount)
+			rank.Jitter = &jitter
 		}
-		failureRate := float64(t.failed) / float64(t.good+t.failed)
-		loss := 0.0
-		if t.lossCount > 0 {
-			loss = float64(t.loss) / float64(t.lossCount)
-		}
-		scores[fp] = float64(t.ping)/float64(t.good) + 2*jitter + 2500*failureRate + 10*loss
+		scores[fp] = rank
 	}
 	raw, err := json.Marshal(scores)
 	if err != nil {
 		return err
 	}
-	if err := rdb.Set(ctx, subQualityKey, raw, 2*time.Hour).Err(); err != nil {
+	if err := rdb.Set(ctx, subQualityRankKey, raw, 2*time.Hour).Err(); err != nil {
 		return err
+	}
+	if !finalized {
+		return nil
 	}
 	keys := []string{qualityDirectory(hour)}
 	for shard := 0; shard < qualityShards; shard++ {
@@ -276,7 +378,17 @@ func RunSubQuality(ctx context.Context, rdb *redis.Client) {
 		delay := time.Until(time.Unix((hour+2)*3600+10, 0))
 		if hour > lastHour {
 			runCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
-			err := publishSubQuality(runCtx, rdb, hour)
+			err := publishSubQuality(runCtx, rdb, hour, true)
+			if err == nil && lastHour < 0 {
+				// On the first deployment, the old publisher may have already
+				// consumed the closed bucket. Seed the new rank from available
+				// observations without deleting the current hour's data.
+				var exists int64
+				exists, err = rdb.Exists(runCtx, subQualityRankKey).Result()
+				if err == nil && exists == 0 {
+					err = publishSubQuality(runCtx, rdb, now.Unix()/3600, false)
+				}
+			}
 			cancel()
 			if err != nil {
 				log.Printf("subscription quality aggregation: %v", err)

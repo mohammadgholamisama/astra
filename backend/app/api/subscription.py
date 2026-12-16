@@ -114,9 +114,15 @@ _bg_rank_sem = asyncio.Semaphore(4)
 
 
 def _op_bucket(rank_operator: str | None) -> str:
+    from app.services.config_hides import visibility_revision
     from app.services.config_orders import to_ping_operator
+    from app.services.site_settings import get_config_order_app_tests
 
-    return to_ping_operator(rank_operator) or "global"
+    if not get_config_order_app_tests():
+        operator = "app-tests-off"
+    else:
+        operator = rank_operator if rank_operator in ("tci", "shatel") else to_ping_operator(rank_operator) or "global"
+    return f"{operator}:{visibility_revision()}"
 
 
 def _feed_cache_get(
@@ -778,10 +784,7 @@ def _sub_headers(user, *, body_rev: str | None = None) -> dict[str, str]:
     sub = subscription_url(user)
     rev = (body_rev or "").strip() or str(int(time.time()))
     # Bust URL-keyed client caches without changing the token path
-    sub_bust = sub
-    if sub_bust:
-        joiner = "&" if "?" in sub_bust else "?"
-        sub_bust = f"{sub_bust}{joiner}rev={rev[:16]}"
+    sub_page = f"{sub.rstrip('/')}/info?rev={rev[:16]}" if sub else ""
     headers = {
         "profile-title": _header_base64(f"{brand}-{title_name}"),
         # Hours. Keep short so remark/tag changes reach clients quickly.
@@ -799,7 +802,7 @@ def _sub_headers(user, *, body_rev: str | None = None) -> dict[str, str]:
         "cdn-cache-control": "no-store",
         "cloudflare-cdn-cache-control": "no-store",
         "surrogate-control": "no-store",
-        "profile-web-page-url": sub_bust or sub,
+        "profile-web-page-url": sub_page,
         "x-astra-revision": rev[:32],
         # Range requests truncate Base64 → empty node list in v2rayNG/Hiddify.
         "accept-ranges": "none",
@@ -819,10 +822,11 @@ def _sub_headers(user, *, body_rev: str | None = None) -> dict[str, str]:
     return headers
 
 
-# VPN apps that should keep the ranked SUB_MAX (99) curated feed.
-# Everything else (AstraPing, OkHttp/RN default UA, curl, empty) → full inventory.
+# Subscription clients can include browser-style request headers.
 _VPN_CLIENT_UA_MARKERS = (
     "v2ray",
+    "v2plus",
+    "okhttp",
     "clash",
     "sing-box",
     "singbox",
@@ -840,7 +844,7 @@ _VPN_CLIENT_UA_MARKERS = (
     "oneclick",
     "pharos",
     "fairvpn",
-    "happ/",
+    "happ",
     "foil",
     "karing",
     "throne",
@@ -887,28 +891,31 @@ def _wants_curated_feed(request: Request) -> bool:
     return True
 
 
-def _wants_html_page(request: Request) -> bool:
-    """
-    Browser *navigation* → redirect to ``/sub/{token}/info``.
-
-    ``/sub/{token}`` itself is ALWAYS the Base64 feed for VPN apps. Serving HTML
-    on the same URL made edge/CDN caches and some WebView fetches return a page
-    apps cannot parse → «۰ کانفیگ» while the browser still showed the list.
-    Force feed with ?raw=1; force info with ?html=1 (redirect).
-    """
-    raw = (request.query_params.get("raw") or "").lower()
-    if raw in ("1", "true", "yes"):
+def _wants_html_page(request: Request, *, info: bool = False) -> bool:
+    """Identify browser navigation while keeping app downloads on the feed."""
+    if (request.query_params.get("raw") or "").lower() in ("1", "true", "yes"):
         return False
-    html_q = (request.query_params.get("html") or "").lower()
-    if html_q in ("1", "true", "yes"):
+    if (request.query_params.get("html") or "").lower() in ("1", "true", "yes"):
         return True
 
-    sec_dest = (request.headers.get("sec-fetch-dest") or "").lower()
-    sec_mode = (request.headers.get("sec-fetch-mode") or "").lower()
-    # Only address-bar / link navigation → info page. Everything else → feed.
-    if sec_dest in ("document", "iframe") or sec_mode == "navigate":
+    ua = request.headers.get("user-agent", "").lower()
+    if any(marker in ua for marker in _VPN_CLIENT_UA_MARKERS):
+        return False
+    if "; wv" in ua or "webview" in ua:
+        return False
+    if (ua.startswith("mozilla/") and ("iphone" in ua or "ipad" in ua)
+            and "applewebkit/" in ua and "safari/" not in ua):
+        return False
+    if "text/html" not in request.headers.get("accept", "").lower():
+        return False
+    if info:
         return True
-    return False
+    return (
+        ua.startswith("mozilla/")
+        and any(browser in ua for browser in ("chrome/", "firefox/", "safari/", "edg/"))
+        and request.headers.get("sec-fetch-mode", "").lower() == "navigate"
+        and request.headers.get("sec-fetch-dest", "").lower() == "document"
+    )
 
 
 def _encode_feed(links: list[str]) -> bytes:
@@ -1101,8 +1108,11 @@ def _order_emergency_rows(
     if not rows:
         return rows
     try:
-        from app.services.config_orders import link_order_index
+        from app.services.config_orders import is_manual_order_locked, link_order_index
+        from app.services.site_settings import get_config_order_app_tests
 
+        if is_manual_order_locked() or not get_config_order_app_tests():
+            rank_operator = None
         return sorted(
             rows,
             key=lambda r: (
@@ -1121,6 +1131,7 @@ def _stamp_group_tags_on_links(
     user,
     rows: list[dict],
     *,
+    cap: int | None = 100,
     rank_operator: str | None = None,
 ) -> list[str]:
     """Rewrite share-link remarks with group ``config_tag`` (نامحدود حجم…).
@@ -1133,7 +1144,27 @@ def _stamp_group_tags_on_links(
 
     if not rows:
         return []
-    rows = _order_emergency_rows(rows, rank_operator=rank_operator)
+    from app.services.config_orders import is_manual_order_locked, link_avg_ping, to_ping_operator
+    from app.services.orchestrator import subscription_header
+    from app.services.ping_category_order import arrange_subscription_rows
+    from app.services.site_settings import get_config_order_app_tests
+    from app.services.sub_quality import subscription_quality_scores, subscription_rank_key
+
+    if cap is not None and get_config_order_app_tests() and not is_manual_order_locked():
+        scores = subscription_quality_scores()
+        ping_operator = to_ping_operator(rank_operator)
+
+        def rank_key(row: dict) -> tuple:
+            link = row["link"]
+            return subscription_rank_key(
+                link, scores, rank_operator,
+                fallback_ping=lambda: link_avg_ping(link, operator=ping_operator),
+            )
+
+        rows = arrange_subscription_rows(rows, quality_key=rank_key)
+    else:
+        rows = _order_emergency_rows(rows, rank_operator=rank_operator)
+    rows = rows[:cap]
     used = int(getattr(user, "used_traffic", 0) or 0)
     limit = int(getattr(user, "data_limit", 0) or 0)
     uname = (getattr(user, "username", None) or "user").strip() or "user"
@@ -1147,8 +1178,6 @@ def _stamp_group_tags_on_links(
         username=uname,
         user_status=user_status,
     )
-    # Status/notice rows use 127.0.0.1 — VPN sanitize drops them; ranked
-    # collect re-adds a proper status line. Here we only stamp real configs.
     out: list[str] = []
     seen: set[str] = set()
     for item in renamed:
@@ -1159,7 +1188,7 @@ def _stamp_group_tags_on_links(
             continue
         seen.add(link)
         out.append(link)
-    return out
+    return [r["link"] for r in subscription_header(user)] + out if out else []
 
 
 def _emergency_links_from_accounts(
@@ -1208,16 +1237,18 @@ def _emergency_links_from_accounts(
             pid = 0
         gid = getattr(account, "group_id", None)
         tag = ""
+        kind = "other"
         if gid is not None:
             for g in list(getattr(user, "groups", None) or []):
                 if int(getattr(g, "id", 0) or 0) == int(gid):
+                    kind = getattr(g, "order_kind", "other")
                     tag = str(getattr(g, "config_tag", None) or "").strip()
                     break
         if not tag and pid:
             tag = panel_tags.get(pid, "")
         chunk = _filter_emergency_link_texts(
             list(account.links or []),
-            cap=None if cap is None else cap - len(tagged),
+            cap=None,
             seen=seen,
         )
         for link in chunk:
@@ -1227,14 +1258,11 @@ def _emergency_links_from_accounts(
                     "panel_id": pid,
                     "group_id": int(gid) if gid is not None else None,
                     "config_tag": tag,
+                    "order_kind": kind,
                 }
             )
-            if cap is not None and len(tagged) >= cap:
-                return _stamp_group_tags_on_links(
-                    user, tagged, rank_operator=rank_operator
-                )
     return _stamp_group_tags_on_links(
-        user, tagged, rank_operator=rank_operator
+        user, tagged, cap=cap, rank_operator=rank_operator
     )
 
 
@@ -1268,12 +1296,12 @@ async def _sql_emergency_share_links(
                          nullif(trim(g.config_tag), ''),
                          nullif(trim(g2.config_tag), ''),
                          ''
-                       ) AS config_tag
+                       ) AS config_tag, coalesce(g.order_kind, g2.order_kind, 'other')
                 FROM panel_accounts pa
                 LEFT JOIN panels p ON p.id = pa.panel_id
                 LEFT JOIN groups g ON g.id = pa.group_id
                 LEFT JOIN LATERAL (
-                    SELECT gg.config_tag
+                    SELECT gg.config_tag, gg.order_kind
                     FROM user_groups ug
                     JOIN group_panels gp ON gp.group_id = ug.group_id
                       AND gp.panel_id = pa.panel_id
@@ -1308,7 +1336,7 @@ async def _sql_emergency_share_links(
 
     tagged: list[dict] = []
     seen: set[str] = set()
-    for link, panel_id, group_id, config_tag in raw_rows:
+    for link, panel_id, group_id, config_tag, kind in raw_rows:
         text_l = _sanitize_vpn_share_link(str(link or "").strip())
         if not text_l or text_l in seen:
             continue
@@ -1324,12 +1352,11 @@ async def _sql_emergency_share_links(
                 "panel_id": int(panel_id or 0),
                 "group_id": int(group_id) if group_id is not None else None,
                 "config_tag": str(config_tag or "").strip(),
+                "order_kind": kind,
             }
         )
-        if cap is not None and len(tagged) >= cap:
-            break
     return _stamp_group_tags_on_links(
-        user, tagged, rank_operator=rank_operator
+        user, tagged, cap=cap, rank_operator=rank_operator
     )
 
 
@@ -1398,7 +1425,7 @@ async def _collect_probe_panel_inventory(db: AsyncSession) -> list[str] | None:
     """Full Config-Order inventory for AstraPing — independent of pasted sub token.
 
     Returns one share URI per order fingerprint (same set as the admin
-    «ترتیب کانفیگ‌ها» page, including globally-hidden rows). Any /sub/{token}
+    «ترتیب کانفیگ‌ها» page that have a dedicated probe link and are visible). Any /sub/{token}
     with ``?probe=1`` can test the whole panel fleet even when that user
     only has a subset of groups.
     """
@@ -1425,7 +1452,9 @@ async def _collect_probe_panel_inventory(db: AsyncSession) -> list[str] | None:
 
     def _push(raw: str | None) -> None:
         text = (raw or "").strip()
-        if not text or text in seen:
+        from app.services.config_hides import is_hidden
+
+        if not text or text in seen or is_hidden(text):
             return
         seen.add(text)
         ordered.append(text)
@@ -1465,14 +1494,18 @@ def _rank_operator_from_request(request: Request) -> str | None:
     so curated feed order matches the network used for Update/open.
     """
     try:
-        from app.services.config_orders import to_ping_operator
-        from app.services.iran_operators import classify_operator
+        from app.services.sub_quality import quality_operator
         from app.services.user_analytics import extract_client_ip
 
         hdrs = {k: v for k, v in request.headers.items()}
         client_host = request.client.host if request.client else None
         ip = extract_client_ip(hdrs, client_host)
-        op = to_ping_operator(classify_operator(ip))
+        hint = request.headers.get("x-v2plus-network")
+        if hint in ("mci", "rightel", "irancell", "shatel", "tci"):
+            return hint
+        if hint == "vpn":
+            return None
+        op = quality_operator(ip)
         if op:
             logger.debug(
                 "sub rank-op ip=%s… op=%s", (ip or "")[:24], op
@@ -1722,39 +1755,15 @@ def _gone_sub_html(*, brand: str = "") -> str:
 </html>"""
 
 
-def _sub_not_found_response(
-    request: Request | None = None, *, force_html: bool = False
-) -> Response:
-    """Browser → polished HTML; VPN/clients → short clear 404 text."""
+def _sub_not_found_response(*, force_html: bool = False) -> Response:
+    """Show the browser page only when the request selected HTML."""
     brand = ""
-    try:
-        brand = str(get_brand_name() or "").strip()
-    except Exception:  # noqa: BLE001
-        brand = ""
-    wants_html = bool(force_html)
-    if request is not None and not wants_html:
-        accept = (request.headers.get("accept") or "").lower()
-        ua = (request.headers.get("user-agent") or "").lower()
-        path = str(getattr(request.url, "path", "") or "")
-        if "/info" in path:
-            wants_html = True
-        elif "text/html" in accept:
-            wants_html = True
-        elif "mozilla" in ua and not any(
-            m in ua
-            for m in (
-                "clash",
-                "v2ray",
-                "streisand",
-                "shadowrocket",
-                "quantumult",
-                "hiddify",
-                "sing-box",
-                "okhttp",
-            )
-        ):
-            wants_html = True
-    if wants_html:
+    if force_html:
+        try:
+            brand = str(get_brand_name() or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+    if force_html:
         return HTMLResponse(_gone_sub_html(brand=brand), status_code=404)
     return PlainTextResponse(
         "این لینک اشتراک حذف شده یا اشتباه است.\n"
@@ -1774,7 +1783,7 @@ async def _configs_for_info_fallback(
     try:
         tok = (getattr(user, "sub_token", None) or "").strip()
         if tok:
-            hit = _token_feed_get(tok, rank_operator) or _token_feed_get(tok, None)
+            hit = _token_feed_get(tok, rank_operator)
             if hit:
                 body, _meta = hit
                 text = base64.b64decode(body, validate=False).decode(
@@ -1967,7 +1976,7 @@ async def _render_info_page(
 def _quality_feed_for_app(response: Response, request: Request) -> Response:
     grant = response.headers.get("x-astra-quality-grant")
     original = getattr(response, "body", None)
-    if request.headers.get("x-v2plus-quality") != "2" or not grant or not original:
+    if request.headers.get("x-v2plus-quality") != "3" or not grant or not original:
         if grant:
             del response.headers["x-astra-quality-grant"]
             del response.headers["x-astra-quality-url"]
@@ -2009,30 +2018,30 @@ async def get_subscription(token: str, request: Request):
     Critical: do NOT Depends(get_db) here — token/disk cache hits must serve
     with zero QueuePool checkout (that alone was 2–3s under load).
     """
-    is_probe = _wants_probe(request)
-    is_html = _wants_html_page(request)
-    if is_html and not is_probe:
-        # Keep query string (rev / operator hints) off the redirect target.
+    if not _wants_probe(request) and _wants_html_page(request):
+        force_html = (request.query_params.get("html") or "").lower() in ("1", "true", "yes")
         return RedirectResponse(
-            url=f"/sub/{token}/info",
+            url=f"/sub/{token}/info" + ("?html=1" if force_html else ""),
             status_code=302,
             headers={
                 "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
                 "cdn-cache-control": "no-store",
             },
         )
+    return await _subscription_feed(token, request)
+
+
+async def _subscription_feed(token: str, request: Request) -> Response:
+    is_probe = _wants_probe(request)
     curated_early = (not is_probe) and _wants_curated_feed(request)
     rank_operator_early = (
         _rank_operator_from_request(request) if curated_early else None
     )
 
     # Zero-DB Update path: token body cache (survives QueuePool / CPU storms).
-    # Fallback to global bucket — emergency/fast bodies are ISP-agnostic until
-    # bg ranked rewrite; avoids a cold miss per Shatel/Irancell/… on first open.
+    # Never serve another network’s cached order on a cold miss.
     if curated_early:
         tok_hit = _token_feed_get(token, rank_operator_early)
-        if not tok_hit and rank_operator_early:
-            tok_hit = _token_feed_get(token, None)
         if tok_hit:
             body_hit, meta = tok_hit
             st = str(meta.get("status") or "")
@@ -2104,7 +2113,6 @@ async def get_subscription(token: str, request: Request):
             request,
             db,
             is_probe=is_probe,
-            is_html=is_html,
             curated_early=curated_early,
             rank_operator_early=rank_operator_early,
         )
@@ -2117,7 +2125,6 @@ async def _serve_subscription_db(
     db: AsyncSession,
     *,
     is_probe: bool,
-    is_html: bool,
     curated_early: bool,
     rank_operator_early: str | None,
 ):
@@ -2133,7 +2140,7 @@ async def _serve_subscription_db(
         return PlainTextResponse("Temporarily unavailable", status_code=503)
 
     if not user:
-        return _sub_not_found_response(request, force_html=bool(is_html))
+        return _sub_not_found_response()
 
     # Flip expire → expired on the request path (do not wait for quota-watch).
     # Then schedule a hard remote freeze so main panels cut traffic immediately.
@@ -2190,8 +2197,6 @@ async def _serve_subscription_db(
         and not blocked_early
     ):
         entry_early = _feed_cache_entry(uid_safe, False, rank_operator_early)
-        if not entry_early and rank_operator_early:
-            entry_early = _feed_cache_entry(uid_safe, False, None)
         if entry_early:
             cached_early, cache_complete = entry_early
             try:
@@ -2295,7 +2300,7 @@ async def _serve_subscription_db(
                 _meta = _feed_meta_for_user(
                     user, complete=True, share_count=real_n
                 )
-                for _op in {None, rank_operator}:
+                for _op in (rank_operator,):
                     _feed_cache_put(
                         uid_safe,
                         False,
@@ -2344,14 +2349,14 @@ async def _serve_subscription_db(
             logger.warning("sub sql-emergency user=%s: %s", uname_safe, exc)
             emergency = []
         if emergency:
-            real_n = len(emergency)
+            real_n = sum(not _is_info(x) for x in emergency)
             body = _encode_feed(emergency)
             if body and real_n > 0:
                 # Incomplete until ranked/ordered collect replaces it.
                 _meta = _feed_meta_for_user(
                     user, complete=False, share_count=real_n
                 )
-                for _op in {None, rank_operator}:
+                for _op in (rank_operator,):
                     _feed_cache_put(
                         uid_safe,
                         False,
@@ -2944,43 +2949,8 @@ async def subscription_page(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    # VPN apps often paste the browser URL (…/info). HTML cannot be imported →
-    # redirect those UAs to the Base64 feed. Real browsers always get HTML
-    # (do NOT require Sec-Fetch — mobile/proxy often omit it and used to 302
-    # away from the named config list).
-    ua = (request.headers.get("user-agent") or "").lower()
-    vpn_markers = (
-        "v2ray",
-        "v2box",
-        "happ",
-        "clash",
-        "sing-box",
-        "singbox",
-        "shadowrocket",
-        "streisand",
-        "hiddify",
-        "nekobox",
-        "okhttp",
-        "surge",
-        "quantumult",
-        "stash",
-        "loon",
-    )
-    accept = (request.headers.get("accept") or "").lower()
-    wants_html = "text/html" in accept or not accept
-    is_vpn_ua = any(m in ua for m in vpn_markers)
-    if not _wants_html_page(request) and not wants_html:
-        return RedirectResponse(
-            url=f"/sub/{token}",
-            status_code=302,
-            headers={"cache-control": "no-store"},
-        )
-    if is_vpn_ua and "text/html" not in accept:
-        return RedirectResponse(
-            url=f"/sub/{token}",
-            status_code=302,
-            headers={"cache-control": "no-store"},
-        )
+    if _wants_probe(request) or not _wants_html_page(request, info=True):
+        return await _subscription_feed(token, request)
     try:
         # Full graph required — group config_tag / display names come from claims.
         user = await load_user_by_token(db, token)
@@ -2991,7 +2961,7 @@ async def subscription_page(
         await _safe_rollback(db)
         return HTMLResponse(_fallback_sub_html(), status_code=200)
     if not user:
-        return _sub_not_found_response(request, force_html=True)
+        return _sub_not_found_response(force_html=True)
     _schedule_record_sub_fetch(request, int(user.id), is_probe=False)
     return await _render_info_page(
         db,

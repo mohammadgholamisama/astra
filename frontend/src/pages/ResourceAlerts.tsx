@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BellRing, Cpu, MemoryStick, Send, Save, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { api } from "../lib/api";
@@ -51,6 +51,19 @@ function Ping({ value, port, error, source, high }: {
 export default function ResourceAlerts() {
   const query = useQuery({ queryKey: ["resource-alerts"], queryFn: () => api<Report>(endpoint), refetchInterval: 10000 });
   const [instant, setInstant] = useState<Row[]>([]);
+  const [sampling, setSampling] = useState(true);
+  const [sampleError, setSampleError] = useState("");
+  useEffect(() => {
+    let mounted = true;
+    api<Row[]>(endpoint + "/sample", { method: "POST", timeoutMs: 40000 })
+      .then(rows => { if (mounted) setInstant(rows); })
+      .catch(error => {
+        if (mounted) setSampleError(error instanceof Error ? error.message : "نمونه‌گیری ناموفق بود");
+      })
+      .finally(() => { if (mounted) setSampling(false); });
+    return () => { mounted = false; };
+  }, []);
+
   const [pendingRows, setPendingRows] = useState<Set<string>>(new Set());
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<Settings>();
@@ -64,7 +77,12 @@ export default function ResourceAlerts() {
   const current = new Map(query.data.rows.map(r => [r.key, r]));
   for (const r of instant) {
     const saved = current.get(r.key);
-    if (!saved || r.time >= saved.time) current.set(r.key, r);
+    if (!saved || r.time >= saved.time) {
+      const lastGood = saved?.cpu != null && saved.ram != null
+        ? { cpu: saved.cpu, ram: saved.ram, time: saved.time }
+        : saved?.last_good;
+      current.set(r.key, { ...r, last_good: r.last_good ?? lastGood });
+    }
   }
   const rows = [...current.values()].filter(r => config.kinds.includes(r.kind));
   const retryRow = async (row: Row) => {
@@ -138,6 +156,8 @@ export default function ResourceAlerts() {
       <p className="page-sub">پایش پردازنده و رم سرورها و ارسال هشدار به تلگرام</p></div>
       <span className="ra-state">{query.data.settings.enabled ? "پایش فعال" : "پایش خاموش"}</span>
     </header>
+    {sampling && <p role="status">در حال نمونه‌گیری تازه از سرورها…</p>}
+    {sampleError && <p role="alert">{sampleError}</p>}
     <form onSubmit={e => { e.preventDefault(); void submit(false); }}>
       <fieldset disabled={!!busy}>
         <div className="ra-targets">

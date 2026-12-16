@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -17,7 +18,7 @@ logger = logging.getLogger("astra.worker.agent")
 MASTER_URL = (os.environ.get("ASTRA_MASTER_URL") or "").rstrip("/")
 WORKER_TOKEN = (os.environ.get("ASTRA_WORKER_TOKEN") or "").strip()
 WORKER_NAME = os.environ.get("ASTRA_WORKER_NAME") or "astra-worker"
-WORKER_VERSION = "1.0.38"
+WORKER_VERSION = "1.0.40"
 
 # Assigned panels for background usage collection (exact lease from Master)
 _ASSIGNED: list[dict[str, Any]] = []
@@ -25,11 +26,13 @@ _TIERS: dict[int, dict[str, list[str]]] = {}  # panel_id → {hot, warm}
 _INTERVAL = 20  # Warm-tier staggered waves
 _COLD_EVERY_SEC = 120.0  # Cold cadence — was 60s and heavy panels starved the rest
 _COLLECT_CONC = 4  # warm Sem(4); cold uses separate Sem
-_COLD_CONC = 3  # enough parallel cold without starving warm
+_COLD_CONC = 2  # bounded full scans alongside targeted usage
 _REPORT_CONC = 2
 _METER_CHUNK = 3000
 _LAST_MAP: dict[int, dict[str, int]] = {}  # panel_id → last sent meters
 _LAST_MAP_TS: dict[int, float] = {}  # panel_id → last meter map update (mono)
+_RECENT_ONLINE: dict[int, dict[str, int]] = {}
+_ONLINE_WINDOW = 120
 _LAST_COLD_TS: dict[int, float] = {}  # panel_id → last full sweep monotonic
 # Live get_usage stampede was exhausting shared httpx pools (PoolTimeout) and
 # blocking cold /api/users — serve recent meters from cache instead of remote.
@@ -78,6 +81,7 @@ _USAGE_404_TTL = 900.0  # 15 minutes — never re-query missing remotes
 _PANEL_COLLECT_TIMEOUT = 22.0  # warm wall — enough for bulk /api/users head pages
 _PANEL_PRIO_TIMEOUT = 4.0  # Hot / priority-probe per-panel hard wall
 _PANEL_COLD_TIMEOUT = 60.0  # cold full-panel wall; resume via _COLD_OFFSET
+_WARM_CURSOR: dict[int, int] = {}
 _COLD_OFFSET: dict[int, int] = {}  # panel_id → next list offset (checkpoint)
 _HOT_RR = 0  # round-robin cursor over local Hot tier fallback
 _PRIO_FETCH_LIMIT = 400
@@ -958,6 +962,7 @@ async def _list_usage_map(
     adapter: Any,
     *,
     start_offset: int = 0,
+    panel_id: int = 0,
     max_pages: int = 250,
     deadline: float | None = None,
 ) -> tuple[dict[str, int], int, bool]:
@@ -967,6 +972,7 @@ async def _list_usage_map(
     mid-pagination, ``complete=False`` and ``next_offset`` is where the next
     cold wave should resume (never restarts from 0 starving the tail).
     """
+    from app.adapters.base import coerce_unix_ts
     from app.adapters.marzban import MarzbanAdapter
     from app.adapters.sanaei import SanaeiAdapter
 
@@ -1013,8 +1019,12 @@ async def _list_usage_map(
             users = payload
         if not isinstance(users, list) or not users:
             return out, 0, True
+        online_now = int(time.time())
+        recent = {}
         for u in users:
             if not isinstance(u, dict):
+                continue
+            if str(u.get("status") or "").lower() == "expired":
                 continue
             used = _used_bytes(u)
             name = str(u.get("username") or "").strip()
@@ -1022,12 +1032,24 @@ async def _list_usage_map(
                 # One canonical key only — never also store numeric id twin
                 # (that double-applied identical meters on master).
                 out[name] = max(int(out.get(name) or 0), used)
+                if panel_id:
+                    try:
+                        online_at = coerce_unix_ts(
+                            u.get("online_at") or u.get("last_online")
+                            or u.get("onlineAt") or u.get("last_online_at")
+                        )
+                    except (ValueError, OverflowError):
+                        online_at = 0
+                    if 0 <= online_now - online_at <= _ONLINE_WINDOW:
+                        recent[name] = online_at
                 continue
             # Username missing — fall back to numeric/string id once.
             uid = u.get("id")
             if uid is not None and str(uid).strip():
                 kid = str(uid).strip()
                 out[kid] = max(int(out.get(kid) or 0), used)
+        if panel_id:
+            _note_recent_online(panel_id, recent, online_now)
         offset += len(users)
         if len(users) < page_size:
             return out, 0, True
@@ -1038,68 +1060,23 @@ async def _list_usage_map(
 
 
 def _canonicalize_meter_map(usage_map: dict[str, int]) -> dict[str, int]:
-    """Drop numeric-id twins when a non-numeric username holds the same bytes.
-
-    PasarGuard/Marzban list payloads used to store both ``username`` and ``id``
-    with identical used_traffic — master then applied the same meter twice.
-    """
-    if not usage_map:
-        return {}
-    by_used: dict[int, list[str]] = {}
-    for name, used in usage_map.items():
-        key = str(name).strip().lower()
-        if not key:
-            continue
-        by_used.setdefault(int(used or 0), []).append(key)
-    drop: set[str] = set()
-    for _used, names in by_used.items():
-        if len(names) < 2:
-            continue
-        non_numeric = [n for n in names if not n.isdigit()]
-        numeric = [n for n in names if n.isdigit()]
-        if non_numeric and numeric:
-            drop.update(numeric)
     return {
-        str(n).strip().lower(): int(u or 0)
-        for n, u in usage_map.items()
-        if str(n).strip() and str(n).strip().lower() not in drop
+        str(name).strip().lower(): int(used or 0)
+        for name, used in usage_map.items()
+        if str(name).strip()
     }
 
 
-def _cleanup_meter_cache_duplicates() -> int:
-    """One-shot startup cleanup of numeric twin rows in sqlite meter_cache."""
-    path = os.environ.get("ASTRA_WORKER_CACHE_DB") or "/var/lib/astra-worker/cache.db"
-    if not os.path.isfile(path):
-        return 0
-    removed = 0
-    try:
-        import sqlite3
-
-        con = sqlite3.connect(path, timeout=10)
-        try:
-            rows = con.execute(
-                "SELECT panel_id, remote_username, used_traffic FROM meter_cache"
-            ).fetchall()
-            by_panel: dict[int, dict[str, int]] = {}
-            for pid, name, used in rows:
-                by_panel.setdefault(int(pid), {})[str(name)] = int(used or 0)
-            for pid, umap in by_panel.items():
-                clean = _canonicalize_meter_map(umap)
-                for name in list(umap.keys()):
-                    key = str(name).strip().lower()
-                    if key and key not in clean:
-                        con.execute(
-                            "DELETE FROM meter_cache WHERE panel_id=? AND "
-                            "lower(remote_username)=?",
-                            (int(pid), key),
-                        )
-                        removed += 1
-            con.commit()
-        finally:
-            con.close()
-    except Exception:  # noqa: BLE001
-        logger.debug("meter_cache cleanup soft-fail", exc_info=True)
-    return removed
+def _note_recent_online(pid: int, names: dict[str, int], now: int) -> None:
+    if not names:
+        return
+    recent = _RECENT_ONLINE.get(pid, {})
+    for name, online_at in names.items():
+        recent[name] = max(recent.get(name, 0), online_at)
+    newest = sorted(recent, key=recent.__getitem__, reverse=True)[:32]
+    _RECENT_ONLINE[pid] = {
+        name: recent[name] for name in newest if 0 <= now - recent[name] <= _ONLINE_WINDOW
+    }
 
 
 def _usage_global_sem() -> asyncio.Semaphore:
@@ -1230,86 +1207,23 @@ def _persist_meters(
 
 
 def _delta_meters(
-    pid: int,
     usage_map: dict[str, int],
+    previous: dict[str, int],
     *,
-    force_full: bool = False,
-    replace_map: bool = False,
     replay_observed: bool = False,
 ) -> list[dict[str, int | str]]:
-    """Send changed counters and a rotating slice of freshly observed counters.
-
-    Always merge into the remembered map (warm polls are partial). Cold
-    ``replace_map=True`` drops names that vanished from the remote list.
-    Sqlite ``meter_cache`` survives Worker restarts so we never re-blast
-    12k unchanged meters after a restart.
-    """
-    # Normalize keys so warm get_usage vs cold list_users casing cannot
-    # re-fire the same meter every wave.
-    norm_map = _canonicalize_meter_map(
-        {
-            str(n).strip().lower(): int(u or 0)
-            for n, u in usage_map.items()
-            if str(n).strip()
-        }
-    )
-    prev_raw = _load_prev_meters(pid) or {}
-    prev = _canonicalize_meter_map(
-        {
-            str(n).strip().lower(): int(u or 0)
-            for n, u in prev_raw.items()
-            if str(n).strip()
-        }
-    )
-    if not prev:
-        # Seed local cache, but still return a rotating sync-touch slice so
-        # master last_sync_at moves after worker restart (fleet was 98% stale).
-        _LAST_MAP[pid] = dict(norm_map)
-        _LAST_MAP_TS[pid] = time.monotonic()
-        _persist_meters(pid, norm_map, replace=True)
-        return [
-            {"remote_username": str(n), "used_traffic": int(u or 0)}
-            for n, u in norm_map.items()
-        ]
-    items = [
-        (name, used)
-        for name, used in norm_map.items()
-        if int(prev.get(name, -1)) != int(used)
-    ]
-    if replace_map:
-        for name, old in prev.items():
-            if name not in norm_map and int(old or 0) > 0:
-                items.append((name, 0))
-    if force_full or replace_map or replay_observed:
-        # Replay observations from every cold page, including checkpoint pages.
-        # Worker observation cache and Master commit are separate milestones.
-        wave = int(time.time() // 60)
-        for name, used in norm_map.items():
-            if int(prev.get(name, -1)) != int(used):
-                continue
-            if (hash(name) + wave) % 3 == 0:
-                items.append((name, used))
-    out: dict[str, int] = {}
-    for name, used in items:
-        out[str(name)] = int(used or 0)
-    if replace_map:
-        new_map = dict(norm_map)
-    else:
-        new_map = dict(prev)
-        new_map.update(norm_map)
-        new_map = _canonicalize_meter_map(new_map)
-    _LAST_MAP[pid] = new_map
-    _LAST_MAP_TS[pid] = time.monotonic()
-    # Persist full map on cold; on warm only upsert the observed names.
-    _persist_meters(
-        pid,
-        new_map if replace_map else dict(norm_map),
-        replace=replace_map,
-    )
+    """Only send observed counters. Missing rows do not imply zero usage."""
+    wave = int(time.time() // 60)
     return [
         {"remote_username": name, "used_traffic": used}
-        for name, used in out.items()
+        for name, used in usage_map.items()
+        if previous.get(name) != used or (replay_observed and (hash(name) + wave) % 3 == 0)
     ]
+
+
+def _remember_meters(pid: int, meters: dict[str, int]) -> None:
+    _LAST_MAP.setdefault(pid, {}).update(meters)
+    _LAST_MAP_TS[pid] = time.monotonic()
 
 
 async def _post_meter_chunks(
@@ -1338,6 +1252,7 @@ async def _post_meter_chunks(
         report_sem = _COLLECT_REPORT_SEM
     if not meters:
         return 0
+    sampled_at = int(time.time())
     ok_n = 0
     chunk = max(200, int(_METER_CHUNK))
     # Hot path uses the priority HTTP pool so cold waves never stall /sub.
@@ -1347,6 +1262,7 @@ async def _post_meter_chunks(
             part = meters[i : i + chunk]
             payload: dict[str, Any] = {
                 "panel_id": pid,
+                "sampled_at": sampled_at,
                 "meters": part,
                 "listed": listed,
                 "dt_ms": dt_ms,
@@ -1431,7 +1347,7 @@ async def _targeted_usage_map(
     async def _one(uname: str) -> None:
         if deadline is not None and time.monotonic() >= float(deadline):
             return
-        async with sem:
+        async with sem, _usage_global_sem():
             r = await _get_usage_exact(
                 adapter, uname, panel_id=pid, timeout=2.0
             )
@@ -1542,115 +1458,74 @@ async def _collect_one_inner(
         adapter = _build_adapter(panel)
         if cold:
             start_off = int(_COLD_OFFSET.get(pid, 0) or 0)
-            usage_map, next_off, complete = await _list_usage_map(
-                adapter,
-                start_offset=start_off,
-                deadline=deadline,
+            usage_map, next_off, cold_complete = await _list_usage_map(
+                adapter, start_offset=start_off, panel_id=pid, max_pages=10,
+                deadline=deadline - 12.0,
             )
-            if complete:
-                _COLD_OFFSET.pop(pid, None)
-                _LAST_COLD_TS[pid] = time.monotonic()
-                cold_complete = True
-            else:
-                _COLD_OFFSET[pid] = int(next_off or start_off)
-                logger.info(
-                    "collect checkpoint panel=%s offset=%s listed=%s",
-                    pid,
-                    _COLD_OFFSET[pid],
-                    len(usage_map),
-                )
             mode = "cold"
-            # Any completed cold wave (incl. checkpoint finish) rotates
-            # unchanged meters so master can refresh last_sync_at.
-            # A resumed scan finishing only covers the tail. It must not
-            # replace the cached meters from earlier pages of that scan.
-            replace_map = bool(complete and start_off == 0)
         else:
             tier = _TIERS.get(pid) or {}
-            names = list(
-                dict.fromkeys(
-                    list(tier.get("hot") or []) + list(tier.get("warm") or [])
-                )
-            )
-            prev = _LAST_MAP.get(pid) or {}
-            for name, used in prev.items():
-                if int(used or 0) > 0 and name not in names:
-                    if len(names) < 800:
-                        names.append(name)
-            names = [n for n in names if not _usage_404_hit(pid, n)]
-            # Bulk /api/users when >5 targets; hard 15s wall — never 300s slots.
+            names = [
+                name for name in dict.fromkeys(tier.get("warm") or [])
+                if not _usage_404_hit(pid, name)
+            ]
+            now = int(time.time())
+            recent = [
+                name for name, online_at in _RECENT_ONLINE.get(pid, {}).items()
+                if 0 <= now - online_at <= _ONLINE_WINDOW and not _usage_404_hit(pid, name)
+            ][:8]
+            if not names and not recent:
+                return
+            limit = (12 if _CREATE_INFLIGHT else 32) - len(recent)
+            warm_names = []
+            if names:
+                start = _WARM_CURSOR.get(pid, 0) % len(names)
+                limit = min(len(names), limit)
+                warm_names = (names[start:] + names[:start])[:limit]
+                _WARM_CURSOR[pid] = (start + limit) % len(names)
             usage_map = await _targeted_usage_map(
-                adapter,
-                names[:800],
-                panel_id=pid,
-                deadline=deadline,
-                prefer_bulk=len(names) > int(_BULK_NAME_THRESHOLD),
+                adapter, list(dict.fromkeys(recent + warm_names)),
+                panel_id=pid, deadline=deadline - 3.0, prefer_bulk=False,
             )
             mode = "warm"
-            replace_map = False
-        if not usage_map:
-            if cold and cold_complete:
-                logger.info(
-                    "cold_sweep_complete panel=%s listed=0 changed=0 dt=%.2fs",
-                    pid,
-                    time.monotonic() - t0,
+
+        observed = _canonicalize_meter_map(usage_map)
+        previous = _LAST_MAP.get(pid)
+        if previous is None:
+            loaded = await asyncio.to_thread(_load_prev_meters, pid)
+            previous = _LAST_MAP.setdefault(pid, _canonicalize_meter_map(loaded or {}))
+        meters = _delta_meters(observed, previous, replay_observed=cold)
+        if meters:
+            sent = await _post_meter_chunks(
+                pid=pid, meters=meters, listed=len(observed),
+                dt_ms=max(1, int((time.monotonic() - t0) * 1000)),
+                full_sync=bool(cold and cold_complete), mode=mode,
+            )
+            if sent != len(meters):
+                logger.warning(
+                    "usage delivery incomplete panel=%s mode=%s sent=%s/%s",
+                    pid, mode, sent, len(meters),
                 )
-            elif cold and int(_COLD_OFFSET.get(pid, 0) or 0) == 0:
-                _circuit_fail(pid)
-            return
-        _circuit_ok(pid)
-        meters = _delta_meters(
-            pid,
-            usage_map,
-            force_full=bool(cold and cold_complete),
-            replace_map=replace_map,
-            replay_observed=cold,
-        )
-        listed = len(usage_map)
-        changed = len(meters)
-        if cold and cold_complete:
-            # Always log full-fleet coverage — even when delta is empty.
+                return
+            accepted = {str(item["remote_username"]): int(item["used_traffic"]) for item in meters}
+            _remember_meters(pid, accepted)
+            await asyncio.to_thread(_persist_meters, pid, accepted)
             logger.info(
-                "cold_sweep_complete panel=%s listed=%s changed=%s dt=%.2fs",
-                pid,
-                listed,
-                changed,
+                "reported panel=%s mode=%s sent=%s listed=%s full=%s dt=%.1fs",
+                pid, mode, sent, len(observed), int(cold and cold_complete),
                 time.monotonic() - t0,
             )
-        if not meters:
-            if cold and usage_map:
-                # Still prove the panel was scanned — master stamps last_sync_at.
-                wave = int(time.time() // 60)
-                meters = [
-                    {"remote_username": str(n), "used_traffic": int(u or 0)}
-                    for n, u in usage_map.items()
-                    if str(n).strip() and (hash(str(n).strip().lower()) + wave) % 3 == 0
-                ][:4000]
-            if not meters:
-                if not cold:
-                    logger.info(
-                        "report skip panel=%s mode=%s no-delta listed=%s",
-                        pid,
-                        mode,
-                        listed,
-                    )
+        if cold:
+            if cold_complete:
+                _COLD_OFFSET.pop(pid, None)
+                _LAST_COLD_TS[pid] = time.monotonic()
+            elif next_off != start_off:
+                _COLD_OFFSET[pid] = next_off
+            elif not observed:
+                _circuit_fail(pid)
                 return
-        sent = await _post_meter_chunks(
-            pid=pid,
-            meters=meters,
-            listed=listed,
-            dt_ms=int((time.monotonic() - t0) * 1000),
-            full_sync=bool(cold and cold_complete),
-            mode=mode,
-        )
-        logger.info(
-            "reported panel=%s mode=%s sent=%s listed=%s full=0 dt=%.1fs",
-            pid,
-            mode,
-            sent,
-            listed,
-            time.monotonic() - t0,
-        )
+        if observed:
+            _circuit_ok(pid)
     except asyncio.TimeoutError:
         logger.warning(
             "collect timeout panel=%s wall=%.0fs resume_offset=%s",
@@ -1687,22 +1562,20 @@ async def _collect_loop() -> None:
         _COLLECT_PANEL_SEM = asyncio.Semaphore(max(1, int(_COLLECT_CONC)))
     if _COLD_PANEL_SEM is None:
         _COLD_PANEL_SEM = asyncio.Semaphore(max(1, int(_COLD_CONC)))
+    cold_tasks: dict[int, asyncio.Task] = {}
     while True:
         t0 = time.monotonic()
         try:
             # Yield collect slots while Master is mid-create (large multi-panel).
             if _CREATE_INFLIGHT >= 8:
                 await asyncio.sleep(1.5)
-            try:
-                await _heartbeat_once()
-            except Exception:  # noqa: BLE001
-                logger.debug("collect heartbeat failed", exc_info=True)
             panels = list(_ASSIGNED)
             if panels:
                 _WAVE_N += 1
                 wave_n = _WAVE_N
                 warm_sem = _COLLECT_PANEL_SEM
                 cold_sem = _COLD_PANEL_SEM
+                cold_tasks = {pid: task for pid, task in cold_tasks.items() if not task.done()}
                 cold_n = warm_n = 0
                 # Stagger Cold: at most cold Sem slots per wave; rest stay Warm
                 # so the 20s cadence never dies when many panels share a 60s due.
@@ -1710,7 +1583,7 @@ async def _collect_loop() -> None:
                 warm_due: list[dict[str, Any]] = []
                 for p in panels:
                     pid = int(p.get("id") or 0)
-                    if not pid:
+                    if not pid or pid in cold_tasks:
                         continue
                     if _need_cold_sweep(pid, wave_n) or pid not in _LAST_MAP:
                         cold_due.append(p)
@@ -1733,33 +1606,17 @@ async def _collect_loop() -> None:
                         int(p.get("id") or 0),
                     )
                 )
-                # Prefer cold when due — warm timeouts were starving 60s sweeps.
-                cold_cap = max(3, int(_COLD_CONC) * 2)
-                # Reserve ≥2 slots for panels that never finished a cold sweep.
-                never_cold = [
-                    p
-                    for p in cold_due
-                    if int(p.get("id") or 0) not in _LAST_COLD_TS
-                ]
-                rest = [
-                    p
-                    for p in cold_due
-                    if int(p.get("id") or 0) in _LAST_COLD_TS
-                ]
-                reserve = min(2, len(never_cold), cold_cap)
-                cold_batch = never_cold[:reserve] + rest[: max(0, cold_cap - reserve)]
-                if len(cold_batch) < cold_cap:
-                    # fill from never_cold tail
-                    for p in never_cold[reserve:]:
-                        if len(cold_batch) >= cold_cap:
-                            break
-                        if p not in cold_batch:
-                            cold_batch.append(p)
-                # Cap warm fan-out so cold always gets slots in the same wave.
-                # Do NOT force overflow cold_due into warm — force_mode=warm
-                # skips cold for never-mapped panels and they stay empty forever.
-                warm_cap = max(2, int(_COLLECT_CONC))
-                warm_batch = warm_due[:warm_cap]
+                cold_slots = 0 if _CREATE_INFLIGHT else max(0, _COLD_CONC - len(cold_tasks))
+                cold_batch = cold_due[:cold_slots]
+                warm_due.extend(
+                    panel for panel in cold_due[cold_slots:]
+                    if int(panel["id"]) in _LAST_MAP
+                )
+                if warm_due:
+                    start = (wave_n * _COLLECT_CONC) % len(warm_due)
+                    warm_batch = (warm_due[start:] + warm_due[:start])[:_COLLECT_CONC]
+                else:
+                    warm_batch = []
 
                 async def _run(p: dict[str, Any], mode: str) -> None:
                     nonlocal cold_n, warm_n
@@ -1789,7 +1646,7 @@ async def _collect_loop() -> None:
                     asyncio.create_task(_run(p, "warm")) for p in warm_batch
                 ]
                 for p in cold_batch:
-                    asyncio.create_task(
+                    cold_tasks[int(p["id"])] = asyncio.create_task(
                         _run(p, "cold"),
                         name=f"cold-panel-{p.get('id')}",
                     )
@@ -1843,6 +1700,7 @@ async def _priority_loop() -> None:
                 continue
             client = await _http_priority()
             items: list[dict[str, Any]] = []
+            received_assignment = False
             try:
                 res = await client.get(
                     f"{MASTER_URL}/api/internal/worker/priority-probe",
@@ -1850,6 +1708,7 @@ async def _priority_loop() -> None:
                     params={"limit": _PRIO_FETCH_LIMIT},
                 )
                 if res.status_code == 200:
+                    received_assignment = True
                     data = res.json() if res.content else {}
                     raw = (
                         (data or {}).get("items")
@@ -1867,9 +1726,9 @@ async def _priority_loop() -> None:
             except Exception:  # noqa: BLE001
                 logger.debug("priority-probe fetch failed", exc_info=True)
 
-            # Always top up from local Hot tiers so ticks stay dense (200–500).
-            if len(items) < 200:
-                for pid, name in _hot_tier_slice(max(200, 500 - len(items))):
+            # The master's successful response is authoritative, even if empty.
+            if not received_assignment:
+                for pid, name in _hot_tier_slice(28):
                     items.append({"panel_id": pid, "remote_username": name})
 
             by_panel: dict[int, list[str]] = {}
@@ -1969,12 +1828,6 @@ async def _priority_loop() -> None:
                                 full_sync=False,
                                 mode="hot",
                             )
-                            if n_sent:
-                                prev = dict(_LAST_MAP.get(pid) or {})
-                                prev.update(norm)
-                                _LAST_MAP[pid] = prev
-                                _LAST_MAP_TS[pid] = time.monotonic()
-                                _persist_meters(pid, dict(norm), replace=False)
                             async with sent_lock:
                                 sent_n += int(n_sent or 0)
                             logger.info(
@@ -2395,10 +2248,4 @@ async def _startup() -> None:
         MASTER_URL or "(none)",
         WORKER_VERSION,
     )
-    try:
-        removed = await asyncio.to_thread(_cleanup_meter_cache_duplicates)
-        if removed:
-            logger.info("meter_cache cleaned numeric twins removed=%s", removed)
-    except Exception:  # noqa: BLE001
-        logger.debug("meter_cache cleanup skipped", exc_info=True)
     _ensure_bg_tasks()

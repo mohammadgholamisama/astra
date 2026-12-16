@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_admin, oauth2_scheme
@@ -7,8 +7,11 @@ from app.core.config import get_settings
 from app.core.database import get_db, pool_status
 from app.core.security import decode_token
 from app.models.admin import Admin
+from app.models.user import User
 from app.services import update_ops
 from app.services.host_metrics import collect_host_metrics
+from app.services.user_errors import user_error_counts
+from app.services.users import limited_user_clause
 from app.services.version_info import get_version
 
 router = APIRouter(tags=["System"])
@@ -94,7 +97,6 @@ async def system_stats(
                          WHERE status = 'expired'
                             OR (expire IS NOT NULL AND expire > 0 AND expire <= :now_ts)
                       ) AS users_expired,
-                      (SELECT count(*) FROM users WHERE status = 'limited') AS users_limited,
                       (SELECT count(*) FROM users WHERE status = 'on_hold') AS users_on_hold,
                       (SELECT coalesce(sum(
                           CASE
@@ -107,37 +109,21 @@ async def system_stats(
                       (SELECT coalesce(sum(coalesce(used_traffic, 0)), 0) FROM users) AS traffic_raw,
                       (SELECT count(*) FROM panels) AS panels_total,
                       (SELECT count(*) FROM panels WHERE is_active IS TRUE) AS panels_active,
-                      (SELECT count(*) FROM groups) AS groups_total
+                      (SELECT count(*) FROM groups) AS groups_total,
+                      (SELECT count(*) FROM group_categories) AS group_categories_total
                     """
                 ),
                 {"now_ts": now_ts},
             )
         ).mappings().one()
 
-        # Exclude capacity / transient timeouts from "real" sync errors.
+        users_limited = (
+            select(func.count()).select_from(User)
+            .where(limited_user_clause(now_ts)).scalar_subquery()
+        )
         err_row = (
-            await db.execute(
-                text(
-                    """
-                    SELECT
-                      count(DISTINCT pa.user_id) AS users_err,
-                      count(pa.id) AS sync_err
-                    FROM panel_accounts pa
-                    JOIN panels p ON p.id = pa.panel_id
-                    WHERE pa.status = 'error'
-                      AND p.is_active IS TRUE
-                      AND lower(COALESCE(pa.error_message, '')) NOT LIKE '%user limit%'
-                      AND lower(COALESCE(pa.error_message, '')) NOT LIKE '%limit reached%'
-                      AND COALESCE(pa.error_message, '') NOT LIKE '%ظرفیت%'
-                      AND lower(COALESCE(pa.error_message, '')) NOT LIKE '%timeout%'
-                      AND lower(COALESCE(pa.error_message, '')) NOT LIKE '%timed out%'
-                      AND lower(COALESCE(pa.error_message, '')) NOT LIKE '%waiting for panel%'
-                      AND COALESCE(pa.error_message, '') NOT LIKE '%طول کشید%'
-                      AND COALESCE(pa.error_message, '') NOT LIKE '%تایم%'
-                    """
-                )
-            )
-        ).mappings().first() or {}
+            await db.execute(user_error_counts(now_ts).add_columns(users_limited.label("users_limited")))
+        ).mappings().one()
 
         # Rank by the same effective usage the UI shows (not raw inflated meters).
         top_rows = (
@@ -185,12 +171,13 @@ async def system_stats(
             "users_total": int(agg["users_total"] or 0),
             "users_active": int(agg["users_active"] or 0),
             "users_expired": int(agg["users_expired"] or 0),
-            "users_limited": int(agg["users_limited"] or 0),
+            "users_limited": int(err_row["users_limited"] or 0),
             "users_on_hold": int(agg["users_on_hold"] or 0),
             "users_with_errors": int(err_row.get("users_err") or 0),
             "panels_total": int(agg["panels_total"] or 0),
             "panels_active": int(agg["panels_active"] or 0),
             "groups_total": int(agg["groups_total"] or 0),
+            "group_categories_total": int(agg["group_categories_total"] or 0),
             "sync_errors": int(err_row.get("sync_err") or 0),
             "total_used_traffic": int(agg["traffic"] or 0),
             "total_used_traffic_raw": int(agg["traffic_raw"] or 0),
