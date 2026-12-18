@@ -1192,7 +1192,7 @@ export default function GroupsPage() {
 
   return (
     <div className="admin-page">
-      <h1 className="page-title">گروه‌ها</h1>
+      <h1 className="page-title">دسته‌بندی‌ها</h1>
       <p className="page-sub">
         گروه‌ها را در دسته‌ها (مثل مستقیم، تانل، گیمینگ) مرتب کنید. گروه جدید پیش‌فرض در «همه گروه‌ها»
         می‌آید مگر روی تب دسته دیگری باشید. مصرف Astra = جمع (مصرف خام × ضریب هر گروه).
