@@ -257,7 +257,7 @@ fun ImportConfigSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    V2RayProtocol.entries.forEach { item ->
+                    V2RayProtocol.entries.filterNot { it == V2RayProtocol.WIREGUARD }.forEach { item ->
                         FilterChip(
                             selected = protocol == item,
                             onClick = { protocol = item },

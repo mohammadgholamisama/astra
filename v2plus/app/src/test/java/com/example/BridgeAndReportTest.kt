@@ -112,6 +112,23 @@ class BridgeAndReportTest {
         assertTrue(reliableRun(100, 20))
     }
 
+    @Test fun wireGuardSubscriptionPreservesKeysAndRoutes() {
+        val key = android.util.Base64.encodeToString(ByteArray(32) { -5 }, android.util.Base64.NO_WRAP)
+        val rows = (1..5).joinToString("\n") {
+            "wireguard://${android.net.Uri.encode(key)}@example.org:110$it?address=10.0.0.2%2F32&publickey=$key&presharedkey=$key&allowedips=0.0.0.0%2F0%2C%3A%3A%2F0#sample"
+        }
+        val encoded = android.util.Base64.encodeToString(rows.toByteArray(), android.util.Base64.NO_WRAP)
+        val configs = V2RayUriParser().parseBulkText(encoded).parsed
+        assertEquals(5, configs.size)
+        val config = configs.first()
+        assertTrue(XrayBridge.required(config))
+        val settings = XrayBridge.outbound(config).getJSONObject("settings")
+        val peer = settings.getJSONArray("peers").getJSONObject(0)
+        assertEquals(key, peer.getString("preSharedKey"))
+        assertEquals("example.org:1101", peer.getString("endpoint"))
+        assertEquals(2, peer.getJSONArray("allowedIPs").length())
+    }
+
     @Test fun xhttpKeepsTransportAndMode() {
         val link = "vless://00000000-0000-0000-0000-000000000000@node.example:443?security=tls&type=xhttp&mode=packet-up&path=%2Fx#example"
         val config = V2RayUriParser().parseBulkText(link).parsed.single()

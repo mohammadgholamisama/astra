@@ -22,11 +22,24 @@ internal class XrayBridge private constructor(
     }
 
     companion object {
-        fun required(c: V2RayConfigEntity) = c.protocolEnum == V2RayProtocol.VLESS &&
+        fun required(c: V2RayConfigEntity) = c.protocolEnum == V2RayProtocol.WIREGUARD ||
+            c.protocolEnum == V2RayProtocol.VLESS &&
             (c.network in listOf("xhttp", "splithttp") ||
                 c.security == "reality" && c.network in listOf("tcp", "raw"))
 
         internal fun outbound(c: V2RayConfigEntity): JSONObject {
+            if (c.protocolEnum == V2RayProtocol.WIREGUARD) {
+                val wg = com.example.domain.parser.WireGuardLink.parse(c.rawUri)
+                val peer = JSONObject().put("endpoint", wg.endpoint).put("publicKey", wg.publicKey)
+                    .put("allowedIPs", JSONArray(wg.allowed)).put("keepAlive", wg.keepAlive)
+                wg.psk?.let { peer.put("preSharedKey", it) }
+                val settings = JSONObject().put("secretKey", wg.privateKey)
+                    .put("address", JSONArray(wg.addresses)).put("peers", JSONArray().put(peer))
+                    .put("noKernelTun", true).put("workers", 2).put("mtu", wg.mtu)
+                wg.reserved?.let { settings.put("reserved", JSONArray(it)) }
+                return JSONObject().put("protocol", "wireguard").put("tag", "route-${c.id}")
+                    .put("settings", settings)
+            }
             val uri = Uri.parse(c.rawUri)
             fun param(name: String) = uri.getQueryParameter(name).orEmpty()
             val user = JSONObject().put("id", c.credential)

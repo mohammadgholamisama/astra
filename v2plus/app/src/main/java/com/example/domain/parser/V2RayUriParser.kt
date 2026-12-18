@@ -32,11 +32,11 @@ class V2RayUriParser @Inject constructor() {
         private const val MAX_BATCH_LINES = 4000
         private val INVISIBLE_CHARS_REGEX = Regex("""[\u200B-\u200F\u202A-\u202E\uFEFF]""")
         private val CONFIG_SCHEME_PREFIX_REGEX = Regex(
-            pattern = """^(vless|vmess|trojan|ss)://""",
+            pattern = """^(vless|vmess|trojan|ss|wireguard|wg)://""",
             option = RegexOption.IGNORE_CASE
         )
         private val CONFIG_SCHEME_REGEX = Regex(
-            pattern = """(vless|vmess|trojan|ss)://[^\r\n<>'"`]+""",
+            pattern = """(vless|vmess|trojan|ss|wireguard|wg)://[^\r\n<>'"`]+""",
             option = RegexOption.IGNORE_CASE
         )
         private val HTTP_URL_REGEX = Regex(
@@ -199,6 +199,17 @@ class V2RayUriParser @Inject constructor() {
         if (clean.isEmpty() || clean.length > MAX_URI_LENGTH) return null
 
         return when {
+            clean.substringBefore("://").lowercase() in setOf("wg", "wireguard") ->
+                runCatching {
+                    val wg = WireGuardLink.parse(clean)
+                    val remark = wg.name.ifBlank { "${wg.host}:${wg.port}" }
+                    val geo = ServerGeoResolver.inferInitialGeo(remark = remark, host = wg.host, sni = "")
+                    V2RayConfigEntity(remark = remark.take(80), protocol = V2RayProtocol.WIREGUARD.name,
+                        host = wg.host, port = wg.port, network = "udp", security = "wireguard",
+                        credential = wg.privateKey, rawUri = clean, subscriptionId = subscriptionId,
+                        countryCode = geo.countryCode, isTunnel = geo.isTunnel)
+                }.getOrNull()
+
             clean.startsWith("vless://", ignoreCase = true) ->
                 parseVlessOrTrojan(clean, V2RayProtocol.VLESS, subscriptionId)
 
@@ -389,6 +400,7 @@ class V2RayUriParser @Inject constructor() {
 
         val encodedRemark = URLEncoder.encode(cleanRemark, Charsets.UTF_8.name())
         val rawUri = when (protocol) {
+            V2RayProtocol.WIREGUARD -> return null
             V2RayProtocol.VLESS, V2RayProtocol.TROJAN -> {
                 val scheme = protocol.scheme
                 val params = buildList {

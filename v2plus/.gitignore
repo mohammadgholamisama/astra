@@ -32,3 +32,5 @@ debug.keystore
 *.so
 *.apks
 *.xapk
+
+!/app/src/main/java/com/example/data/

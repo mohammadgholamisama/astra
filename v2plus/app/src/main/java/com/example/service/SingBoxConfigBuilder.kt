@@ -239,6 +239,7 @@ class SingBoxConfigBuilder @Inject constructor() {
         if (config.host.isBlank() || config.port !in 1..65535) return null
         return runCatching {
             val outbound = when (config.protocolEnum) {
+                V2RayProtocol.WIREGUARD -> return null
                 V2RayProtocol.VLESS -> buildVlessOutbound(config, tag)
                 V2RayProtocol.VMESS -> buildVmessOutbound(config, tag)
                 V2RayProtocol.TROJAN -> buildTrojanOutbound(config, tag)
