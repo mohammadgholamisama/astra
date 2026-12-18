@@ -974,7 +974,7 @@ export default function DashboardPage() {
               </Link>
               <Link to="/groups" className="board-chip">
                     <Layers size={16} strokeWidth={2.1} />
-                    <span>گروه‌ها</span>
+                    <span>دسته‌بندی‌ها</span>
                   </Link>
                   <Link to="/config-order" className="board-chip">
                     <ListOrdered size={16} strokeWidth={2.1} />
