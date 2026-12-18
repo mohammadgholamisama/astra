@@ -957,8 +957,6 @@ class MarzbanAdapter(BasePanelAdapter):
                 if resp.status_code not in (200, 204, 404):
                     ok, data = ok_json(resp)
                     err = err_msg(data, f"HTTP {resp.status_code}")
-                    if "not found" in err.lower():
-                        return AdapterResult(success=True)
                     last_err = err
                     if resp.status_code in (401, 403) and attempt < 1:
                         self._token = None
@@ -967,13 +965,12 @@ class MarzbanAdapter(BasePanelAdapter):
                         continue
                     return AdapterResult(success=False, error=err)
 
-                # Confirm removed. DELETE already accepted — soft on verify timeout.
+                # Only a confirmed absence releases the reserved name.
                 try:
                     client, headers = await self._authed()
                     check = await client.get(path, headers=headers, timeout=t)
                 except (asyncio.TimeoutError, httpx.TimeoutException):
-                    # DELETE returned 200/204/404; slow GET verify → treat as gone
-                    return AdapterResult(success=True)
+                    return AdapterResult(success=False, error="delete verification timeout")
                 if check.status_code == 404:
                     return AdapterResult(success=True)
                 if check.status_code in (200, 201):
@@ -982,8 +979,7 @@ class MarzbanAdapter(BasePanelAdapter):
                         await asyncio.sleep(0.1)
                         continue
                     return AdapterResult(success=False, error=last_err)
-                # Other codes after DELETE → treat as gone
-                return AdapterResult(success=True)
+                return AdapterResult(success=False, error=f"delete verification HTTP {check.status_code}")
             except Exception as e:
                 last_err = str(e).strip() or e.__class__.__name__
                 if "client has been closed" in last_err.lower() and attempt < 1:

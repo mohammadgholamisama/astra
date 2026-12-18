@@ -322,6 +322,7 @@ async def rebalance_once() -> dict[str, int]:
     from app.core.database import AsyncSessionLocal
     from app.models.panel import Panel, PanelType
     from app.models.worker import WorkerNode
+    from app.models.user import GroupRemoteCut, PanelRemoval
 
     stats = {
         "revoked": 0,
@@ -363,7 +364,11 @@ async def rebalance_once() -> dict[str, int]:
                         Panel.worker_id,
                         Panel.preferred_worker_id,
                     ).where(
-                        Panel.is_active.is_(True),
+                        # Removal disables the panel before remote cleanup. Keep
+                        # its worker lease eligible until all jobs are confirmed.
+                        Panel.is_active.is_(True)
+                        | select(PanelRemoval.panel_id).where(PanelRemoval.panel_id == Panel.id).exists()
+                        | select(GroupRemoteCut.id).where(GroupRemoteCut.panel_id == Panel.id).exists(),
                         Panel.type != PanelType.astra,
                     )
                 )

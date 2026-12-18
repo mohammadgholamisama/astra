@@ -367,6 +367,7 @@ export interface User {
   panel_accounts: PanelAccount[];
   created_at?: string;
   activated_at?: string | null;
+  limited_at?: string | null;
 }
 
 export interface FullSubscriptionResult {

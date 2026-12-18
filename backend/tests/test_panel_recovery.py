@@ -92,7 +92,8 @@ class PanelRecoveryTests(unittest.IsolatedAsyncioTestCase):
     def test_partial_and_recovered_readings(self):
         now = datetime.now(timezone.utc)
         acc = PanelAccount(user_id=1, used_traffic=100, last_remote_raw=100,
-                           last_sync_at=now, applied_coefficient=1)
+                           last_sync_at=now, reset_confirmed_at=int(now.timestamp()),
+                           applied_coefficient=1)
         dirty = set()
         for reading in (0, 50, 1024**3):
             bulk._apply_got_to_account(acc, reading, now=now, dirty=dirty)

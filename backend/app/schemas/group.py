@@ -99,3 +99,10 @@ class GroupMoveBody(BaseModel):
     """Move a sales group into a category, or null for default bucket."""
 
     category_id: int | None = None
+
+
+class GroupUserCounts(BaseModel):
+    targets: dict[int, int]
+    missing: dict[int, int]
+    categories: dict[int, int]
+    groups: dict[int, int]

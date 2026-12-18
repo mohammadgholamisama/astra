@@ -1,6 +1,6 @@
 import enum
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger,
@@ -41,6 +41,16 @@ class PanelAccountStatus(str, enum.Enum):
 
 def generate_sub_token() -> str:
     return secrets.token_urlsafe(24)
+
+
+class UsernameClaim(Base):
+    """Serialize creates and keep the name reserved until remote deletion."""
+    __tablename__ = "username_claims"
+
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reset_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    jobs: Mapped[list | None] = mapped_column(JSONType, nullable=True)
+    due: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
 
 
 class User(Base):
@@ -84,6 +94,7 @@ class User(Base):
         default=None,
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    limited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
@@ -95,6 +106,28 @@ class User(Base):
         order_by="UserGroup.sort_order, UserGroup.id",
     )
     panel_accounts = relationship("PanelAccount", back_populates="user", cascade="all, delete-orphan")
+
+
+@event.listens_for(User, "before_insert")
+def _reserve_username(mapper, connection, user):
+    connection.execute(UsernameClaim.__table__.insert().values(name=user.username.lower()))
+
+
+@event.listens_for(User, "after_delete")
+def _release_username(mapper, connection, user):
+    name = user.username.lower()
+    # Legacy databases may contain multiple spellings. Never merge those users.
+    connection.execute(UsernameClaim.__table__.delete().where(
+        UsernameClaim.name == name, UsernameClaim.due.is_(None),
+        ~select(User.id).where(func.lower(User.username) == name).exists(),
+    ))
+
+
+@event.listens_for(User, "before_insert")
+@event.listens_for(User, "before_update")
+def _record_quota_exhaustion(mapper, connection, user):
+    if inspect(user).attrs.status.history.has_changes():
+        user.limited_at = datetime.now(timezone.utc) if user.status == UserStatus.limited else None
 
 
 @event.listens_for(User, "before_update")
@@ -115,6 +148,29 @@ def _keep_published_usage_floor(mapper, connection, user):
     if stored is not None:
         # A concurrent reset invalidates a sample from the previous period.
         user.used_traffic = stored if stored < previous else max(stored, user.used_traffic)
+
+
+class PanelRemoval(Base):
+    """Keep the original panel and credentials until remote cleanup finishes."""
+    __tablename__ = "panel_removals"
+
+    panel_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    due: Mapped[int] = mapped_column(BigInteger, index=True)
+
+
+class GroupRemoteCut(Base):
+    """Committed intent survives group deletion and background restarts."""
+    __tablename__ = "group_remote_cuts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer)
+    user_id: Mapped[int] = mapped_column(Integer)
+    panel_id: Mapped[int] = mapped_column(Integer)
+    group_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(128))
+    remote_id: Mapped[str | None] = mapped_column(String(128))
+    endpoint: Mapped[str] = mapped_column(Text)
+    due: Mapped[int] = mapped_column(BigInteger, index=True)
 
 
 class PanelAccount(Base):
@@ -149,6 +205,7 @@ class PanelAccount(Base):
     # Last observed remote counter (high-water / reset detection). NULL = not primed.
     # On first schema sync we backfill last_remote_raw = used_traffic so existing
     # meters do not double-count when the delta pipeline starts.
+    reset_confirmed_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_remote_raw: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
     # Coefficient periods: past usage stays at old rate; only delta uses current coeff.
     # weighted = coeff_anchor_weighted + (raw - coeff_anchor_raw) * applied_coefficient

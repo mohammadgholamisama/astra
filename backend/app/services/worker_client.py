@@ -442,6 +442,10 @@ class WorkerRoutedAdapter:
         err = (res.error or "").strip()
         # Only transport / 5xx means agent down. 4xx = bad op/payload → local
         # fallback without marking the whole worker offline (was freezing create).
+        if op in {"reset_usage", "delete_user", "verified_reset_usage", "verified_delete_user", "probe_group_cut"} and err.startswith(("worker unreachable", "worker HTTP 5")):
+            # Unknown outcome. A local replay could reset fresh traffic or delete a replacement.
+            mark_worker_health(self._worker_id, False, err)
+            return res
         if err.startswith("worker unreachable"):
             mark_worker_health(self._worker_id, False, err)
             logger.warning(
@@ -460,6 +464,8 @@ class WorkerRoutedAdapter:
                 err[:160],
             )
             return None
+        if op in {"probe_group_cut", "delete_user", "verified_delete_user"} and err.startswith("worker HTTP 4"):
+            return AdapterResult(success=False, error="worker cleanup operation rejected")
         if err.startswith("worker HTTP 4"):
             # Unsupported type / bad request — use master, keep worker healthy.
             # Do NOT mark offline: that would freeze all create/delete/usage.
@@ -529,7 +535,7 @@ class WorkerRoutedAdapter:
             self._op_timeout = prev_to
         if self.require_worker:
             return got if got is not None else AdapterResult(success=False, error="worker unreachable")
-        if got is not None and got.success:
+        if got is not None and (got.success or op in {"delete_user", "verified_delete_user"}):
             return got
         if got is not None and not _is_transient_worker_err(got.error):
             # Definite panel rejection (auth, validation, already exists…) —
@@ -574,12 +580,22 @@ class WorkerRoutedAdapter:
     async def delete_user(
         self, username: str, remote_id: str | None = None
     ) -> AdapterResult:
-        return await self._mutate_failover(
-            "delete_user",
-            {"username": username, "remote_id": remote_id},
-            lambda: self._local.delete_user(username, remote_id),
-            worker_budget=12.0,
-        )
+        # Older workers reject the new operation before contacting the panel.
+        op = "verified_delete_user" if getattr(self._panel, "type", None) == "pasarguard" else "delete_user"
+        got = await self._via_worker(op, {"username": username, "remote_id": remote_id})
+        if got is None:
+            return AdapterResult(success=False, error="worker deletion unavailable")
+        return got
+
+    async def probe_group_cut(self, name: str) -> AdapterResult:
+        got = await self._via_worker("probe_group_cut", {"username": name})
+        if got is None or not got.success or not isinstance(got.raw, dict):
+            return AdapterResult(success=False, error="worker final meter unavailable")
+        if got.raw == {"absent": True}:
+            return AdapterResult(success=True)
+        if not got.raw.get("id") or not got.raw.get("username") or got.raw.get("meter") is not True:
+            return AdapterResult(success=False, error="incomplete worker final meter")
+        return got
 
     async def get_usage(
         self,
@@ -624,12 +640,15 @@ class WorkerRoutedAdapter:
     async def reset_usage(
         self, username: str, remote_id: str | None = None
     ) -> AdapterResult:
+        op = "verified_reset_usage" if getattr(self._panel, "type", None) == "pasarguard" else "reset_usage"
         got = await self._via_worker(
-            "reset_usage",
+            op,
             {"username": username, "remote_id": remote_id},
         )
         if got is not None:
             return got
+        if self.require_worker:
+            return AdapterResult(success=False, error="worker unreachable")
         return await self._local.reset_usage(username, remote_id)
 
     # ── Panel-edit helpers (not on worker wire protocol) ─────────────────

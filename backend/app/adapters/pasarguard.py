@@ -355,7 +355,7 @@ class PasarGuardAdapter(MarzbanAdapter):
                         return None
                     current = int(data["id"])
                     saved = str(hint or "").strip()
-                    if saved.isdigit() and int(saved) != current:
+                    if saved != uname and saved.isdigit() and int(saved) != current:
                         return None
                     return current if current > 0 else None
                 return None
@@ -427,6 +427,41 @@ class PasarGuardAdapter(MarzbanAdapter):
             success=False, remote_id=str(user_id), error=last_err
         )
 
+    async def probe_group_cut(self, name: str) -> AdapterResult:
+        """Read the final meter without expanding subscriptions. Only 404 means absent."""
+        from urllib.parse import quote
+
+        client, headers = await self._authed()
+        response = await client.get(f"/api/user/{quote(name, safe='')}", headers=headers, timeout=6)
+        if response.status_code == 404:
+            return AdapterResult(success=True)
+        ok, data = ok_json(response)
+        if not ok or not isinstance(data, dict) or data.get("used_traffic") is None:
+            return AdapterResult(success=False, error="final meter unavailable")
+        return AdapterResult(success=True, raw=data, used_traffic=int(data["used_traffic"]))
+
+    async def delete_user(
+        self, username: str, remote_id: str | None = None
+    ) -> AdapterResult:
+        """A delayed delete must never target a replacement with a different ID."""
+        name = username.strip()
+        saved = str(remote_id or "").strip()
+        if saved.isdigit() and saved != name:
+            try:
+                client, headers = await self._authed()
+                response = await client.get(
+                    f"/api/user/{name}", headers=headers, timeout=5.0
+                )
+                if response.status_code == 404:
+                    return AdapterResult(success=True)
+                ok, data = ok_json(response)
+                if (not ok or not isinstance(data, dict) or data.get("username") != name
+                        or str(data.get("id")) != saved):
+                    return AdapterResult(success=False, error="remote identity unconfirmed")
+            except Exception:
+                return AdapterResult(success=False, error="remote identity check failed")
+        return await super().delete_user(name, remote_id)
+
     async def reset_usage(
         self, username: str, remote_id: str | None = None
     ) -> AdapterResult:
@@ -439,45 +474,31 @@ class PasarGuardAdapter(MarzbanAdapter):
         uname = (username or "").strip()
         if not uname:
             return AdapterResult(success=False, error="username خالی است")
+        hint = remote_id if str(remote_id or "") != uname else None
+        uid = await self._resolve_numeric_user_id(uname, hint=hint)
+        if uid is None:
+            return AdapterResult(success=False, error="remote identity unconfirmed")
         # 1) zero remote counters (inherited Marzban path)
         res = await MarzbanAdapter.reset_usage(self, uname, remote_id)
-        # 2) always re-enable — even if reset body looked odd
-        uid: int | None = None
-        if remote_id and str(remote_id).strip().isdigit():
-            uid = int(str(remote_id).strip())
-        if uid is None and res.remote_id and str(res.remote_id).strip().isdigit():
-            uid = int(str(res.remote_id).strip())
-        if uid is None:
-            try:
-                uid = await self._resolve_numeric_user_id(uname, hint=remote_id)
-            except Exception:  # noqa: BLE001
-                uid = None
-        if uid is not None:
-            dis = await self._set_disabled_by_id(uid, False)
-            if not dis.success:
-                # Reset may have worked but user stays offline — surface enable fail.
-                return AdapterResult(
-                    success=False,
-                    remote_username=uname,
-                    remote_id=str(uid),
-                    used_traffic=res.used_traffic,
-                    error=(
-                        f"بازنشانی شد ولی روشن‌سازی پاسارگاد ناموفق: "
-                        f"{dis.error or 'unknown'}"
-                    ),
-                    raw=dis.raw,
-                )
-        # 3) fresh read so callers see post-reset used + active
-        try:
-            linked = await self.get_usage(uname, remote_id or (str(uid) if uid else None))
-            if linked.success:
-                if uid is not None:
-                    linked.remote_id = str(uid)
-                return linked
-        except Exception:  # noqa: BLE001
-            pass
-        if res.success and uid is not None:
-            res.remote_id = str(uid)
+        # A successful GET cannot prove a failed POST reset the counter.
+        if not res.success:
+            return res
+        # 2) re-enable only after reset was acknowledged
+        dis = await self._set_disabled_by_id(uid, False)
+        if not dis.success:
+            # Reset may have worked but user stays offline — surface enable fail.
+            return AdapterResult(
+                success=False,
+                remote_username=uname,
+                remote_id=str(uid),
+                used_traffic=res.used_traffic,
+                error=(
+                    f"بازنشانی شد ولی روشن‌سازی پاسارگاد ناموفق: "
+                    f"{dis.error or 'unknown'}"
+                ),
+                raw=dis.raw,
+            )
+        res.remote_id = str(uid)
         return res
 
     def _build_pg_body(self, payload: UserPayload, group_ids: list[int]) -> dict[str, Any]:
@@ -523,7 +544,25 @@ class PasarGuardAdapter(MarzbanAdapter):
                 pass
         return body
 
+    def _from_user_response(self, data: dict, fallback_username: str) -> AdapterResult:
+        # Marzban uses the name as ID. PasarGuard has a separate numeric key.
+        return self._from_pg_response(data, fallback_username)
+
+    async def get_usage(
+        self, username: str, remote_id: str | None = None, *, expand_links: bool = True
+    ) -> AdapterResult:
+        result = await super().get_usage(username, remote_id, expand_links=expand_links)
+        saved = str(remote_id or "").strip()
+        if result.success and saved != username and saved.isdigit() and result.remote_id != saved:
+            return AdapterResult(success=False, error="remote identity unconfirmed")
+        return result
+
     def _from_pg_response(self, data: dict, fallback: str) -> AdapterResult:
+        if data.get("username", fallback) != fallback:
+            return AdapterResult(success=False, error="remote username mismatch")
+        rid = str(data.get("id") or "")
+        if rid and (not rid.isdecimal() or int(rid) <= 0):
+            return AdapterResult(success=False, error="invalid remote ID")
         links = list(data.get("links") or [])
         sub = data.get("subscription_url")
         if sub and str(sub) not in links:
@@ -532,7 +571,7 @@ class PasarGuardAdapter(MarzbanAdapter):
             AdapterResult(
                 success=True,
                 remote_username=data.get("username", fallback),
-                remote_id=str(data.get("id") or data.get("username") or fallback),
+                remote_id=rid or None,
                 uuid=None,
                 links=links,
                 used_traffic=self._parse_used_traffic(data),
@@ -786,10 +825,35 @@ class PasarGuardAdapter(MarzbanAdapter):
         want_disabled = self._want_disabled(payload)
         cfg = payload.config or {}
         hint = cfg.get("_remote_id") or cfg.get("remote_id")
+        if str(hint or "") == payload.username:
+            hint = None
         freeze_only = bool(cfg.get("_freeze_only")) and want_disabled
         mod = AdapterResult(success=False, error="modify not attempted")
+        if cfg.get("_reset_quota_only") and not want_disabled:
+            uid = await self._resolve_numeric_user_id(payload.username, hint=hint)
+            if not uid:
+                return AdapterResult(success=False, error="remote identity not confirmed")
+            try:
+                client, headers = await self._authed()
+                response = await client.put(
+                    f"/api/user/{payload.username}", headers=headers,
+                    json={"data_limit": int(payload.data_limit or 0)}, timeout=10.0,
+                )
+                ok, data = ok_json(response)
+                if not ok:
+                    return AdapterResult(success=False, error=err_msg(data, f"HTTP {response.status_code}"))
+            except Exception:
+                return AdapterResult(success=False, error="reset quota update failed")
+            enabled = await self._set_disabled_by_id(uid, False)
+            if not enabled.success:
+                return enabled
+            return AdapterResult(success=True, remote_username=payload.username, remote_id=str(uid))
+
         group_ids: list[int] = []
         if not freeze_only:
+            if str(hint or "").isdigit():
+                if not await self._resolve_numeric_user_id(payload.username, hint=hint):
+                    return AdapterResult(success=False, error="remote identity not confirmed")
             try:
                 group_ids = await self._resolve_group_ids(payload)
                 body = self._build_pg_body(payload, group_ids)

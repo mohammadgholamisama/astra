@@ -97,6 +97,7 @@ async def publish_batch():
                     PanelAccount.group_id, PanelAccount.remote_id, PanelAccount.remote_username,
                     PanelAccount.status, PanelAccount.used_traffic, PanelAccount.applied_coefficient,
                     PanelAccount.coeff_anchor_raw, PanelAccount.coeff_anchor_weighted,
+                    PanelAccount.created_at, PanelAccount.last_sync_at, PanelAccount.last_remote_raw,
                 ))
             )
             for account in accounts:

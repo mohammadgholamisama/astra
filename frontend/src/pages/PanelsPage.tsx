@@ -1,3 +1,4 @@
+import { useRemoteCuts } from "../lib/useRemoteCuts";
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,6 +10,7 @@ import {
   FolderPlus,
   Gauge,
   GripVertical,
+  Layers,
   ListOrdered,
   Pencil,
   Plus,
@@ -24,7 +26,7 @@ import {
   Zap,
 } from "lucide-react";
 import Select from "../components/Select";
-import { api, ApiError, Panel, PanelCategory, PanelType } from "../lib/api";
+import { api, ApiError, Group, Panel, PanelCategory, PanelType } from "../lib/api";
 import { toFaDigits } from "../lib/format";
 
 type CatTab = null | number;
@@ -149,6 +151,7 @@ function inboundLabel(ib: InboundInfo) {
 
 export default function PanelsPage() {
   const qc = useQueryClient();
+  const cuts = useRemoteCuts();
   const [searchParams, setSearchParams] = useSearchParams();
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Panel | null>(null);
@@ -202,6 +205,21 @@ export default function PanelsPage() {
     queryKey: ["panel-categories"],
     queryFn: () => api<PanelCategory[]>("/api/admin/panel-categories"),
   });
+
+  const groupsQ = useQuery({
+    queryKey: ["groups"],
+    queryFn: () => api<Group[]>("/api/groups"),
+    enabled: data.length > 0,
+  });
+  const groupCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const group of groupsQ.data || []) {
+      for (const panelId of new Set(group.panels.map((link) => link.panel_id))) {
+        counts.set(panelId, (counts.get(panelId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [groupsQ.data]);
 
   const { data: siteSettings } = useQuery({
     queryKey: ["site-settings"],
@@ -741,12 +759,14 @@ export default function PanelsPage() {
   });
 
   const remove = useMutation({
-    mutationFn: (id: number) => api(`/api/admin/panels/${id}`, { method: "DELETE" }),
+    mutationFn: (id: number) => api(`/api/admin/panels/${id}`, { method: "DELETE", timeoutMs: 60_000 }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["panels"] });
       qc.invalidateQueries({ queryKey: ["panel-categories"] });
       setConfirmPanel(null);
-      setMsg("پنل حذف شد");
+      void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
+      setMsg("درخواست حذف ثبت شد. پنل تا پایان پیگیری حساب‌ها خاموش می‌ماند.");
     },
     onError: (e: Error) => {
       setConfirmPanel(null);
@@ -1732,14 +1752,32 @@ export default function PanelsPage() {
                       <span className={`badge ${p.is_active ? "ok" : "err"}`}>
                         {p.is_active ? "روشن" : "خاموش"}
                       </span>
+                      {cuts.failed ? <span className="badge err">وضعیت حذف نامشخص</span> :
+                        cuts.panels.has(p.id) || cuts.removing.has(p.id) ?
+                          <span className="badge muted">
+                            {cuts.removing.has(p.id) ? "در حال حذف پنل" : "حذف حساب‌ها"}
+                            {cuts.panels.has(p.id) && ` · ${cuts.panels.get(p.id)?.toLocaleString("fa-IR")} در انتظار تأیید`}
+                          </span> : null}
                       <span className={`badge ${credOk ? "ok" : "err"}`}>{credLabel}</span>
+                      <Link
+                        to={`/groups?panel=${p.id}`}
+                        className="badge panel-groups-link"
+                        title={`نمایش گروه‌های متصل به ${p.name}`}
+                      >
+                        <Layers size={13} aria-hidden="true" />
+                        {groupsQ.isError
+                          ? "تعداد گروه نامشخص"
+                          : groupsQ.isFetching || !groupsQ.data
+                            ? "در حال دریافت گروه‌ها…"
+                            : `${toFaDigits(groupCounts.get(p.id) ?? 0)} گروه`}
+                      </Link>
                     </div>
                   </div>
                   <button
                     type="button"
                     className={`panel-power-btn${p.is_active ? " on" : ""}`}
                     disabled={
-                      toggleActive.isPending && toggleActive.variables?.id === p.id
+                      cuts.removing.has(p.id) || (toggleActive.isPending && toggleActive.variables?.id === p.id)
                     }
                     title={
                       p.is_active

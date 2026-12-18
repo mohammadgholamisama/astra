@@ -32,6 +32,8 @@ async def _amain() -> None:
     from app.services.worker_lease import ensure_lease_loop
     from app.services.worker_ops import bootstrap_worker_routes
 
+    from app.services.orchestrator import quota_edge_loop
+
     # Import loops from main (same implementations).
     from app.main import (
         _analytics_sample_loop,
@@ -82,7 +84,10 @@ async def _amain() -> None:
         await asyncio.sleep(delay)
         await coro()
 
+    from app.services.user_cleanup import cleanup_loop
+
     tasks = [
+        asyncio.create_task(quota_edge_loop(), name="astra-quota-edge"),
         asyncio.create_task(monitor_loop(), name="astra-resource-alerts"),
         asyncio.create_task(
             _sub_cluster_dns_failover_loop(), name="astra-sub-cluster-dns-failover"
@@ -102,6 +107,7 @@ async def _amain() -> None:
         asyncio.create_task(
             _delayed(_analytics_sample_loop, 25), name="astra-analytics-sample"
         ),
+        asyncio.create_task(cleanup_loop(), name="astra-user-cleanup"),
         asyncio.create_task(_auto_retry_errors_loop(), name="astra-auto-retry-errors"),
         asyncio.create_task(
             _delayed(_outbound_health_loop, 120), name="astra-outbound-health"

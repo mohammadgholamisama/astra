@@ -1,3 +1,4 @@
+import { useRemoteCuts } from "../lib/useRemoteCuts";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +22,107 @@ import { toFaDigits } from "../lib/format";
 
 /** Active tab: null = default «همه گروه‌ها» (uncategorized) */
 type CatTab = null | number;
+
+type GroupUserCounts = {
+  targets: Record<number, number>;
+  missing: Record<number, number>;
+  categories: Record<number, number>;
+  groups: Record<number, number>;
+};
+
+function UserCountBadge({ count, failed, scope }: {
+  count?: number;
+  failed: boolean;
+  scope: "category" | "group";
+}) {
+  const title = failed
+    ? "دریافت تعداد کاربران ناموفق بود"
+    : count == null
+      ? "در حال دریافت تعداد کاربران"
+      : scope === "category"
+        ? "کاربران یکتای عضو گروه‌های این دسته"
+        : "همهٔ کاربران عضو این گروه، از هر دسته";
+  const suffix = scope === "category" ? "کاربر" : "عضو";
+  const value = failed || count == null ? "—" : `${count.toLocaleString("fa-IR")} ${suffix}`;
+  return (
+    <span className="groups-user-count" title={title} aria-label={value === "—" ? title : `${title}، ${value}`}>
+      {value}
+    </span>
+  );
+}
+
+type PanelAudit = {
+  busy?: boolean;
+  available: boolean;
+  complete: boolean;
+  expected: number;
+  confirmed: number;
+  unconfirmed: number;
+  link_ready: number;
+};
+
+function GroupCoverage({ group, counts, applied }: {
+  group: Group; counts?: GroupUserCounts; applied?: number;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (applied) setOpen(true);
+  }, [applied]);
+  const target = counts?.targets?.[group.id];
+  const missing = counts?.missing?.[group.id];
+  const audit = useQuery<{ name: string; data: PanelAudit | null; time: string }[]>({
+    queryKey: ["group-audit", group.id, group.panels.map(p => p.panel_id), applied],
+    enabled: open && !group.is_disabled,
+    refetchInterval: (q) => q.state.data?.some(r => r.data?.busy) ? 15_000 : false,
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      const results: { name: string; data: PanelAudit | null; time: string }[] = [];
+      if (applied && Date.now() - applied < 2000) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+      for (const p of group.panels) {
+        if (signal.aborted) throw new Error("لغو شد");
+        const data = await api<PanelAudit>(`/api/group/${group.id}/coverage/${p.panel_id}`, { signal })
+          .catch(() => null);
+        results.push({ name: p.panel_name || `پنل ${p.panel_id}`, data,
+          time: new Date().toLocaleTimeString("fa-IR") });
+        if (data?.busy) return results.slice(-1);
+      }
+      return results;
+    },
+  });
+  const num = (n?: number) => n == null ? "—" : n.toLocaleString("fa-IR");
+  if (group.is_disabled) return null;
+  return <>
+    {group.category_id != null && <>
+      <span className="badge muted" title="کاربران ثبت‌شده با این دسته، شامل حساب‌های غیرفعال">
+        هدف دسته {num(target)}
+      </span>
+      <span className={`badge ${missing == null || !target ? "muted" : missing ? "err" : "ok"}`}>
+        {missing == null ? "عضویت —" : !target ? "بدون هدف دسته" :
+          missing ? `${num(missing)} جا‌مانده` : "عضویت کامل در آسترا · ۰ جا‌مانده"}
+      </span>
+    </>}
+    {group.panels.length > 0 && <button type="button" className="btn ghost small"
+      disabled={audit.isFetching} onClick={() => open ? void audit.refetch() : setOpen(true)}>
+      {audit.isFetching ? "در حال بررسی پنل‌ها…" : open ? "بررسی دوباره" : "بررسی وجود حساب روی پنل‌ها"}
+    </button>}
+    {open && !audit.isFetching && <div style={{flexBasis:"100%", fontSize:13, lineHeight:2}}>
+      <div>حساب‌های مجاز از نظر زمان و حجم · در پاسارگاد عضویت در گروه‌های مقصد هم بررسی می‌شود</div>
+      {audit.isError ? "خطا در بررسی" : audit.data?.map(({name,data,time}, i) =>
+        <div key={i}><b dir="auto">{name}</b> · {time} · {" "}
+          {!data ? "ارتباط ناموفق" : data.busy ? "اعمال ادامه دارد، بررسی خودکار پس از پایان" : !data.available ? "پنل غیرفعال یا در دسترس نیست" :
+            <span className={`badge ${!data.complete || data.unconfirmed || data.link_ready < data.expected ? "err" : data.expected ? "ok" : "muted"}`}>
+              {num(data.confirmed)} از {num(data.expected)} تأیید شد
+              {data.unconfirmed > 0 && ` · ${num(data.unconfirmed)} تأییدنشده`}
+              {` · لینک آماده در آسترا ${num(data.link_ready)}`}
+              {!data.complete && " · برداشت ناقص"}
+            </span>}
+        </div>)}
+    </div>}
+  </>;
+}
 
 type InboundInfo = {
   id: number;
@@ -251,7 +353,10 @@ function mergeProtocols(prev: string[], next: string[], reseed: boolean): string
 
 export default function GroupsPage() {
   const qc = useQueryClient();
+  const cuts = useRemoteCuts();
   const [searchParams, setSearchParams] = useSearchParams();
+  const panelParam = Number(searchParams.get("panel"));
+  const panelFilter = Number.isSafeInteger(panelParam) && panelParam > 0 ? panelParam : null;
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<CatTab>(null);
@@ -286,17 +391,24 @@ export default function GroupsPage() {
   const seededRef = useRef<Set<number>>(new Set());
   const isEdit = editingId != null;
 
-  const { data: groups = [], isLoading } = useQuery({
+  const { data: groups = [], isLoading, isSuccess: groupsReady, isError: groupsFailed, refetch: refetchGroups } = useQuery({
     queryKey: ["groups"],
     queryFn: () => api<Group[]>("/api/groups"),
   });
-  const { data: categories = [] } = useQuery({
+  const { data: categories = [], isSuccess: categoriesReady } = useQuery({
     queryKey: ["group-categories"],
     queryFn: () => api<GroupCategory[]>("/api/group-categories"),
   });
   const { data: panels = [] } = useQuery({
     queryKey: ["panels"],
     queryFn: () => api<Panel[]>("/api/admin/panels"),
+  });
+
+  const userCounts = useQuery({
+    queryKey: ["group-user-counts"],
+    queryFn: () => api<GroupUserCounts>("/api/group-user-counts"),
+    enabled: groupsReady && categoriesReady,
+    refetchInterval: 30_000,
   });
 
   const panelMap = useMemo(() => Object.fromEntries(panels.map((p) => [p.id, p])), [panels]);
@@ -311,12 +423,28 @@ export default function GroupsPage() {
     [categories],
   );
   const searchQ = search.trim().toLowerCase();
+  const panelGroups = useMemo(
+    () => panelFilter == null ? [] : groups.filter((g) =>
+      g.panels.some((link) => link.panel_id === panelFilter)),
+    [groups, panelFilter],
+  );
+  const filteredPanelName = panelFilter == null ? "" :
+    panelMap[panelFilter]?.name ||
+    panelGroups.flatMap((g) => g.panels).find((link) => link.panel_id === panelFilter)?.panel_name ||
+    `#${panelFilter}`;
+  function clearPanelFilter() {
+    const next = new URLSearchParams(searchParams);
+    next.delete("panel");
+    setSearchParams(next);
+    setSearch("");
+  }
+
   const visibleGroups = useMemo(() => {
     const inTab =
       activeTab == null
         ? groups.filter((g) => g.category_id == null)
         : groups.filter((g) => g.category_id === activeTab);
-    const pool = searchQ ? groups : inTab;
+    const pool = panelFilter != null ? panelGroups : searchQ ? groups : inTab;
     const filtered = !searchQ
       ? pool
       : pool.filter((g) => {
@@ -352,7 +480,7 @@ export default function GroupsPage() {
       if (sa !== sb) return sa - sb;
       return a.id - b.id;
     });
-  }, [groups, activeTab, searchQ, panelMap, catNameById]);
+  }, [groups, activeTab, searchQ, panelMap, catNameById, panelFilter, panelGroups]);
 
   // If active category was deleted, fall back to default tab
   useEffect(() => {
@@ -368,7 +496,7 @@ export default function GroupsPage() {
     setDraggingId(null);
     dragGroupId.current = null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab]);
+  }, [activeTab, panelFilter]);
 
   function beginReorder() {
     if (searchQ) setSearch("");
@@ -654,7 +782,9 @@ export default function GroupsPage() {
         return list;
       });
       void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
       void qc.invalidateQueries({ queryKey: ["group-categories"] });
+      void qc.invalidateQueries({ queryKey: ["group-user-counts"] });
       resetModal();
     },
   });
@@ -665,8 +795,10 @@ export default function GroupsPage() {
       // for large membership tables (was 20s — timed out after panel unlink).
       api(`/api/group/${id}`, { method: "DELETE", timeoutMs: 60_000 }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
       qc.invalidateQueries({ queryKey: ["group-categories"] });
+      void qc.invalidateQueries({ queryKey: ["group-user-counts"] });
       setConfirmGroup(null);
     },
   });
@@ -678,8 +810,10 @@ export default function GroupsPage() {
         body: JSON.stringify({ category_id }),
       }),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
       qc.invalidateQueries({ queryKey: ["group-categories"] });
+      void qc.invalidateQueries({ queryKey: ["group-user-counts"] });
       setMoveGroup(null);
     },
   });
@@ -704,6 +838,7 @@ export default function GroupsPage() {
     },
     onSuccess: (cat) => {
       qc.invalidateQueries({ queryKey: ["group-categories"] });
+      void qc.invalidateQueries({ queryKey: ["group-user-counts"] });
       setCatModal(null);
       setCatName("");
       if (catModal === "create") setActiveTab(cat.id);
@@ -714,7 +849,9 @@ export default function GroupsPage() {
     mutationFn: (id: number) => api(`/api/group-categories/${id}`, { method: "DELETE" }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["group-categories"] });
-      qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["group-user-counts"] });
+      void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
       setActiveTab(null);
       setCatModal(null);
     },
@@ -734,6 +871,7 @@ export default function GroupsPage() {
     },
   });
 
+  const [appliedAt, setAppliedAt] = useState<Record<number, number>>({});
   const [resyncingGroupId, setResyncingGroupId] = useState<number | null>(null);
   const resyncGroup = useMutation({
     mutationFn: (id: number) =>
@@ -744,7 +882,9 @@ export default function GroupsPage() {
     onMutate: (id) => {
       setResyncingGroupId(id);
     },
-    onSuccess: (res) => {
+    onSuccess: (res, id) => {
+      setAppliedAt(prev => ({ ...prev, [id]: Date.now() }));
+      void userCounts.refetch();
       window.alert(
         (res.detail || "اعمال تغییرات پنل شروع شد") +
           "\n\nپیشرفت زنده در داشبورد:\n" +
@@ -788,6 +928,7 @@ export default function GroupsPage() {
         });
       });
       void qc.invalidateQueries({ queryKey: ["groups"] });
+      void qc.invalidateQueries({ queryKey: ["remote-cuts"] });
       setReorderMode(false);
       setReorderIds([]);
       setMsg("ترتیب گروه‌ها ذخیره شد");
@@ -1071,6 +1212,18 @@ export default function GroupsPage() {
         </p>
       )}
 
+      {panelFilter != null && (
+        <div className="panels-reorder-banner panel-groups-filter">
+          <Layers size={17} aria-hidden="true" />
+          <span>
+            گروه‌های متصل به <b dir="auto">{filteredPanelName}</b>
+          </span>
+          <button type="button" className="btn ghost sm" onClick={clearPanelFilter}>
+            <X size={14} /> حذف فیلتر پنل
+          </button>
+        </div>
+      )}
+
       <div className="toolbar">
         <div className="admin-search">
           <Search size={16} strokeWidth={2} />
@@ -1093,7 +1246,15 @@ export default function GroupsPage() {
           )}
         </div>
         <span className="muted">
-          {searchQ
+          {panelFilter != null
+            ? groupsFailed
+              ? "دریافت گروه‌ها ناموفق بود"
+              : !groupsReady
+                ? "در حال دریافت گروه‌ها…"
+                : searchQ
+                  ? `${toFaDigits(visibleGroups.length)} از ${toFaDigits(panelGroups.length)} گروه`
+                  : `${toFaDigits(panelGroups.length)} گروه`
+            : searchQ
             ? `${toFaDigits(visibleGroups.length)} از ${toFaDigits(groups.length)} گروه`
             : (
               <>
@@ -1103,7 +1264,7 @@ export default function GroupsPage() {
               </>
             )}
         </span>
-        {reorderMode ? (
+        {panelFilter != null ? null : reorderMode ? (
           <>
             <button
               type="button"
@@ -1149,7 +1310,7 @@ export default function GroupsPage() {
         )}
       </div>
 
-      {reorderMode ? (
+      {panelFilter == null && reorderMode ? (
         <div className="panels-reorder-banner" role="status">
           <GripVertical size={16} />
           <span>
@@ -1158,7 +1319,7 @@ export default function GroupsPage() {
         </div>
       ) : null}
 
-      <div className="groups-cat-bar" role="tablist" aria-label="دسته‌بندی گروه‌ها">
+      {panelFilter == null && <div className="groups-cat-bar" role="tablist" aria-label="دسته‌بندی گروه‌ها">
         <button
           type="button"
           role="tab"
@@ -1167,7 +1328,7 @@ export default function GroupsPage() {
           onClick={() => setActiveTab(null)}
         >
           همه گروه‌ها
-          <span className="groups-cat-count">{toFaDigits(uncategorizedCount)}</span>
+          <span className="groups-cat-count">{toFaDigits(uncategorizedCount)} گروه</span>
         </button>
         {categories.map((c) => (
           <button
@@ -1184,7 +1345,9 @@ export default function GroupsPage() {
             title="دبل‌کلیک برای ویرایش نام"
           >
             {c.name}
-            <span className="groups-cat-count">{toFaDigits(c.groups_count)}</span>
+            <span className="groups-cat-count" title="تعداد گروه‌ها">{toFaDigits(c.groups_count)} گروه</span>
+            <UserCountBadge count={userCounts.data?.categories[c.id]} failed={userCounts.isError}
+              scope="category" />
           </button>
         ))}
         <button
@@ -1224,12 +1387,29 @@ export default function GroupsPage() {
             {resyncCat.isPending ? "همگام‌سازی…" : "همگام‌سازی ساب کاربران"}
           </button>
         )}
-      </div>
+      </div>}
 
-      {isLoading ? (
+      {panelFilter != null && groupsFailed ? (
+        <div className="admin-empty">
+          <p>دریافت فهرست گروه‌های پنل ناموفق بود</p>
+          <button type="button" className="btn ghost" onClick={() => void refetchGroups()}>
+            تلاش دوباره
+          </button>
+        </div>
+      ) : isLoading ? (
         <div className="admin-skel">
           <div className="admin-skel-card" />
           <div className="admin-skel-card" />
+        </div>
+      ) : panelFilter != null && visibleGroups.length === 0 ? (
+        <div className="admin-empty groups-empty-tab">
+          <Layers size={32} strokeWidth={1.4} />
+          <p>{searchQ && panelGroups.length > 0 ? "گروهی با این جستجو پیدا نشد" : "این پنل به هیچ گروهی متصل نیست"}</p>
+          {searchQ && panelGroups.length > 0 && (
+            <button type="button" className="btn ghost" onClick={() => setSearch("")}>
+              پاک کردن جستجو
+            </button>
+          )}
         </div>
       ) : groups.length === 0 ? (
         <div className="admin-empty">
@@ -1259,7 +1439,7 @@ export default function GroupsPage() {
             </button>
           )}
         </div>
-      ) : reorderMode ? (
+      ) : panelFilter == null && reorderMode ? (
         <div className="panels-reorder-list" role="list" aria-label="مرتب‌سازی گروه‌ها">
           {reorderGroups.map((g, index) => {
             const panelN = (g.panels || []).length;
@@ -1364,6 +1544,8 @@ export default function GroupsPage() {
                     <ChevronDown size={16} />
                   </button>
                 </div>
+                <UserCountBadge count={userCounts.data?.groups[g.id]} failed={userCounts.isError}
+                  scope="group" />
                 <span className="badge muted">{toFaDigits(panelN)} پنل</span>
                 <span className={`badge ${g.is_disabled ? "err" : "ok"}`}>
                   {g.is_disabled ? "غیرفعال" : "فعال"}
@@ -1391,14 +1573,21 @@ export default function GroupsPage() {
                   <span className={`badge ${g.is_disabled ? "err" : "ok"}`}>
                     {g.is_disabled ? "غیرفعال" : "فعال"}
                   </span>
-                  {searchQ ? (
+                  {searchQ || panelFilter != null ? (
                     <span className="badge muted">
                       {g.category_id == null
                         ? "بدون دسته"
                         : catNameById.get(g.category_id) || `دسته #${g.category_id}`}
                     </span>
                   ) : null}
+                  <UserCountBadge count={userCounts.data?.groups[g.id]} failed={userCounts.isError}
+                    scope="group" />
                   <span className="badge muted">{toFaDigits((g.panels || []).length)} پنل</span>
+                  {cuts.failed ? <span className="badge err">وضعیت حذف نامشخص</span> :
+                    cuts.groups.has(g.id) && <span className="badge muted">
+                      {cuts.groups.get(g.id)?.toLocaleString("fa-IR")} حذف در انتظار تأیید پنل
+                    </span>}
+                  <GroupCoverage group={g} applied={appliedAt[g.id]} counts={userCounts.isError ? undefined : userCounts.data} />
                   {(g.config_tag || "").trim() ? (
                     <span className="badge muted" dir="ltr">
                       {(g.config_tag || "").trim()}

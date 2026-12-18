@@ -4,7 +4,7 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, literal, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.models.group import Group, GroupCategory, GroupPanel, UserGroup
 from app.models.group_config import GroupConfigItem
 from app.models.panel import Panel
+from app.models.user import User
 from app.schemas.group import (
     GroupCategoryCreate,
     GroupCategoryOut,
@@ -23,6 +24,7 @@ from app.schemas.group import (
     GroupPanelOut,
     GroupReorderBody,
     GroupUpdate,
+    GroupUserCounts,
 )
 from app.services.group_configs import sample_username_for_group
 from app.services.link_remark import normalize_notices
@@ -496,6 +498,14 @@ async def _ensure_category(db: AsyncSession, category_id: int | None) -> int | N
 
 
 async def _set_panels(db: AsyncSession, group: Group, panels: list) -> None:
+    from app.models.user import PanelRemoval
+
+    requested = sorted({int(item.panel_id) for item in panels})
+    if requested:
+        await db.execute(select(Panel.id).where(Panel.id.in_(requested)).order_by(Panel.id)
+                         .with_for_update(read=True))
+        if await db.scalar(select(PanelRemoval.panel_id).where(PanelRemoval.panel_id.in_(requested))):
+            raise HTTPException(status_code=409, detail="پنل در حال حذف است")
     # Explicit query — never lazy-load panel_links in async (MissingGreenlet)
     existing = await db.execute(select(GroupPanel).where(GroupPanel.group_id == group.id))
     for link in existing.scalars().all():
@@ -557,6 +567,55 @@ async def list_group_categories(
         )
         for c in rows
     ]
+
+
+@router.get("/api/group-user-counts", response_model=GroupUserCounts)
+async def group_user_counts(
+    db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+) -> GroupUserCounts:
+    """Count distinct users in each group and across the groups of each category."""
+    categories = (
+        select(literal("category"), GroupCategory.id, func.count(func.distinct(User.id)))
+        .outerjoin(Group, Group.category_id == GroupCategory.id)
+        .outerjoin(UserGroup, UserGroup.group_id == Group.id)
+        .outerjoin(User, User.id == UserGroup.user_id)
+        .group_by(GroupCategory.id)
+    )
+    groups = (
+        select(literal("group"), Group.id, func.count(func.distinct(User.id)))
+        .outerjoin(UserGroup, UserGroup.group_id == Group.id)
+        .outerjoin(User, User.id == UserGroup.user_id)
+        .group_by(Group.id)
+    )
+    from app.services.group_coverage import membership_counts
+
+    coverage = membership_counts().subquery()
+    rows = (await db.execute(union_all(
+        categories, groups,
+        select(literal("target"), coverage.c.id, coverage.c.target),
+        select(literal("missing"), coverage.c.id, coverage.c.missing),
+    ))).all()
+    return GroupUserCounts(
+        targets={i: n for k, i, n in rows if k == "target"},
+        missing={i: n for k, i, n in rows if k == "missing"},
+        categories={item_id: count for kind, item_id, count in rows if kind == "category"},
+        groups={item_id: count for kind, item_id, count in rows if kind == "group"},
+    )
+
+
+@router.get("/api/group/{group_id}/coverage/{panel_id}")
+async def group_panel_coverage(
+    group_id: int, panel_id: int, db: AsyncSession = Depends(get_db),
+    _admin=Depends(get_current_admin),
+) -> dict:
+    from app.services.group_coverage import audit_panel
+
+    try:
+        return await audit_panel(db, group_id, panel_id)
+    except Exception as exc:
+        logger.warning("coverage group=%s panel=%s failed %s", group_id, panel_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="بررسی پنل کامل نشد") from None
 
 
 @router.post("/api/group-categories", response_model=GroupCategoryOut)
@@ -875,7 +934,7 @@ async def resync_group_users(
 
     from app.models.user import PanelAccount, PanelAccountStatus
 
-    group = await db.get(Group, group_id)
+    group = await db.get(Group, group_id, with_for_update=True)
     if not group:
         raise HTTPException(status_code=404, detail="گروه پیدا نشد")
     ug = await db.execute(
@@ -904,9 +963,11 @@ async def resync_group_users(
         ).all()
         if pid is not None
     }
+    from app.services.orchestrator import _needs_remote_retirement
+
     orphan_q = select(PanelAccount.panel_id).where(
         PanelAccount.group_id == int(group_id),
-        PanelAccount.status != PanelAccountStatus.deleted,
+        _needs_remote_retirement(),
     )
     if desired_pids:
         orphan_q = orphan_q.where(PanelAccount.panel_id.notin_(sorted(desired_pids)))
@@ -917,6 +978,15 @@ async def resync_group_users(
             if p is not None
         }
     )
+
+    if removed_panel_ids:
+        from app.services.orchestrator import clear_group_panel_share_links
+        from app.api.subscription import invalidate_user_feed_cache
+
+        touched = await clear_group_panel_share_links(db, group_id, removed_panel_ids)
+        await db.commit()
+        if touched:
+            invalidate_user_feed_cache(*touched)
 
     if group_resync_in_progress(group_id):
         return {
@@ -1070,18 +1140,9 @@ async def update_group(
         # commit + invalidate) has empty links — claim_keys also drop, but
         # clearing links beats any stale in-memory graph / hydrate race.
         if removed_panel_ids:
-            try:
-                from app.services.orchestrator import clear_group_panel_share_links
+            from app.services.orchestrator import clear_group_panel_share_links
 
-                await clear_group_panel_share_links(
-                    db, int(group_id), removed_panel_ids
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "clear links on group %s remove panels %s",
-                    group_id,
-                    removed_panel_ids,
-                )
+            await clear_group_panel_share_links(db, int(group_id), removed_panel_ids, explicit_unlink=True)
     # Disable/enable also affects category-bound membership (enabled-only)
     if body.is_disabled is not None and old_cat is not None:
         cat_changed = True

@@ -91,7 +91,8 @@ _BULK_NAME_THRESHOLD = 5  # >5 targets → bulk /api/users list + in-memory filt
 # Create/modify must not starve behind warm/cold HTTP storms on the same panels.
 _CREATE_INFLIGHT = 0
 _CREATE_SEM = asyncio.Semaphore(28)
-_MUTATE_OPS = frozenset({"create_user", "modify_user", "delete_user"})
+_CUT_PROBE_SEM = asyncio.Semaphore(10)
+_MUTATE_OPS = frozenset({"create_user", "modify_user", "delete_user", "verified_delete_user"})
 
 app = FastAPI(title="Astra Worker", version=WORKER_VERSION)
 
@@ -128,6 +129,36 @@ async def _http_cmds() -> httpx.AsyncClient:
     if _HTTP_CMDS is None or _HTTP_CMDS.is_closed:
         _HTTP_CMDS = _new_http(max_conn=12, timeout=25.0)
     return _HTTP_CMDS
+
+
+_RECENT_CREATES: dict[tuple[int, str], float] = {}
+
+
+def _remember_created(pid: int, name: str) -> None:
+    if not pid or not name:
+        return
+    _USAGE_404.pop((pid, name.lower()), None)
+    if len(_RECENT_CREATES) >= 1024:
+        _RECENT_CREATES.pop(next(iter(_RECENT_CREATES)))
+    _RECENT_CREATES[pid, name] = time.monotonic() + 120
+
+
+def _recent_create_probes() -> list[dict[str, Any]]:
+    now = time.monotonic()
+    probes = []
+    counts: dict[int, int] = {}
+    for key, until in list(_RECENT_CREATES.items()):
+        if until <= now:
+            _RECENT_CREATES.pop(key, None)
+            continue
+        pid, name = key
+        if counts.get(pid, 0) >= 12:
+            continue
+        counts[pid] = counts.get(pid, 0) + 1
+        probes.append({"panel_id": pid, "remote_username": name})
+        # Rotate bounded probes during bulk creates.
+        _RECENT_CREATES[key] = _RECENT_CREATES.pop(key)
+    return probes
 
 
 def _usage_404_hit(pid: int, uname: str) -> bool:
@@ -429,6 +460,26 @@ async def exec_op(body: ExecBody, _auth: None = Depends(_require_token)):
                     remote_expire=None,
                     online_at=None,
                 )
+        elif op == "probe_group_cut":
+            from app.adapters.base import AdapterResult
+
+            name = str(args.get("username") or "").strip()
+            if not name or not callable(getattr(adapter, "probe_group_cut", None)):
+                raise HTTPException(status_code=400, detail="unsupported cleanup probe")
+            async with _CUT_PROBE_SEM:
+                result = await asyncio.wait_for(adapter.probe_group_cut(name), timeout=12)
+            if not result.success:
+                res = AdapterResult(success=False, error="final meter unavailable")
+            elif result.raw is None:
+                res = AdapterResult(success=True, raw={"absent": True})
+            else:
+                data = result.raw
+                # Do not forward subscription URLs, keys or free-form notes.
+                tag = str(data.get("note") or "").split(" | ")[0]
+                res = AdapterResult(success=True, used_traffic=result.used_traffic, raw={
+                    "id": data.get("id"), "username": data.get("username"), "meter": True,
+                    "note": tag if tag.startswith("Astra:") and not any(c.isspace() for c in tag) else "",
+                })
         elif op in _MUTATE_OPS:
             # Bounded fan-out + wall so create never hangs forever behind collect.
             from types import SimpleNamespace
@@ -605,7 +656,7 @@ async def exec_op(body: ExecBody, _auth: None = Depends(_require_token)):
             res = await adapter.get_subscription_links(
                 str(args.get("username") or ""), args.get("remote_id")
             )
-        elif op == "reset_usage":
+        elif op in {"reset_usage", "verified_reset_usage"}:
             res = await adapter.reset_usage(
                 str(args.get("username") or ""), args.get("remote_id")
             )
@@ -631,6 +682,10 @@ async def exec_op(body: ExecBody, _auth: None = Depends(_require_token)):
             res = await list_fn(**{k: v for k, v in args.items() if k in ("offset", "limit")})
         else:
             raise HTTPException(status_code=400, detail=f"unknown op: {op}")
+        if op == "create_user" and res.success:
+            _remember_created(int(body.panel.get("id") or 0), str(res.remote_username or "").strip())
+        if op in {"delete_user", "verified_delete_user"} and res.success:
+            _RECENT_CREATES.pop((int(body.panel.get("id") or 0), args.get("username")), None)
         return _result_json(res)
     except HTTPException:
         raise
@@ -1234,6 +1289,7 @@ async def _post_meter_chunks(
     dt_ms: int,
     full_sync: bool = False,
     mode: str | None = None,
+    sampled_at: int | None = None,
 ) -> int:
     """POST meters to master in gzip chunks over a keep-alive client."""
     import gzip
@@ -1252,7 +1308,7 @@ async def _post_meter_chunks(
         report_sem = _COLLECT_REPORT_SEM
     if not meters:
         return 0
-    sampled_at = int(time.time())
+    sampled_at = int(time.time()) if sampled_at is None else sampled_at
     ok_n = 0
     chunk = max(200, int(_METER_CHUNK))
     # Hot path uses the priority HTTP pool so cold waves never stall /sub.
@@ -1301,6 +1357,24 @@ async def _post_meter_chunks(
     return ok_n
 
 
+async def _report_quota_samples(
+    adapter: Any, pid: int, names: list[str], start: float, deadline: float,
+) -> int:
+    started = int(time.time())
+    usage = await _targeted_usage_map(
+        adapter, names, panel_id=pid, deadline=deadline, prefer_bulk=False, concurrency=8,
+        require_match=True,
+    )
+    if not usage:
+        return 0
+    return await _post_meter_chunks(
+        pid=pid, meters=[{"remote_username": name, "used_traffic": value}
+                         for name, value in usage.items()],
+        listed=len(usage), dt_ms=int((time.monotonic() - start) * 1000),
+        full_sync=False, mode="hot", sampled_at=started,
+    )
+
+
 async def _targeted_usage_map(
     adapter: Any,
     names: list[str],
@@ -1309,6 +1383,7 @@ async def _targeted_usage_map(
     panel_id: int = 0,
     deadline: float | None = None,
     prefer_bulk: bool | None = None,
+    require_match: bool = False,
 ) -> dict[str, int]:
     """Warm/Hot path — bulk list when >5 names; else exact get_usage only.
 
@@ -1351,7 +1426,7 @@ async def _targeted_usage_map(
             r = await _get_usage_exact(
                 adapter, uname, panel_id=pid, timeout=2.0
             )
-            if r is None:
+            if r is None or (require_match and getattr(r, "remote_username", None) != uname):
                 return
             out[uname] = max(0, int(getattr(r, "used_traffic", 0) or 0))
 
@@ -1706,6 +1781,7 @@ async def _priority_loop() -> None:
                     f"{MASTER_URL}/api/internal/worker/priority-probe",
                     headers={"Authorization": f"Bearer {WORKER_TOKEN}"},
                     params={"limit": _PRIO_FETCH_LIMIT},
+                    timeout=3.0,
                 )
                 if res.status_code == 200:
                     received_assignment = True
@@ -1733,7 +1809,8 @@ async def _priority_loop() -> None:
 
             by_panel: dict[int, list[str]] = {}
             seen: set[tuple[int, str]] = set()
-            for it in items:
+            quota_names: dict[int, set[str]] = {}
+            for it in items + _recent_create_probes():
                 if not isinstance(it, dict):
                     continue
                 try:
@@ -1760,6 +1837,8 @@ async def _priority_loop() -> None:
                 seen.add(key)
                 if _usage_404_hit(pid, name):
                     continue
+                if it.get("quota_probe"):
+                    quota_names.setdefault(pid, set()).add(name)
                 by_panel.setdefault(pid, []).append(name)
 
             panels_by_id = {
@@ -1791,6 +1870,16 @@ async def _priority_loop() -> None:
                         prio_deadline = time.monotonic() + float(
                             _PANEL_PRIO_TIMEOUT
                         )
+                        urgent = quota_names.get(pid, set())
+                        if urgent:
+                            # Send near-limit meters without waiting for the coldest
+                            # normal name. Keep the same per-panel wall and gates.
+                            sent = await _report_quota_samples(
+                                adapter, pid, [n for n in batch if n in urgent], t0,
+                                min(prio_deadline, time.monotonic() + 2.2),
+                            )
+                            sent_n += sent
+                            batch = [n for n in batch if n not in urgent]
                         usage = await _targeted_usage_map(
                             adapter,
                             batch,
@@ -1991,7 +2080,7 @@ async def _disable_one_account(acc: dict[str, Any], *, timeout: float = 4.0) -> 
     if not uname:
         return False
     pid = int(panel.get("id") or 0)
-    if pid and _usage_404_hit(pid, uname):
+    if pid and panel.get("type") != "pasarguard" and _usage_404_hit(pid, uname):
         _unpark_kill_account(acc)
         return True  # already known missing — done, never retry
     if pid and _kill_panel_blocked(pid):
@@ -2001,7 +2090,7 @@ async def _disable_one_account(acc: dict[str, Any], *, timeout: float = 4.0) -> 
     async with _kill_panel_sem(pid):
         try:
             adapter = _build_adapter(panel)
-            if used <= 0:
+            if used <= 0 and panel.get("type") != "pasarguard":
                 # Best-effort live read so we can clamp the remote cap.
                 try:
                     try:
@@ -2091,7 +2180,7 @@ async def _handle_kill_user(cmd: dict[str, Any]) -> None:
         panel = acc.get("panel") if isinstance(acc, dict) else None
         pid = int((panel or {}).get("id") or 0) if isinstance(panel, dict) else 0
         uname = str((acc or {}).get("remote_username") or "")
-        if pid and _usage_404_hit(pid, uname):
+        if pid and panel.get("type") != "pasarguard" and _usage_404_hit(pid, uname):
             skipped_404 += 1
             continue
         runnable.append(acc)
@@ -2106,6 +2195,10 @@ async def _handle_kill_user(cmd: dict[str, Any]) -> None:
             ok_n += 1
             continue
         fail_n += 1
+        # Central retries recheck eligibility after renewal. Never replay a
+        # stale PasarGuard disable from this worker's retry queue.
+        if (acc.get("panel") or {}).get("type") == "pasarguard":
+            continue
         # First retry after ~3s; up to 3 attempts total. Never for 404.
         _KILL_RETRY.append((time.monotonic() + _kill_backoff_delay(1), 1, acc))
     kill_log.info(

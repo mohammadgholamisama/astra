@@ -260,6 +260,7 @@ def to_user_response(
         note=user.note,
         created_at=created_at,
         activated_at=user.__dict__.get("activated_at"),
+        limited_at=user.__dict__.get("limited_at"),
         links=links,
         subscription_url=subscription_url(user),
         proxies=proxies,

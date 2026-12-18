@@ -36,7 +36,7 @@ type QualityWindow = {
     samples: number;
     responsive: number;
     run_count: number;
-    network_details: Array<{ name: string; source: string; samples: number; responsive: number }>;
+    network_details: Array<{ name: string; source: string; samples: number; responsive: number; last_seen?: number }>;
     latest_run: {
       selected: number;
       eligible: number;
@@ -95,11 +95,14 @@ function QualityStats() {
                 </tr>
                 {open && <tr id={`quality-device-${device.id}`}><td colSpan={5} className="quality-device-body">
                   <table className="quality-table" aria-label="نتایج به تفکیک اینترنت">
-                    <thead><tr><th>اپراتور</th><th>منبع تشخیص</th><th>نتیجه</th><th>پاسخ‌دار</th></tr></thead>
+                    <thead><tr><th>اپراتور</th><th>منبع تشخیص</th><th>نتیجه</th><th>پاسخ‌دار</th><th>آخرین دریافت</th></tr></thead>
                     <tbody>{device.network_details.map(row => <tr key={`${row.name}-${row.source}`}>
                       <th scope="row">{row.source === "legacy" ? "تأییدنشده" : row.name}</th>
                       <td title={row.source === "legacy" ? row.name : undefined}>{sources[row.source]}</td>
                       <td>{number(row.samples)}</td><td>{number(row.responsive)}</td>
+                      <td>{row.last_seen != null ? <time dateTime={new Date(row.last_seen * 1000).toISOString()}>
+                        {time(row.last_seen)}
+                      </time> : "—"}</td>
                     </tr>)}</tbody>
                   </table>
                   {test && <p>آخرین تست گروهی · {time(test.received)} · {number(test.samples)} از {number(test.measured)} نتیجه ثبت شد</p>}

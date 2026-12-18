@@ -363,13 +363,6 @@ def _account_lookup_keys(
     return out
 
 
-# After a real remote reset we store last_remote_raw≈0. Stale worker
-# meter_cache / cache-sync can still POST the pre-reset peak and revive it.
-# Reject multi-hundred-MB jumps up from a confirmed low watermark.
-_STALE_REVIVE_FLOOR = 50 * 1024 * 1024
-_STALE_REVIVE_JUMP = 200 * 1024 * 1024
-
-
 def _apply_got_to_account(
     acc: PanelAccount,
     got: int,
@@ -388,22 +381,11 @@ def _apply_got_to_account(
     before_raw = int(acc.used_traffic or 0)
     if got_i < before_raw:
         return 0
-    last_raw = getattr(acc, "last_remote_raw", None)
-    last_i = int(last_raw) if last_raw is not None else None
-    # Stale revive guard: we already synced a low watermark, then a cached
-    # pre-reset peak arrives (worker sqlite / cache-sync). Keep the low value.
-    # First-ever sync (last_sync_at is None) still accepts any live reading.
-    if (
-        not live_read
-        and getattr(acc, "last_sync_at", None) is not None
-        and last_i is not None
-        and last_i <= _STALE_REVIVE_FLOOR
-        and got_i >= last_i + _STALE_REVIVE_JUMP
-        and got_i > before_raw
-    ):
-        # Trigger a fresh, exact-name hot probe before accepting a cache jump.
-        dirty.add(int(acc.user_id))
-        acc.last_sync_at = now
+    reset_at = getattr(acc, "reset_confirmed_at", None)
+    if not live_read and reset_at is not None and now.timestamp() - reset_at < 120:
+        # Request a fresh probe instead of reviving a pre-reset cached meter.
+        if got_i > before_raw:
+            dirty.add(int(acc.user_id))
         return 0
     c = _norm_coeff(
         getattr(acc, "applied_coefficient", None)
@@ -656,6 +638,9 @@ async def apply_usage_map_to_panel(
             if not belongs or shared_hot:
                 continue
             c = _norm_coeff(getattr(tgt, "applied_coefficient", None) or 1.0)
+            reset_at = getattr(tgt, "reset_confirmed_at", None)
+            if reset_at is not None and sampled <= reset_at:
+                continue
             old_sync = tgt.last_sync_at
             if sampled and old_sync is not None and sampled < int(old_sync.timestamp()):
                 continue
@@ -692,7 +677,21 @@ async def apply_usage_map_to_panel(
         if i and i % 500 == 0:
             await asyncio.sleep(0)
 
-    if bulk_rows:
+    # SQLite persists the attached ORM rows directly. PostgreSQL uses guarded
+    # updates below, so the later ORM flush must not overwrite those counters.
+    postgres = db.get_bind().dialect.name == "postgresql"
+    if postgres and (bulk_rows or sync_touches):
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        changed = {row[0] for row in bulk_rows}
+        for acc, _ in rows:
+            if acc.id in changed:
+                set_committed_value(acc, "used_traffic", acc.used_traffic)
+                set_committed_value(acc, "last_remote_raw", acc.last_remote_raw)
+            if acc.id in changed or acc.id in sync_touches:
+                set_committed_value(acc, "last_sync_at", acc.last_sync_at)
+
+    if postgres and bulk_rows:
         from sqlalchemy import text
 
         for off in range(0, len(bulk_rows), 800):
@@ -724,12 +723,13 @@ async def apply_usage_map_to_panel(
                         END
                     FROM (VALUES {values_sql}) AS v(id, used, last, sample)
                     WHERE pa.id = v.id
+                      AND (pa.reset_confirmed_at IS NULL OR v.sample > pa.reset_confirmed_at)
                     """
                 ),
                 {"frozen": QUOTA_FROZEN_MARK},
             )
 
-    if sync_touches:
+    if postgres and sync_touches:
         from sqlalchemy import text
 
         uniq_touch = sorted(sync_touches.items())
@@ -743,6 +743,7 @@ async def apply_usage_map_to_panel(
                     SET last_sync_at = GREATEST(pa.last_sync_at, to_timestamp(v.sample))
                     FROM (VALUES {values_sql}) AS v(id, sample)
                     WHERE pa.id = v.id
+                      AND (pa.reset_confirmed_at IS NULL OR v.sample > pa.reset_confirmed_at)
                     """
                 ),
             )
@@ -840,6 +841,8 @@ async def heal_zero_accounts_via_get_usage(
         return set()
 
     jobs: list[tuple[int, int, list[str]]] = []
+    expected = {int(acc.id): (acc.remote_username, acc.remote_id) for acc, _ in rows}
+    pg = panel.type == PanelType.pasarguard
     for acc, astra_uname in rows:
         names = _remote_username_candidates(
             astra_username=str(astra_uname or ""),
@@ -853,6 +856,9 @@ async def heal_zero_accounts_via_get_usage(
             if getattr(acc, "group_id", None) is not None
             else None,
         )
+        if pg:
+            # Sibling group aliases can have independent traffic counters.
+            names = [acc.remote_username] if acc.remote_username else []
         if not names:
             continue
         jobs.append((int(acc.id), int(acc.user_id), names))
@@ -874,11 +880,13 @@ async def heal_zero_accounts_via_get_usage(
                         try:
                             res = await asyncio.wait_for(
                                 adapter.get_usage(  # type: ignore[call-arg]
-                                    name, name, expand_links=False
+                                    name, expected[aid][1] if pg else name, expand_links=False
                                 ),
                                 timeout=8.0,
                             )
                         except TypeError:
+                            if pg:
+                                continue
                             res = await asyncio.wait_for(
                                 adapter.get_usage(name, name),
                                 timeout=8.0,
@@ -919,7 +927,11 @@ async def heal_zero_accounts_via_get_usage(
         by_id = {int(a.id): a for a in accs}
         for aid, (got, hit_name) in found.items():
             acc = by_id.get(int(aid))
-            if acc is None:
+            if acc is None or acc.panel_id != pid or acc.status == PanelAccountStatus.deleted:
+                continue
+            if expected[aid] != (acc.remote_username, acc.remote_id):
+                continue
+            if pg and hit_name != acc.remote_username:
                 continue
             if hit_name and (acc.remote_username or "").strip() != hit_name:
                 acc.remote_username = hit_name

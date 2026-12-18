@@ -1006,7 +1006,11 @@ async def _update_panel_inner(
     body: PanelUpdate,
     db: AsyncSession,
 ) -> PanelOut:
-    panel = await db.get(Panel, panel_id)
+    from app.models.user import PanelRemoval
+
+    panel = await db.get(Panel, panel_id, with_for_update=True)
+    if await db.get(PanelRemoval, panel_id):
+        raise HTTPException(status_code=409, detail="در حال حذف حساب‌های این پنل")
     if not panel:
         raise HTTPException(status_code=404, detail="Panel not found")
     data = body.model_dump(exclude_unset=True)
@@ -1148,7 +1152,11 @@ async def set_panel_active(
           PasarGuard/Rebecca/Astra in the background.
     On  → background heal re-enables / provisions accounts on linked groups.
     """
-    panel = await db.get(Panel, panel_id)
+    from app.models.user import PanelRemoval
+
+    panel = await db.get(Panel, panel_id, with_for_update=True)
+    if await db.get(PanelRemoval, panel_id):
+        raise HTTPException(status_code=409, detail="در حال حذف حساب‌های این پنل")
     if not panel:
         raise HTTPException(status_code=404, detail="Panel not found")
     was_active = bool(panel.is_active)
@@ -1212,76 +1220,36 @@ async def _bg_heal_panel(panel_id: int) -> None:
         logger.exception("bg heal panel=%s failed", panel_id)
 
 
-@router.delete("/api/panel/{panel_id}")
-@router.delete("/api/admin/panels/{panel_id}")
+@router.get("/api/admin/remote-cuts")
+async def remote_cuts(db: AsyncSession = Depends(get_db), _admin=Depends(get_current_admin)):
+    from app.models.user import GroupRemoteCut, PanelRemoval
+
+    rows = (await db.execute(select(
+        GroupRemoteCut.panel_id, GroupRemoteCut.group_id, func.count()
+    ).group_by(GroupRemoteCut.panel_id, GroupRemoteCut.group_id))).all()
+    return {
+        "removing": list(await db.scalars(select(PanelRemoval.panel_id))),
+        "pending": [{"panel": pid, "group": gid, "count": n} for pid, gid, n in rows],
+    }
+
+
+@router.delete("/api/panel/{panel_id}", status_code=202)
+@router.delete("/api/admin/panels/{panel_id}", status_code=202)
 async def delete_panel(
     panel_id: int,
     db: AsyncSession = Depends(get_db),
     _admin=Depends(get_current_admin),
 ):
-    """Remove panel from Astra AFTER deleting its configs on the remote panel.
-
-    Every PanelAccount on this panel is deleted upstream (Marzban / PasarGuard /
-    Sanaei / Rebecca / Astra node) so old and new subs lose those configs and
-    remotes stay clean — even if the panel was already turned off.
-    """
-    from sqlalchemy import delete as sa_delete
-
-    from app.models.astra_outbound import AstraNodeClient, AstraOutbound
-    from app.models.group import GroupPanel
     from app.services.orchestrator import deprovision_all_accounts_on_panel
 
-    panel = await db.get(Panel, panel_id)
-    if not panel:
-        raise HTTPException(status_code=404, detail="Panel not found")
-
-    was_astra = panel.type == PanelType.astra
-    astra_meta = dict(panel.meta or {}) if was_astra else {}
-
-    # Drop group claims FIRST so collect_links claim_keys exclude this panel
-    # before the (possibly slow) remote deprovision finishes.
-    await db.execute(sa_delete(GroupPanel).where(GroupPanel.panel_id == panel_id))
-    await db.execute(sa_delete(AstraOutbound).where(AstraOutbound.panel_id == panel_id))
-    await db.execute(sa_delete(AstraNodeClient).where(AstraNodeClient.panel_id == panel_id))
     try:
-        await db.commit()
-    except Exception as exc:  # noqa: BLE001
-        await db.rollback()
-        logger.exception("delete panel=%s claim cleanup failed", panel_id)
-        raise HTTPException(status_code=500, detail=f"حذف پنل ناموفق: {exc}") from exc
-
-    # Clears links + marks deleted + commits + invalidates, then cuts remotes.
-    stats = await deprovision_all_accounts_on_panel(db, panel_id)
-
-    panel = await db.get(Panel, panel_id)
-    if panel is None:
-        return {
-            "detail": "Panel deleted",
-            "remote_deleted": stats.get("ok", 0),
-            "remote_failed": stats.get("fail", 0),
-            "accounts": stats.get("accounts", 0),
-        }
-    await db.delete(panel)
-    try:
-        await db.commit()
-    except Exception as exc:  # noqa: BLE001
-        await db.rollback()
-        logger.exception("delete panel=%s failed", panel_id)
-        raise HTTPException(status_code=500, detail=f"حذف پنل ناموفق: {exc}") from exc
-
-    if was_astra:
-        try:
-            from app.services import astra_node as astra_node_svc
-
-            await astra_node_svc.cleanup_panel_node(panel_id, astra_meta)
-        except Exception:  # noqa: BLE001
-            logger.exception("astra node cleanup panel=%s failed", panel_id)
-
+        stats = await deprovision_all_accounts_on_panel(db, panel_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Panel not found") from exc
     return {
-        "detail": "Panel deleted",
-        "remote_deleted": stats.get("ok", 0),
-        "remote_failed": stats.get("fail", 0),
-        "accounts": stats.get("accounts", 0),
+        "detail": "حذف پنل در صف پیگیری ثبت شد",
+        "remote_deleted": 0, "remote_failed": 0,
+        "remote_pending": stats["pending"], "accounts": stats["accounts"],
     }
 
 

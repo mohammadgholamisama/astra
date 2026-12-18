@@ -147,47 +147,27 @@ def enqueue_command(worker_id: int, cmd: dict[str, Any]) -> str:
         r = get_redis()
         if r is not None:
             key = _redis_key(wid)
+            pipe = r.pipeline()
             if kill_uid:
-                # Drop older pending KILL_USER for same user (exact JSON differs
-                # by id — scan + rewrite kept list).
-                try:
-                    existing = r.lrange(key, 0, 499) or []
-                    kept: list[Any] = []
-                    for item in existing:
-                        try:
-                            if isinstance(item, (bytes, bytearray)):
-                                obj = json.loads(item.decode("utf-8"))
-                            else:
-                                obj = json.loads(str(item))
-                            if _is_same_kill(obj, kill_uid):
-                                continue
-                            kept.append(item)
-                        except Exception:  # noqa: BLE001
-                            kept.append(item)
-                    pipe = r.pipeline()
-                    pipe.delete(key)
-                    # Newest kill at head; survivors keep relative order.
-                    pipe.lpush(key, raw)
-                    if kept:
-                        # re-append old items after the new head
-                        pipe.rpush(key, *kept)
-                    pipe.ltrim(key, 0, 399)
-                    pipe.expire(key, 300)
-                    pipe.execute()
-                    pushed = True
-                except Exception:  # noqa: BLE001
-                    r.lpush(key, raw)
-                    r.ltrim(key, 0, 399)
-                    r.expire(key, 300)
-                    pushed = True
-            else:
-                r.lpush(key, raw)
-                r.ltrim(key, 0, 399)
-                r.expire(key, 300)
-                pushed = True
+                # Remove exact stale entries only. Never rebuild a shared list:
+                # another producer may push or a worker may pop during LRANGE.
+                for item in r.lrange(key, 0, 399) or []:
+                    try:
+                        if _is_same_kill(json.loads(item), kill_uid):
+                            pipe.lrem(key, 1, item)
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+            pipe.lpush(key, raw)
+            pipe.ltrim(key, 0, 399)
+            pipe.expire(key, 300)
+            pipe.execute()
+            pushed = True
     except Exception:  # noqa: BLE001
         pass
-    # Always mirror in-process for local long-poll wakeups.
+    # A successful Redis push already wakes BLPOP. Mirroring it would replay
+    # a disable after the customer renewed or the original command completed.
+    if pushed:
+        return cid
     q = _QUEUES.setdefault(wid, [])
     if kill_uid:
         q[:] = [c for c in q if not _is_same_kill(c, kill_uid)]
@@ -197,9 +177,23 @@ def enqueue_command(worker_id: int, cmd: dict[str, Any]) -> str:
     if len(q) > 400:
         del q[400:]
     _event(wid).set()
-    if not pushed:
-        logger.debug("cmd queued in-memory only worker=%s op=%s", wid, payload.get("op"))
+    logger.debug("cmd queued in-memory only worker=%s op=%s", wid, payload.get("op"))
     return cid
+
+
+async def _current_commands(commands: list[dict]) -> list[dict]:
+    from sqlalchemy import select
+    from app.core.database import AsyncSessionLocal
+    from app.models.user import User
+    from app.services.freeze_policy import may_freeze
+
+    ids = {int(c["user_id"]) for c in commands if c.get("op") == "KILL_USER"}
+    if not ids:
+        return commands
+    async with AsyncSessionLocal() as db:
+        users = await db.scalars(select(User).where(User.id.in_(ids)))
+        eligible = {u.id for u in users if may_freeze(u)}
+    return [c for c in commands if c.get("op") != "KILL_USER" or int(c["user_id"]) in eligible]
 
 
 async def take_commands(
@@ -267,7 +261,10 @@ async def take_commands(
                         out.append(json.loads(str(nxt)))
                 except Exception:  # noqa: BLE001
                     continue
-        return out
+            # Long-poll only for the FIRST command, never for a full batch.
+            if out:
+                break
+        return await _current_commands(out)
 
     # In-memory long-poll with Event.
     ev = _event(wid)
@@ -279,7 +276,7 @@ async def take_commands(
                 del q[: len(chunk)]
                 if not q:
                     ev.clear()
-                return chunk
+                break
             ev.clear()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -288,6 +285,7 @@ async def take_commands(
             await asyncio.wait_for(ev.wait(), timeout=remaining)
         except asyncio.TimeoutError:
             return []
+    return await _current_commands(chunk)
 
 
 async def enqueue_kill_user(
@@ -377,6 +375,11 @@ async def enqueue_kill_user(
 
                 wid = lease_worker_for_panel(int(acc.panel_id))
             name = (acc.remote_username or "").strip() or str(acc.remote_id or "")
+            if panel.type.value == "pasarguard":
+                from app.services.orchestrator import remote_belongs_to_astra_user
+
+                if not remote_belongs_to_astra_user(user.username, name):
+                    continue
             uuid = (acc.uuid or "").strip()
             # Sanaei/some hosts identify by uuid only — never skip those.
             if (not name or name.startswith("{")) and not uuid:
@@ -419,39 +422,6 @@ async def enqueue_kill_user(
                 killed_account_ids.append(int(a["account_id"]))
             except Exception:  # noqa: BLE001
                 pass
-
-    # Strip share links immediately so /sub stops handing configs out.
-    # Do NOT stamp ASTRA_QUOTA_FROZEN here — that lied "frozen" while Worker
-    # queues lagged, blocked 180s cooldown retries, and left remotes enabled
-    # (testmmdddddd-class leak). Mark is set only after sync_modify succeeds.
-    try:
-        from sqlalchemy import update
-
-        async with AsyncSessionLocal() as db2:
-            await db2.execute(
-                update(PanelAccount)
-                .where(PanelAccount.user_id == uid)
-                .where(
-                    PanelAccount.status.in_(
-                        (
-                            PanelAccountStatus.active,
-                            PanelAccountStatus.error,
-                            PanelAccountStatus.pending,
-                        )
-                    )
-                )
-                .values(
-                    links=[],
-                    links_by_group=None,
-                )
-            )
-            await db2.commit()
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "link-strip after kill dispatch failed user=%s",
-            uid,
-            exc_info=True,
-        )
 
     # Slot already claimed at entry; on force refresh TTL unconditionally.
     if force:

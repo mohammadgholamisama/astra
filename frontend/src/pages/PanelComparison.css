@@ -46,3 +46,5 @@
 @media (max-width: 640px) {
   .pan-detail-modal .pan-chart-col:nth-child(even) > span { visibility: hidden; }
 }
+.meter-scroll td .meter-warn { color: #d98b22; }
+.meter-scroll td { vertical-align: top; font-variant-numeric: tabular-nums; }

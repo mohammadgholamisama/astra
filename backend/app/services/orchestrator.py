@@ -31,6 +31,7 @@ _locks_guard = asyncio.Lock()
 
 # Shared cap for parallel remote create/delete/modify (lazy-init for event loop)
 _panel_remote_sem: asyncio.Semaphore | None = None
+_quota_cut_sem = asyncio.Semaphore(32)
 # One admin/heal bulk retry at a time — avoids stampede on a recovering panel
 _bulk_retry_lock = asyncio.Lock()
 
@@ -1164,6 +1165,33 @@ def _fail_result(error: str) -> AdapterResult:
 _PROVISION_BUDGET_SOFT = "__PROVISION_BUDGET__"
 
 
+def _store_remote_identity(
+    account: PanelAccount, name: str | None, remote_id: str | None
+) -> None:
+    """Never carry an ID across aliases or replace a numeric ID with a name."""
+    previous = account.remote_id if account.remote_username == name else None
+    if remote_id == name and str(previous or "").isdigit():
+        remote_id = previous
+    account.remote_username = name
+    account.remote_id = remote_id or previous
+
+
+async def _queue_late_creation(
+    db: AsyncSession, account: PanelAccount, result: AdapterResult, fallback: str = ""
+) -> None:
+    """A create can complete after the original removal already observed a 404."""
+    if not result.success:
+        return
+    name = result.remote_username or fallback or account.remote_username
+    if not name or (account.remote_username and account.remote_username != name):
+        return
+    _store_remote_identity(account, name, result.remote_id)
+    account.links = []
+    account.links_by_group = {}
+    await db.flush()
+    await _queue_group_cuts(db, [account.id])
+
+
 async def provision_user_on_panels(
     db: AsyncSession,
     user: User,
@@ -1173,6 +1201,7 @@ async def provision_user_on_panels(
     overall_timeout: float | None = None,
     skip_astra_rebuild: bool = False,
     gaps_only: bool = False,
+    hydrate_group_id: int | None = None,
 ) -> list[PanelAccount]:
     """Create one remote account per (panel × group) in parallel.
 
@@ -1282,6 +1311,8 @@ async def provision_user_on_panels(
         if key in by_key:
             continue
         leg = legacy_by_panel.get(panel.id)
+        if leg is not None and leg.status == PanelAccountStatus.deleted:
+            continue  # Retired meters must never be reassigned to a new group.
         if leg is not None and leg.id not in claimed_legacy:
             leg.group_id = group_id
             by_key[key] = leg
@@ -1323,6 +1354,8 @@ async def provision_user_on_panels(
             remote_username=preferred,
             active_panel_count=max(1, len({int(p.id) for p, _c, _g in targets})),
         )
+        if not account.remote_username:
+            account.remote_username = payload.username
         jobs.append((account, panel, payload, gid))
 
     if not jobs:
@@ -1466,6 +1499,20 @@ async def provision_user_on_panels(
     accounts = [job[0] for job in jobs]
     async for indices in ready_batches(tasks, budget, stream=fast):
         now = datetime.now(timezone.utc)
+
+        indices = list(indices)
+        # Re-read under lock after HTTP. A cut committed during the request
+        # must win over the stale in-memory pending/active object.
+        states = {row.id: row for row in await db.execute(
+            select(PanelAccount.id, PanelAccount.status, PanelAccount.group_id)
+            .where(PanelAccount.id.in_([jobs[idx][0].id for idx in indices]))
+            .order_by(PanelAccount.id).with_for_update()
+        )}
+        retired = [row for row in states.values() if row.status == PanelAccountStatus.deleted]
+        assigned = set()
+        if retired:
+            assigned = set((await db.execute(select(GroupPanel.group_id, GroupPanel.panel_id)
+                .where(GroupPanel.group_id.in_([row.group_id for row in retired])))).all())
         for index in indices:
             account, panel, payload, gid = jobs[index]
             task = tasks[index]
@@ -1478,15 +1525,22 @@ async def provision_user_on_panels(
                     result = task.result()
                 except Exception as exc:
                     result = _fail_result(_exc_msg(exc) or "Panel error")
+            state = states.get(account.id)
+            if state is None:
+                continue
+            if (state.status == PanelAccountStatus.deleted
+                    and (state.group_id, panel.id) not in assigned):
+                await db.refresh(account)
+                await _queue_late_creation(db, account, result, payload.username)
+                continue
             coeff = coefficient_from_config(payload.config or {})
             if gid:
                 account.group_id = gid
             if result.success:
                 account.status = PanelAccountStatus.active
-                account.remote_username = (
+                _store_remote_identity(account, (
                     result.remote_username or payload.username or user.username
-                )
-                account.remote_id = result.remote_id or account.remote_id
+                ), result.remote_id)
                 account.uuid = result.uuid or account.uuid
                 account.links = result.links or account.links or []
                 account.links_by_group = None
@@ -1632,7 +1686,7 @@ async def provision_user_on_panels(
         if uid_safe:
             try:
                 await asyncio.wait_for(
-                    hydrate_share_links_pool_safe(uid_safe),
+                    hydrate_share_links_pool_safe(uid_safe, group_id=hydrate_group_id),
                     timeout=max(8.0, float(hydrate_budget)),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -1733,6 +1787,8 @@ async def provision_users_batch(
                 remote_username=preferred,
                 active_panel_count=max(1, len({int(p.id) for p, _c, _g in targets})),
             )
+            if not account.remote_username:
+                account.remote_username = payload.username
             jobs.append((account, panel, payload, user))
 
     if created_any:
@@ -1853,16 +1909,19 @@ async def provision_users_batch(
     ) -> str:
         try:
             async with AsyncSessionLocal() as sdb:
-                acc = await sdb.get(PanelAccount, int(account_id))
-                if acc is None or acc.status == PanelAccountStatus.deleted:
+                acc = await sdb.get(PanelAccount, int(account_id), with_for_update=True)
+                if acc is None:
+                    return "skip"
+                if acc.status == PanelAccountStatus.deleted:
+                    await _queue_late_creation(sdb, acc, result, preferred)
+                    await sdb.commit()
                     return "skip"
                 now = datetime.now(timezone.utc)
                 if result.success:
                     acc.status = PanelAccountStatus.active
-                    acc.remote_username = (
+                    _store_remote_identity(acc, (
                         result.remote_username or preferred or acc.remote_username
-                    )
-                    acc.remote_id = result.remote_id or acc.remote_id
+                    ), result.remote_id)
                     acc.uuid = result.uuid or acc.uuid
                     if result.links:
                         acc.links = result.links
@@ -2025,8 +2084,13 @@ async def _finish_leftover_provision(
             raw = exc
         try:
             async with AsyncSessionLocal() as db:
-                acc = await db.get(PanelAccount, account_id)
-                if acc is None or acc.status == PanelAccountStatus.deleted:
+                acc = await db.get(PanelAccount, account_id, with_for_update=True)
+                if acc is None:
+                    return
+                if acc.status == PanelAccountStatus.deleted:
+                    if isinstance(raw, AdapterResult):
+                        await _queue_late_creation(db, acc, raw)
+                        await db.commit()
                     return
                 uid = int(acc.user_id)
                 if isinstance(raw, Exception):
@@ -2057,10 +2121,9 @@ async def _finish_leftover_provision(
                     if result.success:
                         now = datetime.now(timezone.utc)
                         acc.status = PanelAccountStatus.active
-                        acc.remote_username = (
+                        _store_remote_identity(acc, (
                             result.remote_username or acc.remote_username
-                        )
-                        acc.remote_id = result.remote_id or acc.remote_id
+                        ), result.remote_id)
                         acc.uuid = result.uuid or acc.uuid
                         if result.links:
                             acc.links = result.links
@@ -2489,10 +2552,14 @@ async def _provision_account_now(account_id: int) -> bool:
                 result = await db.execute(
                     select(PanelAccount)
                     .where(PanelAccount.id == int(job["account_id"]))
-                    .options(selectinload(PanelAccount.panel))
+                    .options(selectinload(PanelAccount.panel)).with_for_update()
                 )
                 acc = result.scalar_one_or_none()
-                if acc is None or acc.status == PanelAccountStatus.deleted:
+                if acc is None:
+                    return False
+                if acc.status == PanelAccountStatus.deleted:
+                    await _queue_late_creation(db, acc, res, payload.username)
+                    await db.commit()
                     return False
                 now = datetime.now(timezone.utc)
                 panel_row = acc.panel
@@ -2500,12 +2567,11 @@ async def _provision_account_now(account_id: int) -> bool:
                     shares_ok = any(
                         is_share_link(str(x)) for x in (links or []) if x
                     )
-                    acc.remote_username = (
+                    _store_remote_identity(acc, (
                         res.remote_username
                         or payload.username
                         or job["astra_username"]
-                    )
-                    acc.remote_id = res.remote_id or acc.remote_id
+                    ), res.remote_id)
                     acc.uuid = res.uuid or acc.uuid
                     if links:
                         acc.links = links
@@ -4007,6 +4073,10 @@ async def complete_user_panel_coverage(
                     "rounds": rounds,
                     "done": False,
                 }
+            if user.status in (UserStatus.disabled, UserStatus.limited, UserStatus.expired):
+                break
+            if rounds == 1 and _close_to_limit(user):
+                watch_quota_edge(uid)
             if not gids:
                 gids = [
                     int(g.id)
@@ -4650,7 +4720,17 @@ async def reset_user_traffic_on_panels(
         .where(PanelAccount.user_id == user.id)
         .options(selectinload(PanelAccount.panel))
     )
-    accounts = list(result.scalars().all())
+    all_accounts = list(result.scalars().all())
+    accounts = [a for a in all_accounts if a.status != PanelAccountStatus.deleted]
+    uid, username = int(user.id), user.username
+
+    def confirmed(account: PanelAccount) -> None:
+        account.used_traffic = 0
+        account.last_remote_raw = 0
+        account.coeff_anchor_raw = 0
+        account.coeff_anchor_weighted = 0
+        account.reset_confirmed_at = int(time.time())
+
     if prefer_types:
         accounts = [
             a
@@ -4663,7 +4743,7 @@ async def reset_user_traffic_on_panels(
 
     sem = asyncio.Semaphore(max(1, int(concurrency)))
 
-    async def _one(account: PanelAccount) -> dict:
+    async def _one(account) -> dict:
         panel = account.panel
         name = panel.name if panel else f"#{account.panel_id}"
         if not panel or not panel.is_active:
@@ -4680,7 +4760,12 @@ async def reset_user_traffic_on_panels(
                 "ok": True,
                 "error": None,
             }
-        uname = (account.remote_username or user.username or "").strip()
+        uname = (account.remote_username or username or "").strip()
+        if panel.type == PanelType.pasarguard and (
+            not account.remote_username or not remote_belongs_to_astra_user(username, uname)
+        ):
+            return {"panel_id": account.panel_id, "panel_name": name,
+                    "ok": False, "error": "remote identity unconfirmed"}
         rid = account.remote_id or account.remote_username or uname
         # Astra: same-session reset (no SQLite lock / no xray unless enable flips)
         if panel.type == PanelType.astra:
@@ -4709,11 +4794,8 @@ async def reset_user_traffic_on_panels(
             except Exception as exc:  # noqa: BLE001
                 ok = False
                 err = _exc_msg(exc)
-            account.used_traffic = 0
-            account.last_remote_raw = 0
-            account.coeff_anchor_raw = 0
-            account.coeff_anchor_weighted = 0
             if ok:
+                confirmed(account)
                 account.status = PanelAccountStatus.active
                 account.error_message = None
                 account.last_sync_at = datetime.now(timezone.utc)
@@ -4745,11 +4827,8 @@ async def reset_user_traffic_on_panels(
                 await adapter.close()  # type: ignore[attr-defined]
             except Exception:
                 pass
-        account.used_traffic = 0
-        account.last_remote_raw = 0
-        account.coeff_anchor_raw = 0
-        account.coeff_anchor_weighted = 0
         if res.success:
+            confirmed(account)
             account.status = PanelAccountStatus.active
             account.error_message = None
             account.last_sync_at = datetime.now(timezone.utc)
@@ -4759,7 +4838,7 @@ async def reset_user_traffic_on_panels(
                 "ok": True,
                 "error": None,
             }
-        # Keep local zeros; mark error so UI «خطاها» + retry works
+        # Preserve the last confirmed counter on failure.
         err = res.error or "بازنشانی روی پنل ناموفق"
         account.status = PanelAccountStatus.error
         account.error_message = _format_remote_error(
@@ -4780,50 +4859,79 @@ async def reset_user_traffic_on_panels(
     other_accounts = [
         a for a in accounts if not a.panel or a.panel.type != PanelType.astra
     ]
-    outcomes: list[dict] = []
-    for a in astra_accounts:
-        outcomes.append(await _one(a))
-    if other_accounts:
-        outcomes.extend(await asyncio.gather(*[_one(a) for a in other_accounts]))
-    # Always clear Astra-side user totals even if only a subset of panels was reset
-    if panel_ids is None:
-        user.lifetime_used_traffic = int(user.lifetime_used_traffic or 0) + int(
-            user.used_traffic or 0
-        )
-        user.used_traffic = 0
-        if user.status == UserStatus.limited:
-            user.status = UserStatus.active
-        # Zero ALL panel accounts locally so weighted usage is 0 immediately
-        all_acc_result = await db.execute(
-            select(PanelAccount)
-            .where(PanelAccount.user_id == user.id)
-            .options(selectinload(PanelAccount.panel))
-        )
-        all_accounts = list(all_acc_result.scalars().all())
+    # Do not keep PostgreSQL idle during HTTP, or dirty a shared session from
+    # parallel tasks. Apply only confirmed results to the same account identity.
+    from types import SimpleNamespace
+
+    snapshot = [
+        SimpleNamespace(id=a.id, panel_id=a.panel_id, status=a.status,
+                        panel=_freeze_panel_for_bg(a.panel) if a.panel else None,
+                        remote_username=a.remote_username, remote_id=a.remote_id,
+                        uuid=a.uuid, group_id=a.group_id)
+        for a in other_accounts
+    ]
+    astra_ids = {a.id for a in astra_accounts}
+    if db.new or db.dirty or db.deleted:
+        raise RuntimeError("reset requires a clean session")
+    await db.rollback()
+    outcomes = list(await asyncio.gather(*[_one(a) for a in snapshot]))
+    all_accounts = list((await db.scalars(
+        select(PanelAccount).where(PanelAccount.user_id == uid)
+        .order_by(PanelAccount.id).with_for_update()
+        .options(selectinload(PanelAccount.panel))
+        .execution_options(populate_existing=True)
+    )).all())
+    user = await db.scalar(select(User).where(User.id == uid, User.username == username)
+                           .with_for_update().execution_options(populate_existing=True))
+    if user is None:
+        raise RuntimeError("reset owner changed")
+    previous = int(user.used_traffic or 0)
+    confirmed_ids: set[int] = set()
+    current = {a.id: a for a in all_accounts if a.status != PanelAccountStatus.deleted}
+    for old, outcome in zip(snapshot, outcomes):
+        account = current.get(old.id)
+        if account is None or any(getattr(account, key) != getattr(old, key)
+                                  for key in ("panel_id", "group_id", "remote_username", "remote_id", "uuid")):
+            outcome.update(ok=False, error="remote identity changed")
+            continue
+        if outcome["ok"]:
+            confirmed_ids.add(account.id)
+            confirmed(account)
+            account.status = PanelAccountStatus.active
+            account.error_message = None
+            account.last_sync_at = datetime.now(timezone.utc)
+        elif hasattr(old, "error_message") and old.status == PanelAccountStatus.error:
+            account.status = old.status
+            account.error_message = old.error_message
+    for aid in sorted(astra_ids):
+        if aid in current:
+            outcomes.append(await _one(current[aid]))
+            if outcomes[-1]["ok"]:
+                confirmed_ids.add(aid)
+    failed_ids = {int(o["panel_id"]) for o in outcomes if not o["ok"]}
+    ok_ids = {int(o["panel_id"]) for o in outcomes if o["ok"]}
+    if outcomes and not any(o["ok"] for o in outcomes):
+        await db.flush()
+        return outcomes
+    if not failed_ids and panel_ids is None and not prefer_types:
         for account in all_accounts:
             if account.status == PanelAccountStatus.deleted:
-                continue
-            account.used_traffic = 0
-            account.last_remote_raw = 0
-            account.coeff_anchor_raw = 0
-            account.coeff_anchor_weighted = 0
-            if account.status != PanelAccountStatus.active:
-                account.status = PanelAccountStatus.active
-            if (account.error_message or "").startswith("ASTRA_QUOTA_FROZEN"):
-                account.error_message = None
-    else:
-        all_acc_result = await db.execute(
-            select(PanelAccount)
-            .where(PanelAccount.user_id == user.id)
-            .options(selectinload(PanelAccount.panel))
-        )
-        all_accounts = list(all_acc_result.scalars().all())
+                confirmed(account)
+    coeffs = await account_coefficients_for_user(db, user, all_accounts)
+    remaining = await _weighted_total(all_accounts, coeffs)
+    user.used_traffic = remaining
+    user.lifetime_used_traffic = int(user.lifetime_used_traffic or 0) + max(0, previous - remaining)
+    if user.status == UserStatus.limited and (not user.data_limit or remaining < user.data_limit):
+        user.status = UserStatus.active
+        from app.services.worker_commands import clear_kill_cooldown
+        clear_kill_cooldown(int(user.id))
     await db.flush()
-    ok_ids = {int(o["panel_id"]) for o in outcomes if o.get("ok")}
-    fail_by_pid = {
-        int(o["panel_id"]): o for o in outcomes if not o.get("ok")
-    }
     if sync_after and ok_ids:
+        # Keep confirmed meters even if the subsequent link/limit push fails.
+        await db.commit()
+        user = await db.get(User, uid, populate_existing=True)
+        if user is None or user.username != username:
+            return outcomes
         # Clear circuits so re-enable isn't skipped right after reset timeouts.
         try:
             from app.core.panel_circuit import clear_panel_circuit
@@ -4832,50 +4940,79 @@ async def reset_user_traffic_on_panels(
                 clear_panel_circuit(int(pid))
         except Exception:  # noqa: BLE001
             pass
+        near_limit = _close_to_limit(user)
         # Re-enable / push caps only on panels that reset OK (skip failures)
         await sync_modify_user(
             db,
             user,
             only_types=sync_only_types,
             only_panel_ids=ok_ids,
+            only_account_ids=confirmed_ids,
+            after_traffic_reset=True,
             remote_timeout=sync_remote_timeout,
             skip_nginx_sync=True,
             freeze_fast=False,
         )
-        # Re-zero after modify (some remotes echo stale used)
-        for account in all_accounts:
-            if account.status == PanelAccountStatus.deleted:
-                continue
-            if int(account.panel_id) in ok_ids:
-                account.used_traffic = 0
-                account.last_remote_raw = 0
-                account.coeff_anchor_raw = 0
-                account.coeff_anchor_weighted = 0
-                if account.status != PanelAccountStatus.active:
-                    account.status = PanelAccountStatus.active
-                if (account.error_message or "").startswith("ASTRA_QUOTA_FROZEN"):
-                    account.error_message = None
-        # Keep reset failures visible in «خطاها» even if modify touched them
-        for account in all_accounts:
-            fr = fail_by_pid.get(int(account.panel_id))
-            if not fr:
-                continue
-            uname = (account.remote_username or user.username or "").strip()
-            account.status = PanelAccountStatus.error
-            account.error_message = _format_remote_error(
-                account.panel,
-                action="بازنشانی مصرف",
-                err=fr.get("error") or "بازنشانی روی پنل ناموفق",
-                username=uname,
-            )
-    account_coeffs = await account_coefficients_for_user(db, user, all_accounts)
-    _assign_user_used_traffic(
-        user,
-        await _weighted_total(all_accounts, account_coeffs),
-        allow_shrink=True,
-    )
+        await db.commit()
+        await _verify_reset_activation(uid, confirmed_ids)
+        if near_limit:
+            watch_quota_edge(uid)
     await db.flush()
     return list(outcomes)
+
+
+async def _verify_reset_activation(uid: int, confirmed_ids: set[int]) -> None:
+    """Check for a late disable on the exact PasarGuard identity after reset."""
+    from app.core.database import AsyncSessionLocal
+
+    await asyncio.sleep(5)
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, uid)
+        if user is None or user.status != UserStatus.active:
+            return
+        rows = await db.execute(
+            select(PanelAccount, Panel).join(Panel, PanelAccount.panel_id == Panel.id)
+            .where(PanelAccount.id.in_(confirmed_ids), PanelAccount.user_id == uid,
+                   PanelAccount.status == PanelAccountStatus.active,
+                   Panel.type == PanelType.pasarguard, Panel.is_active.is_(True))
+        )
+        jobs = [(a.id, a.remote_username, a.remote_id, _freeze_panel_for_bg(p))
+                for a, p in rows if a.remote_username and
+                remote_belongs_to_astra_user(user.username, a.remote_username)]
+    sem = asyncio.Semaphore(10)
+
+    async def verify(aid, name, rid, panel):
+        async with sem:
+            adapter = get_adapter(panel)
+            try:
+                local = adapter if getattr(adapter, "require_worker", False) else getattr(adapter, "_local", adapter)
+                result = await asyncio.wait_for(local.get_usage(name, rid, expand_links=False), 5)
+                raw = result.raw or {}
+                if not result.success or result.remote_username != name or not isinstance(raw, dict):
+                    return
+                if raw.get("status") != "disabled" and raw.get("disabled") is not True:
+                    return
+                async with AsyncSessionLocal() as check:
+                    current = await check.scalar(
+                        select(User).join(PanelAccount, PanelAccount.user_id == User.id)
+                        .where(User.id == uid, User.status == UserStatus.active,
+                               PanelAccount.id == aid, PanelAccount.panel_id == panel.id,
+                               PanelAccount.remote_username == name, PanelAccount.remote_id == rid,
+                               PanelAccount.status == PanelAccountStatus.active)
+                    )
+                    if current is None or (current.data_limit and current.used_traffic >= current.data_limit):
+                        return
+                    if current.expire and 0 < current.expire <= time.time():
+                        return
+                remote_id = await local._resolve_numeric_user_id(name, hint=rid)
+                if remote_id:
+                    await local._set_disabled_by_id(remote_id, False)
+            except Exception:
+                logger.debug("reset check failed account=%s", aid, exc_info=True)
+            finally:
+                await adapter.close()
+
+    await asyncio.gather(*(verify(*job) for job in jobs))
 
 
 async def sync_modify_user_background(
@@ -5166,30 +5303,20 @@ async def _remount_freeze_marks(
     if not account_flags:
         return
     async with AsyncSessionLocal() as sdb:
-        status = await sdb.scalar(
-            select(User.status).where(User.id == user_id).with_for_update()
-        )
-        if status not in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
+        current = await sdb.scalar(select(User).where(User.id == user_id).with_for_update())
+        if current is None or not may_freeze(current):
             return
         result = await sdb.execute(
-            select(PanelAccount).where(PanelAccount.user_id == int(user_id))
+            select(PanelAccount).where(
+                PanelAccount.user_id == user_id,
+                PanelAccount.id.in_([aid for aid, _ in account_flags]),
+            )
         )
         by_id = {int(a.id): a for a in result.scalars().all()}
         for aid, ok in account_flags:
             acc = by_id.get(int(aid))
             if acc is None or acc.status == PanelAccountStatus.deleted:
                 continue
-            # Always strip share links on freeze remount so /sub cannot keep
-            # handing out configs while a remote disable is still retrying.
-            try:
-                acc.links = []
-            except Exception:  # noqa: BLE001
-                pass
-            if hasattr(acc, "links_by_group"):
-                try:
-                    acc.links_by_group = None
-                except Exception:  # noqa: BLE001
-                    pass
             if ok:
                 acc.status = PanelAccountStatus.active
                 acc.error_message = QUOTA_FROZEN_MARK
@@ -5206,6 +5333,9 @@ async def sync_modify_user(
     remote_timeout: float = 25,
     skip_nginx_sync: bool = False,
     freeze_fast: bool = False,
+    pending_freeze_only: bool = False,
+    only_account_ids: set[int] | None = None,
+    after_traffic_reset: bool = False,
 ) -> None:
     """Push status + shared remaining quota to every remote panel account.
 
@@ -5252,6 +5382,13 @@ async def sync_modify_user(
 
     blocked = may_freeze(user)
 
+    if only_account_ids is not None:
+        accounts = [a for a in accounts if a.id in only_account_ids]
+    if pending_freeze_only:
+        from app.services.panel_usage_bulk import QUOTA_FROZEN_MARK
+        if not blocked:
+            return
+        accounts = [a for a in accounts if a.error_message != QUOTA_FROZEN_MARK]
     jobs: list[tuple[PanelAccount, Panel, UserPayload]] = []
     for account in accounts:
         panel = account.panel
@@ -5308,6 +5445,15 @@ async def sync_modify_user(
             remote_username=rem_name,
             active_panel_count=active_panel_n,
         )
+        if after_traffic_reset and panel.type == PanelType.pasarguard and not blocked:
+            # Any one of the preserved configs can use the remaining quota.
+            # Astra still enforces the shared weighted cap across all panels.
+            remaining = max(0, int(user.data_limit or 0) - weighted)
+            coefficient = _norm_coeff(account_coeffs.get(account.id, 1.0))
+            payload.data_limit = (max(1, int(account.last_remote_raw or 0)
+                                      + int(remaining / coefficient))
+                                  if user.data_limit else 0)
+            payload.config = {**(payload.config or {}), "_reset_quota_only": True}
         # Hard cut: remotes treat "limited" inconsistently — force disabled so
         # Marzban / Sanaei / Rebecca / PasarGuard all stop traffic immediately.
         if blocked:
@@ -5330,7 +5476,14 @@ async def sync_modify_user(
             }
         jobs.append((account, panel, payload))
 
-    sem = _remote_sem()
+    sem = _quota_cut_sem if blocked and freeze_fast else _remote_sem()
+    if blocked:
+        # Give each panel a first attempt before starting its next account.
+        buckets: dict[int, list] = {}
+        for job in jobs:
+            buckets.setdefault(int(job[1].id), []).append(job)
+        jobs = [bucket[i] for i in range(max(map(len, buckets.values()), default=0))
+                for bucket in buckets.values() if i < len(bucket)]
 
     async def _remote(
         panel: Panel,
@@ -5353,10 +5506,15 @@ async def sync_modify_user(
             adapter = get_adapter(panel)
             try:
                 async with sem:
+                    if (blocked and freeze_fast and panel.type == PanelType.pasarguard
+                            and not getattr(adapter, "require_worker", False)):
+                        target = getattr(adapter, "_local", adapter)
+                    else:
+                        target = adapter
                     # Parallel PUT on every known name (base / _g* / _p* / uuid).
                     # NEVER create here — volume edits must update live remotes.
                     last = await _modify_user_all_names(
-                        adapter,
+                        target,
                         payload,
                         astra_username=uname_safe,
                         panel_id=int(panel.id),
@@ -5457,16 +5615,15 @@ async def sync_modify_user(
     ) -> None:
         if res.success:
             account.status = PanelAccountStatus.active
-            account.remote_username = (
+            _store_remote_identity(account, (
                 res.remote_username
                 or payload.username
                 or account.remote_username
                 or uname_safe
-            )
-            account.remote_id = res.remote_id or account.remote_id
+            ), res.remote_id)
             if res.uuid:
                 account.uuid = res.uuid
-            if res.links:
+            if res.links and (not after_traffic_reset or not account.links):
                 account.links = res.links
             if res.used_traffic is not None and int(res.used_traffic) >= 0:
                 # Trust a successful remote fetch — including real resets to 0.
@@ -5474,18 +5631,9 @@ async def sync_modify_user(
                 # max(prev, got==0) made Pasarguard/Marzban resets look like
                 # no-ops and kept pre-reset volume on the sub.
                 got = int(res.used_traffic or 0)
-                before = int(account.used_traffic or 0)
-                last = getattr(account, "last_remote_raw", None)
-                last_i = int(last) if last is not None else None
-                # Worker meter_cache can still return a pre-reset peak after we
-                # already stored a low watermark — do not revive it.
-                stale_revive = (
-                    account.last_sync_at is not None
-                    and last_i is not None
-                    and last_i <= 50 * 1024 * 1024
-                    and got >= last_i + 200 * 1024 * 1024
-                    and got > before
-                )
+                # During reset propagation a modify response can echo old usage.
+                reset_at = getattr(account, "reset_confirmed_at", None)
+                stale_revive = reset_at is not None and time.time() - reset_at < 120
                 if not stale_revive:
                     account.used_traffic = max(int(account.used_traffic or 0), got)
                     if hasattr(account, "last_remote_raw"):
@@ -5497,18 +5645,6 @@ async def sync_modify_user(
             # and rolls back every ASTRA_QUOTA_FROZEN mark (remotes stay "active").
             if panel is not None and not blocked:
                 panel.last_ok_at = now
-            if blocked:
-                # Drop share links immediately so /sub cannot keep handing configs
-                # out while a few remotes are still finishing disable.
-                try:
-                    account.links = []
-                except Exception:  # noqa: BLE001
-                    pass
-                if hasattr(account, "links_by_group"):
-                    try:
-                        account.links_by_group = None
-                    except Exception:  # noqa: BLE001
-                        pass
             return
         had_links = bool(account.links)
         was_ok = account.status == PanelAccountStatus.active and had_links
@@ -5519,17 +5655,6 @@ async def sync_modify_user(
             username=payload.username,
         )
         if blocked:
-            # Always strip share links on exhaust — /sub must not keep serving
-            # configs while a remote disable is still timing out / retrying.
-            try:
-                account.links = []
-            except Exception:  # noqa: BLE001
-                pass
-            if hasattr(account, "links_by_group"):
-                try:
-                    account.links_by_group = None
-                except Exception:  # noqa: BLE001
-                    pass
             # A proxy or an alias can return 404 while the real account is live.
             account.status = PanelAccountStatus.error
             account.error_message = msg
@@ -5591,32 +5716,37 @@ async def sync_modify_user(
     # Foreign remotes first (HTTP) — commit when freezing so an Astra DB
     # failure cannot roll back successful PasarGuard /disabled cuts.
     if other_jobs:
-        other_res = await asyncio.gather(
-            *[
+        if freeze_closed:
+            pending = {
+                asyncio.create_task(_remote(panel, payload, account, timeout=remote_timeout)): account
+                for account, panel, payload in other_jobs
+            }
+            try:
+                while pending:
+                    done, _ = await asyncio.wait(
+                        pending, timeout=0.25, return_when=asyncio.ALL_COMPLETED
+                    )
+                    flags = []
+                    for task in done:
+                        account = pending.pop(task)
+                        try:
+                            res = task.result()
+                        except Exception as exc:
+                            res = _fail_result(_exc_msg(exc))
+                        results_by_key[(int(account.panel_id), int(account.id))] = res
+                        flags.append((int(account.id), bool(res.success)))
+                    if flags:
+                        await _remount_freeze_marks(uid_safe, flags)
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+        else:
+            other_res = await asyncio.gather(*[
                 _remote(panel, payload, account, timeout=remote_timeout)
                 for account, panel, payload in other_jobs
-            ]
-        )
-        if freeze_closed:
-            # Session was closed to free the pool — remount marks only.
-            try:
-                await _remount_freeze_marks(
-                    uid_safe,
-                    [
-                        (
-                            int(account.id),
-                            bool(res.success),
-                        )
-                        for (account, _p, _pl), res in zip(other_jobs, other_res)
-                    ],
-                )
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "remount freeze marks failed user=%s", uname_safe or uid_safe
-                )
-            for (account, panel, payload), res in zip(other_jobs, other_res):
-                results_by_key[(int(account.panel_id), int(account.id))] = res
-        else:
+            ])
             for (account, panel, payload), res in zip(other_jobs, other_res):
                 results_by_key[(int(account.panel_id), int(account.id))] = res
                 _apply_one(account, panel, payload, res)
@@ -5832,7 +5962,12 @@ async def _modify_user_all_names(
         return result
 
     last = _fail_result("modify failed")
-    if freeze_only:
+    if freeze_only or bool((payload.config or {}).get("_reset_quota_only")):
+        if not remote_username:
+            return _fail_result("missing stored remote identity")
+        if not remote_belongs_to_astra_user(astra_username, remote_username):
+            return _fail_result("foreign remote identity")
+        names = [remote_username]
         for name in names:
             try:
                 res = await _one(name)
@@ -5934,10 +6069,12 @@ async def snapshot_user_delete_jobs(db: AsyncSession, user: User) -> list[dict]:
     return jobs
 
 
-async def purge_user_remotes_background(jobs: list[dict]) -> None:
+async def purge_user_remotes_background(
+    jobs: list[dict], *, semaphore: asyncio.Semaphore | None = None,
+) -> None:
     """Parallel remote wipe after Astra user row is already gone.
 
-    Tries every alias/uuid candidate so edited users leave no usable configs.
+    Record confirmed removals so only unfinished jobs are retried.
     Does not touch the request DB session.
     """
     from app.services.ops_progress import bump_job, finish_job_id, start_job
@@ -5952,7 +6089,7 @@ async def purge_user_remotes_background(jobs: list[dict]) -> None:
         total=len(work),
         message=f"حذف کانفیگ‌های {uname} از پنل‌ها…",
     )
-    sem = asyncio.Semaphore(min(48, max(12, len(work))))
+    sem = semaphore or asyncio.Semaphore(12)
     ok_n = 0
     fail_n = 0
     skip_n = 0
@@ -5968,82 +6105,54 @@ async def purge_user_remotes_background(jobs: list[dict]) -> None:
             bump_job(job_id, ok=True)
             return
         active = bool(job.get("panel_active", True))
-        timeout = 7.0 if active else 3.5
-        names = _delete_username_candidates(
-            astra_username=str(job.get("astra_username") or ""),
-            remote_username=job.get("remote_username"),
-            remote_id=job.get("remote_id"),
-            uuid=job.get("uuid"),
-            panel_id=int(job.get("panel_id") or 0),
-            group_id=job.get("group_id"),
-        )
-        if not names:
-            async with lock:
-                skip_n += 1
-            bump_job(job_id, ok=True)
-            return
-
+        timeout = 65.0 if panel.type == PanelType.pasarguard else 40.0
+        # Never try speculative aliases: they can belong to a different customer.
+        name = job.get("remote_username") or job["astra_username"]
         rid = (job.get("remote_id") or job.get("uuid") or "").strip() or None
         ok = False
         last_err = ""
-        adapter = get_adapter(panel)
+        adapter = get_adapter(panel, for_delete=True)
         try:
             async with sem:
-                for name in names:
-                    for attempt in range(2):
-                        try:
-                            res = await asyncio.wait_for(
-                                adapter.delete_user(name, rid or name),
-                                timeout=timeout,
-                            )
-                            if res is not None and (
-                                res.success or _is_not_found_err(res.error)
-                            ):
-                                ok = True
-                                break
-                            last_err = (res.error if res else "") or last_err
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:  # noqa: BLE001
-                            last_err = _exc_msg(exc) or last_err
-                            if _is_unreachable_err(last_err):
-                                break
-                        if attempt == 0:
-                            await asyncio.sleep(0.12)
-                    if ok:
-                        break
-                    if _is_unreachable_err(last_err):
-                        break
+                try:
+                    async def remove() -> AdapterResult:
+                        # Old records may only have a remote name. Verify any
+                        # legacy identity (and case variants) before mutation.
+                        if panel.type != PanelType.pasarguard or (
+                            rid and rid.isdigit() and name == name.lower()
+                        ):
+                            return await adapter.delete_user(name, rid or name)
+                        remote_name = name
+                        probe = await adapter.probe_group_cut(remote_name)
+                        if probe.success and probe.raw is None and name != name.lower():
+                            remote_name = name.lower()
+                            probe = await adapter.probe_group_cut(remote_name)
+                        if not probe.success:
+                            return probe
+                        if probe.raw is None:
+                            return AdapterResult(success=True)
+                        data = probe.raw
+                        actual = str(data.get("id") or "")
+                        if not actual.isdigit() or data.get("username") != remote_name:
+                            return AdapterResult(success=False, error="remote identity unconfirmed")
+                        if rid and rid.isdigit():
+                            if rid != actual:
+                                return AdapterResult(success=False, error="remote identity unconfirmed")
+                        else:
+                            owner = str(job["astra_username"])
+                            tag = f"Astra:{owner}" + (f"→{remote_name}" if owner != remote_name else "")
+                            if (data.get("note") or "").split(" | ")[0] != tag:
+                                return AdapterResult(success=False, error="remote ownership unconfirmed")
+                        return await adapter.delete_user(remote_name, actual)
 
-                if not ok:
-                    # Last resort: disable every candidate so nothing stays usable.
-                    for name in names[:4]:
-                        try:
-                            payload = UserPayload(
-                                username=name,
-                                status="disabled",
-                                data_limit=1,
-                                expire=1,
-                                uuid=job.get("uuid"),
-                                config={
-                                    "_remote_id": (str(rid or "")).strip(),
-                                    "_freeze_only": True,
-                                    "_astra_skip_nginx": True,
-                                },
-                            )
-                            res2 = await asyncio.wait_for(
-                                adapter.modify_user(payload),
-                                timeout=timeout,
-                            )
-                            if res2 and (
-                                res2.success or _is_not_found_err(res2.error)
-                            ):
-                                ok = True
-                                break
-                            if res2 is not None:
-                                last_err = res2.error or last_err
-                        except Exception as exc:  # noqa: BLE001
-                            last_err = _exc_msg(exc) or last_err
+                    res = await asyncio.wait_for(remove(), timeout=timeout)
+                    ok = bool(res and res.success)
+                    if ok:
+                        job["confirmed"] = True
+                    elif res:
+                        last_err = res.error or ""
+                except Exception as exc:
+                    last_err = _exc_msg(exc)
         finally:
             try:
                 await adapter.close()  # type: ignore[attr-defined]
@@ -6057,7 +6166,7 @@ async def purge_user_remotes_background(jobs: list[dict]) -> None:
         elif (not active) or _is_unreachable_err(last_err):
             async with lock:
                 skip_n += 1
-            bump_job(job_id, ok=True)
+            bump_job(job_id, ok=False)
             logger.info(
                 "purge-user skip panel=%s user=%s err=%s",
                 job.get("panel_name"),
@@ -6069,18 +6178,14 @@ async def purge_user_remotes_background(jobs: list[dict]) -> None:
                 fail_n += 1
             bump_job(job_id, ok=False)
             logger.warning(
-                "purge-user fail panel=%s user=%s names=%s err=%s",
-                job.get("panel_name"),
-                uname,
-                names[:5],
-                (last_err or "")[:200],
+                "purge-user failed panel_id=%s", job.get("panel_id"),
             )
 
     await asyncio.gather(*[_one(j) for j in work], return_exceptions=True)
     finish_job_id(
         job_id,
-        ok=ok_n + skip_n,
-        failed=fail_n,
+        ok=ok_n,
+        failed=fail_n + skip_n,
         message=(
             f"حذف ریموت {uname} — موفق {ok_n}"
             + (f" · رد {skip_n}" if skip_n else "")
@@ -6179,7 +6284,7 @@ async def _delete_panel_accounts_remote(
     attempts = 2 if fast else 3
 
     async def _disable(account: PanelAccount, panel: Panel, uname: str) -> bool:
-        adapter = get_adapter(panel)
+        adapter = get_adapter(panel, for_delete=True)
         try:
             payload = UserPayload(
                 username=uname,
@@ -6223,7 +6328,7 @@ async def _delete_panel_accounts_remote(
 
         last_err = "حذف از پنل ناموفق بود"
         for attempt in range(attempts):
-            adapter = get_adapter(panel)
+            adapter = get_adapter(panel, for_delete=True)
             try:
                 async with sem:
                     res = await asyncio.wait_for(
@@ -6241,14 +6346,14 @@ async def _delete_panel_accounts_remote(
                 except Exception:
                     pass
 
-            if res is not None and (res.success or _is_not_found_err(res.error)):
+            if res is not None and res.success:
                 return {**base, "ok": True, "error": None}
             if res is not None:
                 last_err = res.error or last_err
             if attempt + 1 < attempts:
                 await asyncio.sleep(0.2)
 
-        if await _disable(account, panel, uname) and not require_delete:
+        if not require_delete and await _disable(account, panel, uname):
             return {**base, "ok": True, "error": None}
         return {**base, "ok": False, "error": last_err}
 
@@ -6295,214 +6400,131 @@ async def _delete_panel_accounts_remote(
     return outcomes
 
 
+def _needs_remote_retirement():
+    # A previous failed delete may already have hidden the row locally.
+    return (PanelAccount.status != PanelAccountStatus.deleted) | (
+        PanelAccount.error_message.is_not(None) & (PanelAccount.error_message != "")
+    )
+
+
+async def _recheck_retired_pasarguard(
+    db: AsyncSession, panel_ids: list[int], group_id: int | None = None,
+) -> None:
+    """Only on explicit unlink. Old locally retired rows can still exist upstream."""
+    from sqlalchemy import insert, literal
+    from app.models.user import GroupRemoteCut
+
+    rows = select(
+        PanelAccount.id, PanelAccount.user_id, PanelAccount.panel_id,
+        func.coalesce(PanelAccount.group_id, 0), PanelAccount.remote_username,
+        PanelAccount.remote_id, Panel.base_url, literal(int(time.time()) + 15),
+    ).join(Panel, Panel.id == PanelAccount.panel_id).where(
+        Panel.type == PanelType.pasarguard, PanelAccount.panel_id.in_(panel_ids),
+        PanelAccount.status == PanelAccountStatus.deleted,
+        func.coalesce(PanelAccount.error_message, "") == "",
+        PanelAccount.remote_username.is_not(None), PanelAccount.remote_username != "",
+        ~PanelAccount.id.in_(select(GroupRemoteCut.account_id).where(
+            GroupRemoteCut.panel_id.in_(panel_ids)
+        )),
+    )
+    if group_id is not None:
+        rows = rows.where(PanelAccount.group_id == group_id)
+    await db.execute(insert(GroupRemoteCut).from_select(
+        ["account_id", "user_id", "panel_id", "group_id", "name", "remote_id", "endpoint", "due"],
+        rows,
+    ))
+
+
+async def retire_panel_accounts(db: AsyncSession, panel_id: int) -> list[int]:
+    """Cut links and enqueue identities atomically, including legacy NULL groups."""
+    from sqlalchemy import update
+
+    rows = (await db.execute(
+        update(PanelAccount).where(
+            PanelAccount.panel_id == panel_id,
+            _needs_remote_retirement(),
+        ).values(status=PanelAccountStatus.deleted, links=[], links_by_group={}, error_message=None)
+        .returning(PanelAccount.id, PanelAccount.user_id)
+    )).all()
+    await _queue_group_cuts(db, [row.id for row in rows])
+    return [row.user_id for row in rows]
+
+
 async def deprovision_all_accounts_on_panel(db: AsyncSession, panel_id: int) -> dict:
-    """Delete every remote account on this panel, then mark local rows deleted.
+    from sqlalchemy import delete
+    from app.api.subscription import invalidate_user_feed_cache
+    from app.models.group import GroupPanel
+    from app.models.user import GroupRemoteCut, PanelRemoval
 
-    Used before removing a panel from Astra so remotes are not left with live configs.
-    Covers Marzban / Sanaei / PasarGuard / Rebecca / Astra node — works even when
-    the Astra panel row is already inactive.
+    panel = await db.get(Panel, panel_id, with_for_update=True)
+    if panel is None:
+        raise LookupError("Panel not found")
+    if await db.get(PanelRemoval, panel_id) is None:
+        db.add(PanelRemoval(panel_id=panel_id, due=int(time.time()) + 90))
+        await _recheck_retired_pasarguard(db, [panel_id])
+    panel.is_active = False
+    await db.execute(delete(GroupPanel).where(GroupPanel.panel_id == panel_id))
+    touched = await retire_panel_accounts(db, panel_id)
+    pending = await db.scalar(select(func.count()).select_from(GroupRemoteCut).where(
+        GroupRemoteCut.panel_id == panel_id
+    ))
+    await db.commit()
+    if touched:
+        invalidate_user_feed_cache(*set(touched))
+    return {"accounts": len(touched), "ok": 0, "fail": 0, "pending": pending}
 
-    Critical: clear links + mark deleted + COMMIT before remote HTTP so other
-    sessions (subscription feed) stop emitting configs immediately. Invalidate
-    alone without commit left the old feed in place for the whole remote-delete
-    wave (often minutes).
-    """
-    pid = int(panel_id)
-    result = await db.execute(
-        select(PanelAccount)
-        .where(
-            PanelAccount.panel_id == pid,
-            PanelAccount.status != PanelAccountStatus.deleted,
+
+async def _queue_group_cuts(db: AsyncSession, account_ids: list[int]) -> None:
+    from sqlalchemy import insert, literal
+    from app.models.user import GroupRemoteCut
+
+    for offset in range(0, len(account_ids), 2000):
+        rows = select(
+            PanelAccount.id, PanelAccount.user_id, PanelAccount.panel_id,
+            func.coalesce(PanelAccount.group_id, 0), func.coalesce(PanelAccount.remote_username, ""),
+            PanelAccount.remote_id,
+            Panel.base_url, literal(int(time.time())),
+        ).join(Panel, Panel.id == PanelAccount.panel_id).where(
+            PanelAccount.id.in_(account_ids[offset:offset + 2000]),
+            (func.coalesce(PanelAccount.remote_username, "") != "")
+            | (func.coalesce(PanelAccount.remote_id, "") != ""),
         )
-        .options(
-            selectinload(PanelAccount.panel),
-            selectinload(PanelAccount.user),
-        )
-    )
-    accounts = list(result.scalars().unique().all())
-    if not accounts:
-        return {"accounts": 0, "ok": 0, "fail": 0}
-
-    # Snapshot remotes before expire-on-commit; cut local feed first.
-    remote_jobs: list[dict] = []
-    touched_uids: list[int] = []
-    seen_u: set[int] = set()
-    by_user: dict[int, list[PanelAccount]] = {}
-    users: dict[int, User] = {}
-    for a in accounts:
-        a.links = []
-        a.links_by_group = {}
-        a.status = PanelAccountStatus.deleted
-        a.error_message = None
-        uid = int(a.user_id)
-        if uid not in seen_u:
-            seen_u.add(uid)
-            touched_uids.append(uid)
-        by_user.setdefault(uid, []).append(a)
-        if a.user is not None:
-            users[uid] = a.user
-        panel = a.panel
-        uname = (a.remote_username or "").strip()
-        if panel is not None and uname:
-            remote_jobs.append(
-                {
-                    "panel": panel,
-                    "uname": uname,
-                    "remote_id": (a.remote_id or "").strip() or None,
-                    "uuid": a.uuid,
-                    "user_id": uid,
-                    "account_id": int(a.id),
-                }
-            )
-
-    await db.flush()
-    try:
-        await db.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("deprovision early commit failed panel=%s", pid)
-        try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        raise
-
-    try:
-        from app.api.subscription import invalidate_user_feed_cache
-
-        if touched_uids:
-            invalidate_user_feed_cache(*touched_uids)
-    except Exception:  # noqa: BLE001
-        pass
-
-    ok = 0
-    fail = 0
-    # Parallel remote cut — local rows already deleted so sub stays clean.
-    if remote_jobs:
-        sem = asyncio.Semaphore(min(48, max(8, len(remote_jobs))))
-
-        async def _cut_one(job: dict) -> bool:
-            panel = job["panel"]
-            uname = job["uname"]
-            adapter = get_adapter(panel)
-            try:
-                async with sem:
-                    res = await asyncio.wait_for(
-                        adapter.delete_user(uname, job.get("remote_id") or uname),
-                        timeout=8.0,
-                    )
-                if res is not None and (res.success or _is_not_found_err(res.error)):
-                    return True
-                # Disable fallback so ghosts stop emitting traffic
-                payload = UserPayload(
-                    username=uname,
-                    status="disabled",
-                    data_limit=1,
-                    expire=1,
-                    uuid=job.get("uuid"),
-                    config={
-                        "_remote_id": job.get("remote_id") or "",
-                        "_astra_skip_nginx": True,
-                    },
-                )
-                async with sem:
-                    res2 = await asyncio.wait_for(
-                        adapter.modify_user(payload), timeout=6.0
-                    )
-                return bool(res2 and res2.success)
-            except Exception:  # noqa: BLE001
-                return False
-            finally:
-                try:
-                    await adapter.close()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-
-        results = await asyncio.gather(
-            *[_cut_one(j) for j in remote_jobs], return_exceptions=True
-        )
-        for r in results:
-            if r is True:
-                ok += 1
-            else:
-                fail += 1
-
-    for uid in touched_uids:
-        user = users.get(uid)
-        if user is None:
-            try:
-                user = await db.get(User, uid)
-            except Exception:  # noqa: BLE001
-                user = None
-        if user is None:
-            continue
-        try:
-            await recount_user_used_traffic(db, user)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "deprovision-panel recount failed user_id=%s", uid, exc_info=True
-            )
-            try:
-                await db.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-
-    try:
-        await db.commit()
-    except Exception:  # noqa: BLE001
-        try:
-            await db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-
-    try:
-        from app.api.subscription import invalidate_user_feed_cache
-
-        if touched_uids:
-            invalidate_user_feed_cache(*touched_uids)
-    except Exception:  # noqa: BLE001
-        pass
-    logger.info(
-        "deprovision-panel panel=%s accounts=%s ok=%s fail=%s",
-        pid,
-        len(accounts),
-        ok,
-        fail,
-    )
-    return {"accounts": len(accounts), "ok": ok, "fail": fail}
+        await db.execute(insert(GroupRemoteCut).from_select(
+            ["account_id", "user_id", "panel_id", "group_id", "name", "remote_id", "endpoint", "due"],
+            rows,
+        ))
 
 
 async def clear_group_panel_share_links(
-    db: AsyncSession, group_id: int, panel_ids: list[int]
+    db: AsyncSession, group_id: int, panel_ids: list[int], *, explicit_unlink: bool = False
 ) -> list[int]:
     """Wipe share links for accounts of removed group×panel pairs (sub drops now)."""
     pids = sorted({int(p) for p in panel_ids if p is not None})
     if not pids:
         return []
-    result = await db.execute(
-        select(PanelAccount).where(
-            PanelAccount.group_id == int(group_id),
+    from sqlalchemy import update
+
+    if explicit_unlink:
+        await _recheck_retired_pasarguard(db, pids, group_id)
+    member = select(UserGroup.id).where(
+        UserGroup.user_id == PanelAccount.user_id, UserGroup.group_id == group_id
+    ).exists()
+    still_claimed = select(GroupPanel.id).join(
+        UserGroup, UserGroup.group_id == GroupPanel.group_id
+    ).where(UserGroup.user_id == PanelAccount.user_id,
+            GroupPanel.panel_id == PanelAccount.panel_id).exists()
+    legacy = PanelAccount.group_id.is_(None) & member & ~still_claimed
+    rows = (await db.execute(
+        update(PanelAccount).where(
+            (PanelAccount.group_id == int(group_id)) | legacy,
             PanelAccount.panel_id.in_(pids),
-            PanelAccount.status != PanelAccountStatus.deleted,
-        )
-    )
-    rows = list(result.scalars().all())
-    touched: list[int] = []
-    seen: set[int] = set()
-    for a in rows:
-        a.links = []
-        a.links_by_group = {}
-        uid = int(a.user_id)
-        if uid not in seen:
-            seen.add(uid)
-            touched.append(uid)
-    if rows:
-        await db.flush()
-        logger.info(
-            "clear group-panel share-links group=%s panels=%s accounts=%s",
-            group_id,
-            pids,
-            len(rows),
-        )
+            _needs_remote_retirement(),
+        ).values(links=[], links_by_group={}, status=PanelAccountStatus.deleted, error_message=None)
+        .execution_options(synchronize_session="fetch")
+        .returning(PanelAccount.id, PanelAccount.user_id)
+    )).all()
+    await _queue_group_cuts(db, [row.id for row in rows])
+    touched = list(dict.fromkeys(row.user_id for row in rows))
     return touched
 
 
@@ -7585,10 +7607,9 @@ async def _retry_all_failed_accounts_inner(
     ) -> None:
         nonlocal recovered
         account.status = PanelAccountStatus.active
-        account.remote_username = (
+        _store_remote_identity(account, (
             remote.remote_username or payload.username or user_name
-        )
-        account.remote_id = remote.remote_id or account.remote_id
+        ), remote.remote_id)
         account.uuid = remote.uuid or account.uuid
         if remote.links:
             account.links = remote.links
@@ -9401,10 +9422,7 @@ async def hydrate_share_links(
             account.status = PanelAccountStatus.active
             account.error_message = None
             account.last_sync_at = now
-            if item.get("remote_username"):
-                account.remote_username = item["remote_username"]
-            if item.get("remote_id"):
-                account.remote_id = item["remote_id"]
+            _store_remote_identity(account, item.get("remote_username") or account.remote_username, item.get("remote_id"))
             if item.get("uuid"):
                 account.uuid = item["uuid"]
             if item.get("used_traffic") is not None:
@@ -9439,7 +9457,7 @@ async def hydrate_share_links(
 
 
 async def hydrate_share_links_pool_safe(
-    user_id: int, *, force: bool = False
+    user_id: int, *, force: bool = False, group_id: int | None = None
 ) -> int:
     """Hydrate share links without holding a pool connection during remote HTTP.
 
@@ -9473,6 +9491,8 @@ async def hydrate_share_links_pool_safe(
         username = str(user.username or "")
 
         def _needs(account: PanelAccount) -> bool:
+            if group_id is not None and account.group_id != group_id:
+                return False
             if account.status not in (
                 PanelAccountStatus.active,
                 PanelAccountStatus.error,
@@ -9513,6 +9533,7 @@ async def hydrate_share_links_pool_safe(
                     "account_id": int(account.id),
                     "panel": _freeze_panel_for_bg(panel),
                     "stored": stored,
+                    "identity": (account.panel_id, account.remote_username, account.remote_id),
                     "uname": (account.remote_username or username or "").strip(),
                     "rid": account.remote_id
                     or account.remote_username
@@ -9749,19 +9770,19 @@ async def hydrate_share_links_pool_safe(
             by_id = {int(a.id): a for a in (user.panel_accounts or [])}
             now = datetime.now(timezone.utc)
             updated = 0
+            expected = {job["account_id"]: job["identity"] for job in jobs}
             for item in updates:
                 account = by_id.get(int(item["account_id"]))
-                if account is None:
+                if account is None or account.status == PanelAccountStatus.deleted:
+                    continue
+                if expected.get(account.id) != (account.panel_id, account.remote_username, account.remote_id):
                     continue
                 account.links = list(item["links"])
                 account.links_by_group = None
                 account.status = PanelAccountStatus.active
                 account.error_message = None
                 account.last_sync_at = now
-                if item.get("remote_username"):
-                    account.remote_username = item["remote_username"]
-                if item.get("remote_id"):
-                    account.remote_id = item["remote_id"]
+                _store_remote_identity(account, item.get("remote_username") or account.remote_username, item.get("remote_id"))
                 if item.get("uuid"):
                     account.uuid = item["uuid"]
                 if item.get("used_traffic") is not None:
@@ -11018,7 +11039,7 @@ async def refresh_usage(
                             if res and res.success:
                                 # Stick to the casing that actually exists on panel.
                                 if (account.remote_username or "") != uname:
-                                    account.remote_username = uname
+                                    _store_remote_identity(account, uname, res.remote_id)
                                 return account, res
                             if res and not _is_not_found_err(res.error):
                                 break  # non-404 — don't case-fallback
@@ -11290,6 +11311,85 @@ async def refresh_usage_pool_safe(
             _USAGE_FLIGHT.pop(uid, None)
 
 
+_EDGE_WATCHES: dict[int, asyncio.Task] = {}
+
+
+def _close_to_limit(user: User) -> bool:
+    remaining = int(user.data_limit or 0) - int(user.used_traffic or 0)
+    return user.status == UserStatus.active and 0 < remaining <= 32 * 1024**2
+
+
+async def quota_edge_loop() -> None:
+    """Rotate a bounded backup read across the last 32 MiB, even after idle periods."""
+    from app.core.database import AsyncSessionLocal, pool_pressure_blocks_background
+
+    cursor = 0
+    running: dict[int, asyncio.Task] = {}
+
+    async def read(uid: int) -> None:
+        try:
+            await _refresh_usage_pool_safe_inner(uid, force=True, edge=True)
+        except Exception:
+            logger.warning("quota read failed uid=%s", uid, exc_info=True)
+        finally:
+            running.pop(uid, None)
+
+    try:
+        while True:
+            try:
+                if len(running) < 2 and not pool_pressure_blocks_background():
+                    async with AsyncSessionLocal() as db:
+                        ids = list(await db.scalars(
+                            select(User.id).where(
+                                User.id > cursor, User.status == UserStatus.active,
+                                User.data_limit > User.used_traffic,
+                                User.data_limit - User.used_traffic <= 32 * 1024**2,
+                                (User.expire.is_(None)) | (User.expire <= 0)
+                                | (User.expire > int(time.time())),
+                            ).order_by(User.id).limit(2 - len(running))
+                        ))
+                    cursor = ids[-1] if len(ids) == 2 - len(running) else 0
+                    for uid in ids:
+                        if uid not in running and uid not in _EDGE_WATCHES:
+                            running[uid] = asyncio.create_task(read(uid))
+            except Exception:
+                logger.warning("quota rotation failed", exc_info=True)
+            await asyncio.sleep(2)
+    finally:
+        tasks = list(running.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def watch_quota_edge(uid: int) -> None:
+    """Bound direct reads per process. Normal worker collection always continues."""
+    if uid in _EDGE_WATCHES or len(_EDGE_WATCHES) >= 2:
+        return
+
+    async def poll() -> None:
+        try:
+            deadline = time.monotonic() + 90
+            limited_reads = 0
+            while time.monotonic() < deadline:
+                await asyncio.sleep(3 if not limited_reads else 8)
+                _, _, _, state = await _refresh_usage_pool_safe_inner(
+                    uid, force=True, edge=True
+                )
+                if state == UserStatus.limited.value:
+                    limited_reads += 1
+                    if limited_reads >= 3:
+                        break
+                elif state != UserStatus.active.value:
+                    break
+        except Exception:
+            logger.warning("quota edge read failed uid=%s", uid, exc_info=True)
+        finally:
+            _EDGE_WATCHES.pop(uid, None)
+
+    _EDGE_WATCHES[uid] = asyncio.create_task(poll(), name=f"quota-edge-{uid}")
+
+
 async def _refresh_usage_pool_safe_inner(
     user_id: int,
     *,
@@ -11297,6 +11397,7 @@ async def _refresh_usage_pool_safe_inner(
     quick: bool = True,
     sub_live: bool = False,
     admin_check: bool = False,
+    edge: bool = False,
 ) -> tuple[int, bool, bool, str]:
     from app.core.database import AsyncSessionLocal
 
@@ -11319,6 +11420,10 @@ async def _refresh_usage_pool_safe_inner(
             UserStatus.limited,
         ):
             return (-1, False, False, str(getattr(user.status, "value", user.status)))
+        if edge and not (_close_to_limit(user) or user.status == UserStatus.limited):
+            return (-1, False, False, "")
+        edge_status = user.status.value if edge else ""
+        sampled_at = int(time.time())
         username = str(user.username or "")
         accounts = list(
             (
@@ -11348,6 +11453,10 @@ async def _refresh_usage_pool_safe_inner(
                 set_committed_value(account, "panel", panel)
             if not panel or not _panel_is_active(panel):
                 continue
+            if edge and (panel.type != PanelType.pasarguard
+                         or not account.remote_username
+                         or not remote_belongs_to_astra_user(username, account.remote_username)):
+                continue
             if panel.type == PanelType.astra:
                 pid = int(panel.id)
                 if pid not in astra_panel_ids:
@@ -11364,6 +11473,7 @@ async def _refresh_usage_pool_safe_inner(
             if (
                 not admin_check
                 and account.status == PanelAccountStatus.pending
+                and not (edge and account.reset_confirmed_at and account.remote_id)
                 and int(account.used_traffic or 0) <= 0
             ):
                 continue
@@ -11394,15 +11504,16 @@ async def _refresh_usage_pool_safe_inner(
         await db.rollback()
     # Session closed → pool connection returned.
 
-    # Push exact remotes into Worker priority-probe so meters land in ~3s.
-    try:
-        from app.services import usage_priority as uprio
+    if not edge:
+        # Push exact remotes into Worker priority-probe so meters land in ~3s.
+        try:
+            from app.services import usage_priority as uprio
 
-        await uprio.enqueue_user_remotes(
-            int(user_id), ttl=600.0 if admin_check else 900.0
-        )
-    except Exception:  # noqa: BLE001
-        pass
+            await uprio.enqueue_user_remotes(
+                int(user_id), ttl=600.0 if admin_check else 900.0
+            )
+        except Exception:  # noqa: BLE001
+            pass
     if admin_check:
         try:
             from app.services import usage_tiers as utiers
@@ -11488,7 +11599,10 @@ async def _refresh_usage_pool_safe_inner(
     # Prioritize the busiest two PasarGuard meters on an interactive refresh.
     # Other meters still run through the normal bounded worker path.
     direct_ids = set()
-    if sub_live:
+    if edge:
+        panel_conc = 12
+        direct_ids = {row[0] for row in pullable}
+    elif sub_live:
         pullable.sort(key=lambda item: item[4], reverse=True)
         candidates = [
             aid for aid, panel, _, _, _ in pullable
@@ -11525,6 +11639,8 @@ async def _refresh_usage_pool_safe_inner(
             return
         adapter = get_adapter(panel)
         try:
+            if edge and getattr(adapter, "require_worker", False):
+                return
             if aid in direct_ids and not getattr(adapter, "require_worker", False):
                 local = getattr(adapter, "_local", adapter)
                 try:
@@ -11532,10 +11648,13 @@ async def _refresh_usage_pool_safe_inner(
                         local.get_usage(name, rid, expand_links=False), timeout=2.5
                     )
                     if direct.success and direct.remote_username == name:
-                        results[aid] = direct
+                        if not edge or int(direct.used_traffic or 0) > expected[aid][3]:
+                            results[aid] = direct
                         return
                 except Exception:
                     logger.debug("subscription direct probe failed panel=%s", pid)
+                if edge:
+                    return
                 _SUB_DIRECT_BACKOFF[pid] = time.monotonic() + 30
                 if circuit_open or local is adapter:
                     return
@@ -11662,7 +11781,7 @@ async def _refresh_usage_pool_safe_inner(
                 fresh = results.keys() - published
                 if fresh:
                     batch = {aid: results[aid] for aid in sorted(fresh)}
-                    latest = await _publish_usage_batch(user_id, username, batch, expected)
+                    latest = await _publish_usage_batch(user_id, username, batch, expected, sampled_at=sampled_at)
                     activated |= latest[1]
                     changed |= latest[2]
                     published.update(fresh)
@@ -11673,10 +11792,12 @@ async def _refresh_usage_pool_safe_inner(
                 await asyncio.gather(*pending, return_exceptions=True)
         if latest is not None:
             return latest[0], activated, changed, latest[3]
+    if edge:
+        return (-1, False, False, edge_status)
     return await _publish_usage_batch(user_id, username, {}, {})
 
 
-async def _publish_usage_batch(user_id, username, results, expected):
+async def _publish_usage_batch(user_id, username, results, expected, *, sampled_at=None):
     """Merge completed reads with the last known meters of unavailable panels."""
     from app.core.database import AsyncSessionLocal
 
@@ -11714,6 +11835,9 @@ async def _publish_usage_batch(user_id, username, results, expected):
                 for aid, res in results.items():
                     account = by_id.get(int(aid))
                     if account is None or int(account.id) in snapped:
+                        continue
+                    if (sampled_at is not None and account.reset_confirmed_at is not None
+                            and sampled_at <= account.reset_confirmed_at):
                         continue
                     pid, name, rid, previous = expected[aid]
                     current_name = (account.remote_username or account.remote_id or user.username).strip()
@@ -11767,7 +11891,7 @@ async def _publish_usage_batch(user_id, username, results, expected):
                     user, total, live_pull=True
                 )
                 activated = await activate_on_hold_if_used(db, user)
-                changed = bool(activated) or await enforce_user_quota(db, user)
+                changed = bool(activated) or await enforce_user_quota(db, user, schedule_kill=False)
                 if user.status == UserStatus.active:
                     from app.services.panel_usage_bulk import QUOTA_FROZEN_MARK
 
@@ -11795,14 +11919,7 @@ async def _publish_usage_batch(user_id, username, results, expected):
                 # time out before sync_modify finishes all panels.
                 if changed and blocked_now:
                     try:
-                        asyncio.create_task(
-                            _freeze_quota_users(
-                                [int(user_id)],
-                                remote_timeout=12.0,
-                                concurrency=14,
-                                wall=90.0,
-                            )
-                        )
+                        await kick_freeze_user(int(user_id), force=True)
                     except Exception:  # noqa: BLE001
                         logger.warning(
                             "schedule freeze after quota flip failed user=%s",
@@ -11926,37 +12043,6 @@ async def enforce_user_quota(db: AsyncSession, user: User, *, schedule_kill: boo
             clear_kill_cooldown(int(user.id))
         except Exception:  # noqa: BLE001
             pass
-    if new in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
-        # Instantly drop share links so /sub cannot keep serving configs
-        # while remote disables are still in flight.
-        try:
-            for acc in list(getattr(user, "panel_accounts", None) or []):
-                if getattr(acc, "status", None) == PanelAccountStatus.deleted:
-                    continue
-                try:
-                    acc.links = []
-                except Exception:  # noqa: BLE001
-                    pass
-                if hasattr(acc, "links_by_group"):
-                    try:
-                        acc.links_by_group = None
-                    except Exception:  # noqa: BLE001
-                        pass
-            # Also clear via SQL for accounts not loaded on the relationship.
-            await db.execute(
-                PanelAccount.__table__.update()
-                .where(
-                    PanelAccount.user_id == int(user.id),
-                    PanelAccount.status != PanelAccountStatus.deleted,
-                )
-                .values(links=[], links_by_group=None)
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug(
-                "quota flip link-strip failed user=%s",
-                getattr(user, "username", None),
-                exc_info=True,
-            )
     if schedule_kill and new in (UserStatus.limited, UserStatus.expired, UserStatus.disabled):
         try:
             uid = int(user.id)
@@ -12325,13 +12411,21 @@ async def kick_freeze_user(
         if uid in _FREEZE_INFLIGHT:
             return
         _FREEZE_INFLIGHT.add(uid)
+    if force:
+        watch_quota_edge(uid)
 
     async def _run() -> None:
         try:
             try:
                 from app.services.worker_commands import enqueue_kill_user
 
-                await enqueue_kill_user(uid, force=force)
+                await asyncio.gather(
+                    enqueue_kill_user(uid, force=force),
+                    _freeze_quota_users(
+                        [uid], remote_timeout=5.0, wall=18.0, pending_only=True
+                    ),
+                    return_exceptions=True,
+                )
             except Exception:  # noqa: BLE001
                 logger.debug("kill-user enqueue failed user=%s", uid, exc_info=True)
             # Local / non-leased panels + backup path for worker remotes.
@@ -12343,6 +12437,7 @@ async def kick_freeze_user(
                 concurrency=4,
                 wall=60.0,
                 thorough=True,
+                pending_only=True,
             )
         except Exception:  # noqa: BLE001
             logger.debug("kick freeze failed user_id=%s", uid, exc_info=True)
@@ -12396,7 +12491,7 @@ async def _freeze_quota_users(
             # Session closed → pool slot free during the slow remote path.
             async with AsyncSessionLocal() as db:
                 user = await load_user(db, uname)
-                if user is None:
+                if user is None or user.id != uid:
                     return True
                 if not may_freeze(user):
                     return True
@@ -12414,12 +12509,13 @@ async def _freeze_quota_users(
                     user,
                     only_panel_ids=targets,
                     remote_timeout=max(
-                        float(remote_timeout), 14.0 if thorough else 8.0
+                        float(remote_timeout), 14.0 if thorough else 5.0
                     ),
                     skip_nginx_sync=True,
                     # Thorough cut: 3 attempts per remote. Fast wave for
                     # bulk watch still uses freeze_fast.
                     freeze_fast=not thorough,
+                    pending_freeze_only=pending_only,
                 )
                 try:
                     await db.commit()
@@ -12435,13 +12531,9 @@ async def _freeze_quota_users(
             # Second pass: anything still without FROZEN mark → force again.
             async with AsyncSessionLocal() as db:
                 user = await load_user(db, uname)
-                if user is None:
+                if user is None or user.id != uid:
                     return True
-                if user.status not in (
-                    UserStatus.limited,
-                    UserStatus.expired,
-                    UserStatus.disabled,
-                ):
+                if not may_freeze(user):
                     return True
                 leftover = [
                     a
@@ -12463,6 +12555,7 @@ async def _freeze_quota_users(
                     skip_nginx_sync=True,
                     freeze_fast=False,
                     only_panel_ids={int(a.panel_id) for a in leftover},
+                    pending_freeze_only=True,
                 )
                 try:
                     await db.commit()
@@ -13100,6 +13193,8 @@ async def bind_missing_category_groups(
     else:
         from sqlalchemy.dialects.sqlite import insert
 
+    from app.services.group_coverage import category_target
+
     next_position = (
         select(func.coalesce(func.max(UserGroup.sort_order), -1) + 1)
         .where(UserGroup.user_id == User.id)
@@ -13119,10 +13214,9 @@ async def bind_missing_category_groups(
                 partition_by=User.id, order_by=(Group.sort_order, Group.id)
             ) - 1,
         )
-        .join(Group, Group.category_id == User.source_category_id)
+        .join(Group, category_target())
         .where(
             Group.category_id == int(category_id), Group.is_disabled.is_(False),
-            ~User.username.startswith("ag"), ~func.coalesce(User.note, "").like("%نمونه کانفیگ%"),
             ~existing,
         )
     )
@@ -13297,11 +13391,15 @@ async def deprovision_group_from_all_users(
                     }
                 )
 
+                previous_panels = list(await sdb.scalars(select(PanelAccount.panel_id)
+                    .where(PanelAccount.group_id == gid).distinct()))
+                if previous_panels:
+                    await _recheck_retired_pasarguard(sdb, previous_panels, gid)
                 cut_result = await sdb.execute(
                     sa_update(PanelAccount)
                     .where(
                         PanelAccount.group_id == gid,
-                        PanelAccount.status != PanelAccountStatus.deleted,
+                        _needs_remote_retirement(),
                     )
                     .values(
                         links=[],
@@ -13312,6 +13410,7 @@ async def deprovision_group_from_all_users(
                     .returning(PanelAccount.id)
                 )
                 cut_ids = [int(r[0]) for r in cut_result.all()]
+                await _queue_group_cuts(sdb, cut_ids)
 
                 await sdb.execute(
                     sa_delete(UserGroup).where(UserGroup.group_id == gid)
@@ -13349,11 +13448,11 @@ async def deprovision_group_from_all_users(
     if uids or cut_ids:
         try:
             asyncio.create_task(
-                _bg_after_group_deprovision(uids, cut_ids),
+                _bg_after_group_deprovision(uids),
                 name=f"astra-cut-g{gid}",
             )
         except RuntimeError:
-            await _bg_after_group_deprovision(uids, cut_ids)
+            await _bg_after_group_deprovision(uids)
 
     stats = {"users": len(uids), "ok": len(cut_ids), "fail": 0}
     logger.info(
@@ -13366,10 +13465,8 @@ async def deprovision_group_from_all_users(
     return stats
 
 
-async def _bg_after_group_deprovision(
-    user_ids: list[int], account_ids: list[int]
-) -> None:
-    """Recount banked meters, cut/disable remotes, freeze limited leftovers."""
+async def _bg_after_group_deprovision(user_ids: list[int]) -> None:
+    """Recount banked meters, freeze limited leftovers."""
     uids = [int(x) for x in user_ids if x]
     if uids:
         from app.core.database import AsyncSessionLocal
@@ -13401,8 +13498,6 @@ async def _bg_after_group_deprovision(
         except Exception:  # noqa: BLE001
             logger.exception("deprovision-group bg recount wave failed")
 
-    if account_ids:
-        await _bg_cut_remote_accounts(account_ids)
 
     # Quota-exhausted users: remaining remotes must stay frozen/off.
     if uids:
@@ -13456,145 +13551,6 @@ async def _bg_after_group_deprovision(
                         pass
         except Exception:  # noqa: BLE001
             logger.exception("deprovision-group bg freeze wave failed")
-
-
-async def _bg_cut_remote_accounts(account_ids: list[int]) -> None:
-    """Delete or disable remotes in parallel after Astra dropped sub links.
-
-    Timeouts must be real (not ~1s) — short budgets left live ghosts on the
-    main panel while the admin UI already said the group was deleted.
-    """
-    from app.core.database import AsyncSessionLocal
-    from app.services.ops_progress import bump_job, finish_job_id, start_job
-
-    ids = [int(x) for x in account_ids if x]
-    if not ids:
-        return
-    job_id = start_job(
-        "delete_remotes",
-        f"حذف از پنل‌ها ({len(ids)} اکانت)",
-        total=len(ids),
-        message="در حال حذف/خاموش‌سازی اکانت‌ها از پنل اصلی…",
-    )
-    sem = asyncio.Semaphore(min(48, max(8, len(ids))))
-    ok_n = 0
-    fail_n = 0
-    ok_lock = asyncio.Lock()
-
-    async def _one(aid: int) -> None:
-        nonlocal ok_n, fail_n
-        async with sem:
-            try:
-                panel = None
-                uname = ""
-                rid = None
-                uuid_val = None
-                async with AsyncSessionLocal() as db:
-                    result = await db.execute(
-                        select(PanelAccount)
-                        .where(PanelAccount.id == aid)
-                        .options(selectinload(PanelAccount.panel))
-                    )
-                    acc = result.scalar_one_or_none()
-                    if acc is None or not acc.panel:
-                        async with ok_lock:
-                            ok_n += 1
-                        bump_job(job_id, ok=True)
-                        return
-                    uname = (acc.remote_username or "").strip()
-                    if not uname:
-                        async with ok_lock:
-                            ok_n += 1
-                        bump_job(job_id, ok=True)
-                        return
-                    panel = _freeze_panel_for_bg(acc.panel)
-                    rid = acc.remote_id or acc.remote_username
-                    uuid_val = acc.uuid
-                # Session closed before remote HTTP.
-                ok = False
-                last_err = ""
-                adapter = get_adapter(panel)
-                try:
-                    for attempt in range(2):
-                        try:
-                            res = await asyncio.wait_for(
-                                adapter.delete_user(uname, rid),
-                                timeout=6.0,
-                            )
-                            if res is not None and (
-                                res.success or _is_not_found_err(res.error)
-                            ):
-                                ok = True
-                                break
-                            last_err = (res.error if res else "") or last_err
-                        except Exception as exc:  # noqa: BLE001
-                            last_err = _exc_msg(exc) or last_err
-                        if attempt == 0:
-                            await asyncio.sleep(0.2)
-                    if not ok:
-                        payload = UserPayload(
-                            username=uname,
-                            status="disabled",
-                            data_limit=1,
-                            expire=1,
-                            uuid=uuid_val,
-                            config={
-                                "_remote_id": (str(rid or "")).strip(),
-                                "_astra_skip_nginx": True,
-                            },
-                        )
-                        res2 = await asyncio.wait_for(
-                            adapter.modify_user(payload), timeout=6.0
-                        )
-                        if res2 and res2.success:
-                            ok = True
-                        elif res2 is not None:
-                            last_err = res2.error or last_err
-                finally:
-                    try:
-                        await adapter.close()  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                if ok:
-                    async with ok_lock:
-                        ok_n += 1
-                    bump_job(job_id, ok=True)
-                else:
-                    async with ok_lock:
-                        fail_n += 1
-                    bump_job(job_id, ok=False)
-                    logger.warning(
-                        "bg cut account=%s failed: %s",
-                        aid,
-                        last_err or "?",
-                    )
-                    try:
-                        async with AsyncSessionLocal() as sdb:
-                            acc2 = await sdb.get(PanelAccount, int(aid))
-                            if acc2 is not None:
-                                acc2.error_message = (
-                                    last_err or "حذف/خاموش از پنل ناموفق"
-                                )
-                                await sdb.commit()
-                    except Exception:  # noqa: BLE001
-                        pass
-            except Exception:  # noqa: BLE001
-                async with ok_lock:
-                    fail_n += 1
-                bump_job(job_id, ok=False)
-                logger.debug("bg cut account=%s failed", aid, exc_info=True)
-
-    await asyncio.gather(*[_one(i) for i in ids], return_exceptions=True)
-    finish_job_id(
-        job_id,
-        ok=ok_n,
-        failed=fail_n,
-        message=(
-            f"حذف از پنل‌ها تمام شد — موفق {ok_n}"
-            + (f" · ناموفق {fail_n}" if fail_n else "")
-        ),
-    )
-    logger.info("bg cut remotes done n=%s ok=%s fail=%s", len(ids), ok_n, fail_n)
 
 
 async def _users_with_exact_groups(
@@ -14130,6 +14086,7 @@ async def resync_users_for_group(
 
     followup = False
     total_ok = 0
+    checked_membership = False
     async with lock, _group_apply_database_lock(db, gid, skip_if_running=skip_if_running) as acquired:
         if not acquired:
             logger.info("group %s manual apply joined the existing job", gid)
@@ -14159,6 +14116,20 @@ async def resync_users_for_group(
                     removed_panel_ids=sorted(removed),
                 )
                 total_ok += int(n or 0)
+
+                # Catch category users committed while the remote wave was running.
+                # Bound the extra pass even if the category is continuously growing.
+                if not checked_membership and skip_if_running:
+                    from app.services.group_coverage import membership_counts
+                    from app.models.group import Group
+
+                    checked_membership = True
+                    coverage = (await db.execute(membership_counts().where(
+                        Group.id == gid, Group.is_disabled.is_(False)
+                    ))).first()
+                    if coverage and coverage.missing:
+                        logger.info("group %s catch-up memberships=%s", gid, coverage.missing)
+                        continue
 
                 # Newer save arrived mid-run → apply again with fresh membership
                 if gid in _group_resync_cancel or gid in _group_resync_dirty_removed:
@@ -14249,12 +14220,19 @@ async def _resync_users_for_group_locked(
 
     # Provision only active panels (same as create-user / heal).
     targets = await resolve_panels_for_groups(db, [gid])
+    target_ids = {int(panel.id) for panel, _, _ in targets}
     astra_panel_ids = {
         int(p.id) for p, _, _ in targets if getattr(p, "type", None) == PanelType.astra
     }
 
     group_row = await db.get(Group, gid)
     group_name = str(getattr(group_row, "name", "") or "") if group_row else ""
+
+    # Persist membership before any sample HTTP, cleanup or provisioning failure.
+    cat_id = getattr(group_row, "category_id", None) if group_row else None
+    if cat_id is not None:
+        await bind_missing_category_groups(db, int(cat_id), [gid])
+        await db.commit()
 
     # Drop admin config rows whose panel left this group
     if desired_panel_ids:
@@ -14465,7 +14443,7 @@ async def _resync_users_for_group_locked(
                 gaps,
                 fast=True,
                 overall_timeout=gap_budget,
-                skip_astra_rebuild=skip_rebuild,
+                skip_astra_rebuild=skip_rebuild, hydrate_group_id=gid,
             )
         await _expand_group_links(sdb, user)
         if user.status in (
@@ -14548,7 +14526,7 @@ async def _resync_users_for_group_locked(
             gap_budget = min(45.0, max(20.0, 12.0 * len(gaps) + 8.0))
             await provision_user_on_panels(
                 sdb, user, gaps, fast=True,
-                overall_timeout=gap_budget, skip_astra_rebuild=True,
+                overall_timeout=gap_budget, skip_astra_rebuild=True, hydrate_group_id=gid,
             )
             await _expand_group_links(sdb, user)
 
@@ -14587,16 +14565,11 @@ async def _resync_users_for_group_locked(
             except Exception:  # noqa: BLE001
                 pass
 
-    cat_id = getattr(group_row, "category_id", None) if group_row else None
-    if cat_id is not None:
-        await bind_missing_category_groups(db, int(cat_id), [gid])
-
     # Select only users with a missing target or a removal to finish.
     # Healthy accounts are never loaded into the provisioning workers.
     from sqlalchemy import String, cast, exists, or_
     from app.adapters.http_utils import SHARE_LINK_PREFIXES
 
-    target_ids = {int(panel.id) for panel, _, _ in targets}
     share_links = or_(*(
         func.lower(cast(PanelAccount.links, String)).contains(f'"{prefix}')
         for prefix in SHARE_LINK_PREFIXES
@@ -14615,12 +14588,8 @@ async def _resync_users_for_group_locked(
             GroupPanel.group_id == gid, GroupPanel.panel_id.in_(target_ids), ~ready
         ).correlate(User)
     )
-    now_ts = int(time.time())
-    eligible = and_(
-        User.status.in_((UserStatus.active, UserStatus.on_hold)),
-        or_(User.expire.is_(None), User.expire <= 0, User.expire > now_ts),
-        or_(User.data_limit.is_(None), User.data_limit <= 0, func.coalesce(User.used_traffic, 0) < User.data_limit),
-    )
+    from app.services.group_coverage import eligible_user
+    eligible = eligible_user()
     stale = exists(
         select(PanelAccount.id).where(
             PanelAccount.user_id == User.id,
@@ -14649,7 +14618,7 @@ async def _resync_users_for_group_locked(
         ops_job_id = start_group_resync(
             group_id=gid, group_name=group_name, users_total=0
         )
-        finish_group_job(gid, ok=0, failed=0, message="پنل‌های کاربران به‌روز هستند")
+        finish_group_job(gid, ok=0, failed=0, message="در آسترا کار معوقی پیدا نشد؛ برای تأیید حضور روی پنل، بررسی پنل‌ها را اجرا کنید")
         return 0, ops_job_id
 
     ops_job_id = start_group_resync(

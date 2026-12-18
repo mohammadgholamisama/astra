@@ -2452,8 +2452,8 @@ async def _serve_subscription_db(
             return hdrs
 
         # limited/expired: still return updateable feed with «تموم/منقضی» remarks.
-        # disabled: notice-only for VPN apps; AstraPing probe still gets full inventory.
-        if user.status == UserStatus.disabled and curated:
+        # Disabled subscriptions return a status notice for every client.
+        if user.status == UserStatus.disabled:
             from app.services.link_remark import build_notice_link, build_status_row
             from app.services.site_settings import (
                 get_status_line_template,
@@ -2563,35 +2563,34 @@ async def _serve_subscription_db(
                 )
             except Exception:  # noqa: BLE001
                 pass
-            if curated:
-                from app.services.link_remark import (
-                    build_notice_link,
-                    build_status_row,
-                )
-                from app.services.site_settings import (
-                    get_status_line_template,
-                    get_status_panel_label,
-                )
+            from app.services.link_remark import (
+                build_notice_link,
+                build_status_row,
+            )
+            from app.services.site_settings import (
+                get_status_line_template,
+                get_status_panel_label,
+            )
 
-                st_val = getattr(user.status, "value", user.status)
-                st_row = build_status_row(
-                    username=(user.username or "user"),
-                    used=int(user.used_traffic or 0),
-                    limit=int(user.data_limit or 0),
-                    expire=user.expire,
-                    template=get_status_line_template(),
-                    panel_label=get_status_panel_label(),
-                    user_status=str(st_val),
-                )
-                notice = build_notice_link(
-                    "⛔️ حجم تمام شد"
-                    if st_val == "limited"
-                    else "⛔️ اشتراک منقضی شد"
-                )
-                body = _encode_feed(
-                    [st_row["link"]] + ([notice] if notice else [])
-                )
-                return _feed_response(body, _headers_for(body), share_count=0)
+            st_val = getattr(user.status, "value", user.status)
+            st_row = build_status_row(
+                username=(user.username or "user"),
+                used=int(user.used_traffic or 0),
+                limit=int(user.data_limit or 0),
+                expire=user.expire,
+                template=get_status_line_template(),
+                panel_label=get_status_panel_label(),
+                user_status=str(st_val),
+            )
+            notice = build_notice_link(
+                "⛔️ حجم تمام شد"
+                if st_val == "limited"
+                else "⛔️ اشتراک منقضی شد"
+            )
+            body = _encode_feed(
+                [st_row["link"]] + ([notice] if notice else [])
+            )
+            return _feed_response(body, _headers_for(body), share_count=0)
         # Short curated cache keeps Update bursts under CF limits (no 503).
         # Probe/full always rebuilds.
         if curated and not blocked:

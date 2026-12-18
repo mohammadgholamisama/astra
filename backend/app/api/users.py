@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, delete, exists, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, load_only, selectinload
@@ -15,7 +15,7 @@ from app.core.database import get_db
 from app.models.group import Group, UserGroup
 from app.models.panel import Panel
 from app.models.template import UserTemplate
-from app.models.user import PanelAccount, PanelAccountStatus, User, UserStatus, generate_sub_token
+from app.models.user import PanelAccount, PanelAccountStatus, User, UsernameClaim, UserStatus, generate_sub_token
 from app.schemas.user import (
     UserBulkCreate,
     UserBulkCreateResponse,
@@ -93,26 +93,14 @@ def _username_exists_error(username: str) -> HTTPException:
     )
 
 
-def _user_created_recently(user: User, *, window_sec: int = 600) -> bool:
-    """True when row was inserted in the last ``window_sec`` (idempotent retry)."""
-    created = getattr(user, "created_at", None)
-    if created is None:
-        return False
-    if getattr(created, "tzinfo", None) is None:
-        created = created.replace(tzinfo=timezone.utc)
-    try:
-        age = (datetime.now(timezone.utc) - created).total_seconds()
-    except Exception:  # noqa: BLE001
-        return False
-    return 0 <= age <= float(window_sec)
-
-
 # Parallel single-creates (HTTP remotes; DB only short apply sessions).
 # Higher than the 50k drain backlog so a new sale finishes its own panels first.
 _CREATE_PROVISION_BG_SEM = asyncio.Semaphore(28)
 
 
-async def _bg_finish_create_provision(username: str, group_ids: list[int]) -> None:
+async def _bg_finish_create_provision(
+    username: str, group_ids: list[int], expected_id: int, expected_token: str
+) -> None:
     """Finish remotes after create — keep going until N/N or hard budget."""
     from app.core.database import AsyncSessionLocal
 
@@ -124,7 +112,7 @@ async def _bg_finish_create_provision(username: str, group_ids: list[int]) -> No
                 user_row = (
                     await db.execute(select(User).where(User.username == username))
                 ).scalar_one_or_none()
-                if user_row is None:
+                if user_row is None or user_row.id != expected_id or user_row.sub_token != expected_token:
                     return
                 uid = int(user_row.id)
                 await db.rollback()
@@ -262,32 +250,9 @@ async def create_user(
     db: AsyncSession = Depends(get_db),
     _admin=Depends(get_current_admin),
 ):
-    """Create Astra user + kick remotes.
-
-    Critical: local row is committed BEFORE remote HTTP. The response MUST return
-    200 once that commit succeeds — waiting on every panel (up to ~90s) made the
-    edge/nginx return 500/502 while the user already existed, so retry showed
-    «قبلاً ثبت شده». Short sync provision + background finish + idempotent retry.
-    """
+    """Commit a new local user before scheduling remote provisioning."""
     log = __import__("logging").getLogger("astra.users")
-
-    existing = await db.execute(select(User).where(User.username == body.username))
-    prior = existing.scalar_one_or_none()
-    if prior is not None:
-        # Idempotent: first request timed out after commit → retry returns the user
-        if _user_created_recently(prior):
-            user = await load_user(db, body.username)
-            if user is not None:
-                try:
-                    asyncio.create_task(
-                        _bg_finish_create_provision(
-                            body.username, list(body.group_ids or [])
-                        ),
-                        name=f"astra-create-idempotent-{body.username}",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-                return to_user_response(user)
+    if await db.get(UsernameClaim, body.username.lower()) is not None:
         raise _username_exists_error(body.username)
 
     if not body.group_ids:
@@ -340,10 +305,6 @@ async def create_user(
                 await asyncio.sleep(0.2 * (attempt + 1))
     except IntegrityError as exc:
         await db.rollback()
-        # Race: concurrent create committed first — treat recent row as success
-        raced = await load_user(db, body.username)
-        if raced is not None and _user_created_recently(raced):
-            return to_user_response(raced)
         raise _username_exists_error(body.username) from exc
     except OperationalError as exc:
         await db.rollback()
@@ -368,6 +329,7 @@ async def create_user(
             },
         )
 
+    created_id, created_token = int(user.id), user.sub_token
     # Commit user+groups BEFORE panel HTTP so the write lock is not held
     # across remote I/O (that caused locked DB / opaque 500s).
     try:
@@ -384,9 +346,6 @@ async def create_user(
                 await asyncio.sleep(0.25 * (attempt + 1))
     except IntegrityError as exc:
         await db.rollback()
-        raced = await load_user(db, body.username)
-        if raced is not None and _user_created_recently(raced):
-            return to_user_response(raced)
         raise _username_exists_error(body.username) from exc
     except OperationalError as exc:
         await db.rollback()
@@ -415,43 +374,19 @@ async def create_user(
     # inside _bg_finish_create_provision after the fast wave.
     try:
         asyncio.create_task(
-            _bg_finish_create_provision(body.username, list(body.group_ids)),
+            _bg_finish_create_provision(body.username, list(body.group_ids), created_id, created_token),
             name=f"astra-create-finish-{body.username}",
         )
     except Exception:  # noqa: BLE001
         pass
 
     user_out = await load_user(db, body.username)
-    if user_out is not None:
-        return to_user_response(user_out, include_links=False)
-
-    from app.services.users import subscription_url
-
-    return UserResponse(
-        username=str(user.username),
-        display_name=(getattr(user, "display_name", None) or None),
-        status=user.status,
-        used_traffic=0,
-        lifetime_used_traffic=0,
-        data_limit=int(getattr(user, "data_limit", 0) or 0),
-        expire=int(getattr(user, "expire", 0) or 0) or 0,
-        on_hold_expire_duration=int(
-            getattr(user, "on_hold_expire_duration", 0) or 0
-        ),
-        include_promo_first=bool(getattr(user, "include_promo_first", True)),
-        full_subscription=bool(getattr(user, "full_subscription", False)),
-        data_limit_reset_strategy=str(
-            getattr(user, "data_limit_reset_strategy", None) or "no_reset"
-        ),
-        note=getattr(user, "note", None),
-        created_at=getattr(user, "created_at", None),
-        links=[],
-        subscription_url=subscription_url(user),
-        proxies={},
-        group_ids=list(body.group_ids),
-        source_category_id=getattr(user, "source_category_id", None),
-        panel_accounts=[],
-    )
+    if user_out is None or user_out.id != created_id or user_out.sub_token != created_token:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "CREATE_READBACK", "message": "هویت کاربر ساخته‌شده تأیید نشد"},
+        )
+    return to_user_response(user_out, include_links=False)
 
 
 @router.post("/api/users/bulk", response_model=UserBulkCreateResponse)
@@ -505,7 +440,9 @@ async def create_users_bulk(
             detail={"code": "BAD_PREFIX", "message": "پیشوند یوزرنیم نامعتبر است"},
         )
 
-    existing = await db.execute(select(User.username).where(User.username.in_(names)))
+    existing = await db.execute(
+        select(UsernameClaim.name).where(UsernameClaim.name.in_([n.lower() for n in names]))
+    )
     taken = {row[0] for row in existing.all()}
     if taken:
         sample = ", ".join(sorted(taken)[:5])
@@ -1274,18 +1211,22 @@ async def delete_user(
     except Exception:  # noqa: BLE001
         pass
 
+    if jobs:
+        claim = await db.get(UsernameClaim, uname.lower(), with_for_update=True)
+        if claim and (claim.reset_until or 0) > time.time():
+            raise HTTPException(status_code=409, detail="بازنشانی مصرف در جریان است")
+        if claim is None or claim.due is not None or await db.scalar(
+            select(User.id).where(func.lower(User.username) == uname.lower(), User.id != uid)
+        ):
+            raise HTTPException(status_code=409, detail="مالک نام کاربری یکتا نیست یا حذف در جریان است")
+        claim.jobs = [
+            {key: value for key, value in job.items() if key != "panel"}
+            for job in jobs
+        ]
+        claim.due = 0
+        await db.flush()
     await db.delete(user)
     await db.commit()
-
-    if jobs:
-        try:
-            asyncio.create_task(
-                orchestrator.purge_user_remotes_background(jobs),
-                name=f"astra-del-user-{uname[:24]}",
-            )
-        except RuntimeError:
-            # No running loop edge-case — still deleted from Astra
-            pass
 
     return {
         "detail": "User deleted",
@@ -1448,12 +1389,7 @@ async def reset_user_traffic(
     db: AsyncSession = Depends(get_db),
     _admin=Depends(get_current_admin),
 ):
-    """Reset used traffic fast: zero Astra locally, remotes in background.
-
-    Waiting for every remote panel in the HTTP request caused browser/CF
-    ``Failed to fetch`` on heavy users. UI must return immediately with zeros;
-    concurrent remote resets continue in the background.
-    """
+    """Schedule remote resets. Return the last committed meters until confirmed."""
     import logging
 
     from app.core.database import AsyncSessionLocal
@@ -1464,44 +1400,18 @@ async def reset_user_traffic(
         raise HTTPException(status_code=404, detail="User not found")
     user_id = int(user.id)
 
-    # 1) Local zero immediately (what the admin sees) — must stay sub-second.
-    user.lifetime_used_traffic = int(user.lifetime_used_traffic or 0) + int(
-        user.used_traffic or 0
+    response = to_user_response(user)
+    lease = int(time.time()) + 300
+    reserved = await db.execute(
+        update(UsernameClaim).where(
+            UsernameClaim.name == username.lower(), UsernameClaim.due.is_(None),
+            or_(UsernameClaim.reset_until.is_(None), UsernameClaim.reset_until <= int(time.time())),
+        ).values(reset_until=lease)
     )
-    user.used_traffic = 0
-    if user.status == UserStatus.limited:
-        user.status = UserStatus.active
-        try:
-            from app.services.worker_commands import clear_kill_cooldown
-
-            clear_kill_cooldown(user_id)
-        except Exception:  # noqa: BLE001
-            pass
-    acc_result = await db.execute(
-        select(PanelAccount).where(PanelAccount.user_id == user_id)
-    )
-    panel_ids_for_circuit: list[int] = []
-    for acc in acc_result.scalars().all():
-        if acc.status == PanelAccountStatus.deleted:
-            continue
-        acc.used_traffic = 0
-        acc.last_remote_raw = 0
-        acc.coeff_anchor_raw = 0
-        acc.coeff_anchor_weighted = 0
-        # Unfreeze locally so /sub + heal can restore the SAME remotes/links.
-        acc.status = PanelAccountStatus.active
-        acc.error_message = None
-        try:
-            panel_ids_for_circuit.append(int(acc.panel_id))
-        except Exception:  # noqa: BLE001
-            pass
+    if not reserved.rowcount:
+        raise HTTPException(status_code=409, detail="بازنشانی یا حذف در جریان است")
+    panel_ids_for_circuit = [a.panel_id for a in user.panel_accounts]
     await db.commit()
-    try:
-        from app.api.subscription import invalidate_user_feed_cache
-
-        invalidate_user_feed_cache(user_id)
-    except Exception:  # noqa: BLE001
-        pass
     # Reset stampede must not keep circuits open — otherwise hydrate skips
     # every panel and the subscription stays empty.
     try:
@@ -1512,13 +1422,11 @@ async def reset_user_traffic(
     except Exception:  # noqa: BLE001
         pass
 
-    # 2) Astra + all remotes + re-enable/push caps — concurrent background.
-    # Never await remotes on the HTTP path (CF/browser → Failed to fetch).
     async def _bg_full_reset() -> None:
         try:
             async with AsyncSessionLocal() as sdb:
                 u = await load_user(sdb, username)
-                if not u:
+                if not u or u.id != user_id:
                     return
                 results = await orchestrator.reset_user_traffic_on_panels(
                     sdb,
@@ -1529,60 +1437,12 @@ async def reset_user_traffic(
                     sync_remote_timeout=16,
                     concurrency=12,
                 )
-                u.used_traffic = 0
-                if u.status == UserStatus.limited:
-                    u.status = UserStatus.active
-                # Keep local meters/cursors clean after remote echo.
-                for acc in list(getattr(u, "panel_accounts", None) or []):
-                    if acc.status == PanelAccountStatus.deleted:
-                        continue
-                    acc.used_traffic = 0
-                    acc.last_remote_raw = 0
-                    acc.coeff_anchor_raw = 0
-                    acc.coeff_anchor_weighted = 0
-                    if acc.status != PanelAccountStatus.active:
-                        acc.status = PanelAccountStatus.active
-                    if (acc.error_message or "").startswith("ASTRA_QUOTA_FROZEN"):
-                        acc.error_message = None
                 await sdb.commit()
                 failed = [r for r in results if not r.get("ok")]
                 if failed:
-                    logger.warning(
-                        "reset remotes partial user=%s fail=%s/%s",
-                        username,
-                        len(failed),
-                        len(results),
-                    )
-                    fail_ids = {
-                        int(r["panel_id"])
-                        for r in failed
-                        if r.get("panel_id") is not None
-                    }
-                    if fail_ids:
-                        try:
-                            from app.core.panel_circuit import clear_panel_circuit
-
-                            for pid in fail_ids:
-                                clear_panel_circuit(int(pid))
-                        except Exception:  # noqa: BLE001
-                            pass
-                        async with AsyncSessionLocal() as rdb:
-                            uu = await load_user(rdb, username)
-                            if not uu:
-                                return
-                            await orchestrator.reset_user_traffic_on_panels(
-                                rdb,
-                                uu,
-                                panel_ids=fail_ids,
-                                remote_timeout=16,
-                                sync_after=True,
-                                sync_remote_timeout=18,
-                                concurrency=8,
-                            )
-                            uu.used_traffic = 0
-                            if uu.status == UserStatus.limited:
-                                uu.status = UserStatus.active
-                            await rdb.commit()
+                    logger.warning("partial reset user_id=%s failures=%s", user_id, len(failed))
+                if not any(r.get("ok") for r in results):
+                    return
             # Restore share links so /sub updates on the same configs.
             try:
                 await orchestrator.hydrate_share_links_pool_safe(user_id)
@@ -1594,29 +1454,20 @@ async def reset_user_traffic(
                 invalidate_user_feed_cache(user_id)
             except Exception:  # noqa: BLE001
                 pass
-            # Coverage heal if any slot still has empty links after reset.
-            try:
-                await orchestrator.heal_user_coverage_pool_safe(user_id)
-            except Exception:  # noqa: BLE001
-                logger.debug(
-                    "reset coverage heal soft-fail user=%s", username, exc_info=True
-                )
-            try:
-                from app.api.subscription import invalidate_user_feed_cache
-
-                invalidate_user_feed_cache(user_id)
-            except Exception:  # noqa: BLE001
-                pass
         except Exception:  # noqa: BLE001
             logger.exception("background reset remotes failed user=%s", username)
 
-    asyncio.create_task(
-        _bg_full_reset(),
-        name=f"astra-reset-remotes-{username}",
-    )
+        finally:
+            async with AsyncSessionLocal() as db_release:
+                await db_release.execute(
+                    update(UsernameClaim).where(
+                        UsernameClaim.name == username.lower(), UsernameClaim.reset_until == lease
+                    ).values(reset_until=None)
+                )
+                await db_release.commit()
 
-    user = await load_user(db, username)
-    return to_user_response(user)  # type: ignore[arg-type]
+    asyncio.create_task(_bg_full_reset(), name=f"astra-reset-remotes-{user_id}")
+    return response
 
 
 @router.post("/api/user/{username}/revoke_sub", response_model=UserResponse)
@@ -2377,6 +2228,11 @@ _USERS_SORT_KEYS = (
 _EXPIRY_SORT_KEYS = {"expire_newest", "expire_oldest"}
 
 
+def _recently_limited_order():
+    # Keep historical entries with no known transition time below recorded ones.
+    return User.limited_at.desc().nulls_last()
+
+
 @router.get("/api/users", response_model=UsersListResponse)
 async def list_users(
     request: Request,
@@ -2499,6 +2355,7 @@ async def _list_users_impl(
         User.note,
         User.created_at,
         User.activated_at,
+        User.limited_at,
         User.sub_token,
         User.source_category_id,
     )
@@ -2598,6 +2455,8 @@ async def _list_users_impl(
             sort_cols = (end_date.desc().nulls_last(), User.id.desc())
         else:
             sort_cols = (end_date.asc().nulls_last(), User.id.asc())
+    elif status_filter == "limited" and sort_key == "newest":
+        sort_cols = (_recently_limited_order(), User.id.desc())
     elif sort_key == "oldest":
         sort_cols = (User.id.asc(),)
     elif sort_key == "most_usage":

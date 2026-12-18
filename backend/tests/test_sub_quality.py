@@ -71,3 +71,31 @@ def test_network_first_slots_and_rotation_without_panel_displacement():
     c = feed("tci", tail)
     assert a[:80] == c[:80] and tail.isdisjoint(r["link"] for r in c[80:])
     assert len(set(r["link"] for r in c)) == 100
+
+
+def test_quality_network_rows_report_last_received_time_and_normalize_tic(monkeypatch):
+    import json
+    from app.api.config_orders import quality_stats
+
+    class Reports:
+        events = [
+            ([1, "device", "other", 31, 4, 0, 0, 0, None, 0, 0, 0, "asn", 49666, "TIC"], 190),
+            ([1, "device", "rightel", 44, 0, 0, 0, 0, None, 0, 0, 0, "asn"], 180),
+            ([1, "device", "other", 10, 0, 0, 0, 0, None, 0, 0, 0, "asn", 49666, "Telecommunication Infrastructure Company"], 170),
+        ]
+
+        def zcount(self, *args):
+            return len(self.events)
+
+        def zrevrangebyscore(self, *args, **kwargs):
+            return [(json.dumps(event), seen) for event, seen in self.events]
+
+        def mget(self, keys):
+            return [None for _ in keys]
+
+    monkeypatch.setattr("app.core.redis_cache.get_redis", lambda: Reports())
+    rows = quality_stats(page=1)["devices"][0]["network_details"]
+    assert rows == [
+        {"name": "رایتل", "source": "asn", "samples": 44, "responsive": 0, "last_seen": 180},
+        {"name": "شرکت ارتباطات زیرساخت (AS49666)", "source": "asn", "samples": 41, "responsive": 4, "last_seen": 190},
+    ]

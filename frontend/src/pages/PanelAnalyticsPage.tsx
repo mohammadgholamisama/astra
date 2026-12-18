@@ -123,7 +123,12 @@ type AccountInterval = {
   remote: number; raw: number; remote_delta: number; raw_delta: number; catchup_bytes?: number | null;
 };
 type HourTotals = {
+  outside_delta?: number | null; outside_count?: number | null; unknown_growth?: number | null; unpaired_remote?: number;
+  admin_min?: number; admin_max?: number;
   start: string; end: string; complete: boolean; missing_remote?: number;
+  compared_min?: number; compared_max?: number; unpaired_astra?: number;
+  observed_remote?: number | null; observed_astra?: number | null;
+  uncertain_remote?: number; uncertain_astra?: number;
   remote: (number | null)[]; astra: (number | null)[]; counts: number[];
   paired_remote: number | null; paired_astra: number | null; catchup: number | null; panel_catchup?: number | null; resets: number;
 };
@@ -147,29 +152,56 @@ function gapText(n: number) {
   return n === 0 ? "برابر" : formatTraffic(Math.abs(n)) + (n > 0 ? " پاسارگاد بیشتر" : " آسترا بیشتر");
 }
 
+function HourMeter({ observed, value, catchup, uncertain }: {
+  observed?: number | null; value: number | null; catchup?: number | null; uncertain?: number;
+}) {
+  if (value == null) return <>{observed == null ? "—" : <small>رشد خام {formatTraffic(observed)}</small>}</>;
+  return <>
+    <strong>{formatTraffic(value)}</strong>
+    {observed != null && observed !== value && <small>رشد خام {formatTraffic(observed)}</small>}
+    {!!catchup && <small>جبران اختلاف قبلی {formatTraffic(catchup)}</small>}
+    {!!uncertain && <small className="meter-warn">رشد نامطمئن {formatTraffic(uncertain)}</small>}
+  </>;
+}
+
 function HourReport({ hours }: { hours: HourTotals[] }) {
   return <section className="meter-box">
-    <h4>مصرف ثبت‌شده در هر بازه</h4>
+    <h4>مقایسهٔ مصرف بدون ضریب</h4>
+    <p className="muted">مبنای مقایسه، رشد شمارندهٔ حساب‌های مشترک است. جبران اختلاف قبلی و رشد یک‌طرفه پس از افت یا گسست شمارنده جدا نمایش داده می‌شوند.</p>
     <div className="meter-scroll"><table>
-      <thead><tr><th>بازه</th><th>پاسارگاد</th><th>آسترا</th><th>اختلاف حساب‌های مقایسه‌شده</th></tr></thead>
+      <thead><tr><th>بازه و پوشش</th><th>پاسارگاد</th><th>آسترا</th><th>اختلاف خالصِ قابل مقایسه</th><th>کل رشد مشاهده‌شده در پاسارگاد</th></tr></thead>
       <tbody>{hours.map(hour => {
         const remote = hour.paired_remote;
         const astra = hour.paired_astra;
         const duration = Math.round((Date.parse(hour.end) - Date.parse(hour.start)) / 60000);
         const missing = hour.missing_remote ?? 0;
+        const comparable = remote != null && astra != null;
+        const measured = hour.observed_remote != null && hour.outside_delta != null
+          ? hour.observed_remote + hour.outside_delta : null;
         return <tr key={hour.end}>
           <td>{stamp(hour.end)}
             <small>از {stamp(hour.start)} · {toFaDigits(duration)} دقیقه</small>
-            {missing > 0 && <small className="meter-warn">در بعضی برداشت‌ها تا {toFaDigits(missing)} حساب خوانده نشد</small>}
-            {hour.resets > 0 && <small className="meter-warn">{toFaDigits(hour.resets)} مورد کاهش شمارنده کنار گذاشته شد</small>}
+            {hour.compared_min != null && <small>در هر برداشت {toFaDigits(hour.compared_min)}
+              {hour.compared_max != null && hour.compared_max !== hour.compared_min && <> تا {toFaDigits(hour.compared_max)}</>} حساب</small>}
+            {missing > 0 && <small className="meter-warn">حداکثر {toFaDigits(missing)} حساب خوانده نشد</small>}
+            {!!hour.unpaired_remote && <small className="meter-warn">حداکثر {toFaDigits(hour.unpaired_remote)} حساب پاسارگاد خارج از مقایسه</small>}
+            {!!hour.unpaired_astra && <small className="meter-warn">حداکثر {toFaDigits(hour.unpaired_astra)} حساب آسترا بدون جفت معتبر</small>}
+            {hour.resets > 0 && <small className="meter-warn">{toFaDigits(hour.resets)} افت شمارنده</small>}
           </td>
-          <td>{remote == null ? "—" : formatTraffic(remote)}
-            {(hour.panel_catchup ?? 0) > 0 && <small>ثبت از بازه‌های قبلی {formatTraffic(hour.panel_catchup ?? 0)}</small>}
+          <td><HourMeter value={remote} observed={hour.observed_remote} catchup={hour.panel_catchup} uncertain={hour.uncertain_remote} /></td>
+          <td><HourMeter value={astra} observed={hour.observed_astra} catchup={hour.catchup} uncertain={hour.uncertain_astra} /></td>
+          <td>{comparable ? gapText(remote - astra) : "دادهٔ ناکافی"}
+            {hour.observed_remote != null && hour.observed_astra != null &&
+              <small>اختلاف خام · {gapText(hour.observed_remote - hour.observed_astra)}</small>}
+            {comparable && !hour.complete && <small className="meter-warn">پوشش ناقص</small>}
           </td>
-          <td>{astra == null ? "—" : formatTraffic(astra)}
-            {(hour.catchup ?? 0) > 0 && <small>ثبت از بازه‌های قبلی {formatTraffic(hour.catchup ?? 0)}</small>}
+          <td>
+            <strong>{measured == null ? "—" : formatTraffic(measured)}</strong>
+            {hour.outside_delta != null && <small>سهم خارج از مقایسه · {formatTraffic(hour.outside_delta)}</small>}
+            {!!hour.unknown_growth && <small className="meter-warn">رشد نامعلوم برای حداکثر {toFaDigits(hour.unknown_growth)} حساب در هر برداشت</small>}
+            {hour.admin_min != null && hour.admin_max != null &&
+              <small>رشد مدیر · {formatTraffic(hour.admin_min)} تا {formatTraffic(hour.admin_max)}</small>}
           </td>
-          <td>{remote == null || astra == null ? "—" : gapText(remote - astra)}</td>
         </tr>;
       })}</tbody>
     </table></div>
@@ -204,7 +236,7 @@ function PanelComparison({ data, admin }: { data?: AccountComparison | null; adm
     {(hasSample || admin) && <details className="meter-box">
       <summary>جمع کل</summary>
       <dl className="meter-totals">
-        <div><dt>پاسارگاد</dt><dd>{total(data?.remote_total)}</dd></div>
+        <div><dt>جمع مصرف حساب‌های پاسارگاد</dt><dd>{total(data?.remote_total)}</dd></div>
         <div><dt>آسترا · بدون ضریب</dt><dd>{total(data?.astra_total)}</dd></div>
         <div><dt>آسترا · با ضریب</dt><dd>{total(data?.astra_weighted_total)}</dd></div>
         {admin && <div><dt>شمارندهٔ مدیر پاسارگاد</dt><dd>{total(admin.remote)}</dd></div>}

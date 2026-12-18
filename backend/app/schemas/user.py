@@ -140,6 +140,7 @@ class UserResponse(ORMModel):
     note: str | None = None
     created_at: datetime | None = None
     activated_at: datetime | None = None
+    limited_at: datetime | None = None
     links: list[str] = Field(default_factory=list)
     subscription_url: str = ""
     proxies: dict[str, Any] = Field(default_factory=dict)

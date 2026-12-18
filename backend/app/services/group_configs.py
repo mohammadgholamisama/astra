@@ -462,7 +462,7 @@ async def _force_reset_sample_remotes(
             return
         remote_name = (account.remote_username if account else None) or user.username
         try:
-            adapter = get_adapter(panel)
+            adapter = get_adapter(panel, for_delete=True)
             await asyncio.wait_for(
                 adapter.delete_user(
                     remote_name,

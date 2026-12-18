@@ -10,13 +10,19 @@ from app.services import orchestrator as orch
 
 class PartialUsageTests(unittest.IsolatedAsyncioTestCase):
     async def test_publish_while_other_panel_stalls(self):
+        await self._check_partial(edge=False)
+
+    async def test_edge_publishes_before_stalled_panel(self):
+        await self._check_partial(edge=True)
+
+    async def _check_partial(self, edge):
         engine = create_async_engine("sqlite+aiosqlite://")
         self.addAsyncCleanup(engine.dispose)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with sessions() as db:
-            db.add(User(id=1, username="alice", status=UserStatus.active, used_traffic=150))
+            db.add(User(id=1, username="alice", status=UserStatus.active, used_traffic=150, data_limit=1000))
             for pid in (1, 2):
                 db.add(Panel(id=pid, name=str(pid), type=PanelType.pasarguard,
                              base_url="https://example.invalid"))
@@ -44,7 +50,7 @@ class PartialUsageTests(unittest.IsolatedAsyncioTestCase):
              patch("app.services.usage_priority.enqueue_user_remotes", AsyncMock()), \
              patch.object(orch, "get_adapter", side_effect=adapter), \
              patch("app.api.subscription.invalidate_user_feed_cache", side_effect=lambda uid: published.set()):
-            task = asyncio.create_task(orch._refresh_usage_pool_safe_inner(1, force=True, sub_live=True))
+            task = asyncio.create_task(orch._refresh_usage_pool_safe_inner(1, force=True, sub_live=not edge, edge=edge))
             try:
                 await asyncio.wait_for(published.wait(), 3)
                 async with sessions() as db:

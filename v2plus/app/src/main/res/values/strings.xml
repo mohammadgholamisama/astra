@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">v2Plus</string>
+    <string name="vpn_notification_channel_name">v2Plus VPN Tunnel</string>
+    <string name="vpn_notification_channel_desc">Active VPN connection status and quick disconnect</string>
+    <string name="vpn_notification_title">v2Plus Active</string>
+    <string name="vpn_notification_disconnect">Disconnect</string>
+    <string name="vpn_notification_auto_connect">Auto-Connect</string>
+    <string name="qs_tile_label">v2Plus</string>
+</resources>

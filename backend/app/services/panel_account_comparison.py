@@ -1,6 +1,7 @@
 """Reconcile the same PasarGuard accounts before calculating traffic growth."""
 
 import asyncio
+from bisect import bisect_left, bisect_right
 import json
 import logging
 
@@ -63,6 +64,15 @@ def install(connection):
     """)
     connection.exec_driver_sql("""
         DO $$ BEGIN
+            IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='astra_account_comparison_baseline'::regclass
+                           AND attname='name_hash' AND NOT attisdropped) THEN
+                ALTER TABLE astra_account_comparison_baseline ADD COLUMN name_hash uuid;
+            END IF;
+            IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='astra_account_comparison_runs'::regclass
+                           AND attname='outside_delta' AND NOT attisdropped) THEN
+                ALTER TABLE astra_account_comparison_runs ADD COLUMN outside_delta bigint,
+                    ADD COLUMN outside_count integer, ADD COLUMN remote_falls integer;
+            END IF;
             IF (SELECT count(*) FROM pg_attribute
                 WHERE attrelid='astra_account_comparison_runs'::regclass
                   AND NOT attisdropped
@@ -90,7 +100,7 @@ def install(connection):
 
 _RECORD = text("""
 WITH previous AS MATERIALIZED (
-    SELECT sampled_at, identity_key FROM astra_account_comparison_runs
+    SELECT sampled_at, identity_key, remote_falls FROM astra_account_comparison_runs
     WHERE panel_id=:pid ORDER BY sampled_at DESC LIMIT 1
 ), remote AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset(CAST(:rows AS jsonb))
@@ -122,7 +132,7 @@ WITH previous AS MATERIALIZED (
     FROM matched m CROSS JOIN previous p
     JOIN astra_account_comparison_baseline b
       ON b.panel_id=:pid AND b.remote_id=m.remote_id AND b.user_id=m.user_id
-     AND b.sampled_at=p.sampled_at
+     AND b.sampled_at=p.sampled_at AND (b.name_hash IS NULL OR b.name_hash=md5(m.name)::uuid)
     WHERE p.identity_key=:identity AND p.sampled_at < :sampled
       AND p.sampled_at >= CAST(:sampled AS timestamptz) - interval '75 minutes'
 ), measured AS MATERIALIZED (
@@ -163,11 +173,25 @@ WITH previous AS MATERIALIZED (
     ORDER BY coalesce(m.online_at >= extract(epoch FROM CAST(:sampled AS timestamptz))-120,false) DESC,
              m.remote-m.raw DESC, m.remote_id
     LIMIT 60
+), remote_growth AS (
+    -- Compare every stable PasarGuard id, including accounts without an Astra owner.
+    SELECT sum(greatest(r.used-b.remote,0)) AS growth,
+           count(*) FILTER (WHERE r.used>=b.remote) AS measured_count,
+           count(*) FILTER (WHERE r.used<b.remote) AS falls
+    FROM remote r CROSS JOIN previous p
+    JOIN astra_account_comparison_baseline b ON b.panel_id=:pid
+        AND b.remote_id=r.remote_id AND b.sampled_at=p.sampled_at
+        AND b.name_hash=md5(r.name)::uuid
+    WHERE p.identity_key=:identity AND r.name<>'' AND r.used IS NOT NULL
+      AND p.sampled_at BETWEEN CAST(:sampled AS timestamptz)-interval '75 minutes' AND :sampled
 ), save_baseline AS (
-    INSERT INTO astra_account_comparison_baseline(panel_id,remote_id,user_id,sampled_at,remote,raw)
-    SELECT :pid,remote_id,user_id,:sampled,remote,raw FROM matched
+    -- Zero denotes a remote-only meter. It cannot participate in an Astra pair.
+    INSERT INTO astra_account_comparison_baseline(panel_id,remote_id,user_id,sampled_at,remote,raw,name_hash)
+    SELECT :pid,r.remote_id,coalesce(m.user_id,0),:sampled,r.used,coalesce(m.raw,0),md5(r.name)::uuid
+    FROM remote r LEFT JOIN matched m ON m.remote_id=r.remote_id
+    WHERE r.used IS NOT NULL AND r.name<>''
     ON CONFLICT(panel_id,remote_id) DO UPDATE SET user_id=excluded.user_id,
-        sampled_at=excluded.sampled_at,remote=excluded.remote,raw=excluded.raw
+        sampled_at=excluded.sampled_at,remote=excluded.remote,raw=excluded.raw,name_hash=excluded.name_hash
 ), totals AS (
     SELECT count(*) AS matched, coalesce(sum(remote),0) AS remote,
            coalesce(sum(raw),0) AS raw, coalesce(sum(weighted),0) AS weighted,
@@ -183,15 +207,22 @@ WITH previous AS MATERIALIZED (
 )
 INSERT INTO astra_account_comparison_runs(panel_id,sampled_at,started_at,identity_key,
     previous_at,panel_users,scanned,astra_users,matched,compared,resets,remote,raw,weighted,remote_delta,raw_delta,
-    remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes,applied_bytes,missing_bytes,excess_bytes,expired_bytes)
+    remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes,applied_bytes,missing_bytes,excess_bytes,expired_bytes,
+    outside_delta,outside_count,remote_falls)
 SELECT :pid,:sampled,:started,:identity,
     (SELECT sampled_at FROM previous WHERE identity_key=:identity),
     :total,(SELECT count(*) FROM remote),(SELECT count(DISTINCT name) FROM accounts),
     t.matched,c.compared,c.resets,t.remote,t.raw,t.weighted,c.remote,c.raw,
     (SELECT sum(used) FROM remote),(SELECT count(used) FROM remote),
     (SELECT coalesce(sum(raw),0) FROM astra_total),(SELECT coalesce(sum(weighted),0) FROM astra_total),
-    t.ahead,t.behind,c.catchup,:applied,t.missing,t.excess,t.expired
-FROM totals t CROSS JOIN changes c
+    t.ahead,t.behind,c.catchup,:applied,t.missing,t.excess,t.expired,
+    CASE WHEN g.measured_count>=c.compared AND g.growth>=c.remote
+              AND (SELECT remote_falls FROM previous) IS NOT NULL
+         THEN g.growth-c.remote END,
+    CASE WHEN g.measured_count>=c.compared AND g.growth>=c.remote
+              AND (SELECT remote_falls FROM previous) IS NOT NULL
+         THEN g.measured_count-c.compared END,g.falls
+FROM totals t CROSS JOIN changes c CROSS JOIN remote_growth g
 RETURNING matched,compared,resets,(SELECT array_agg(name) FROM to_probe) AS probe_names
 """)
 
@@ -212,7 +243,7 @@ async def read_page(client, headers, offset):
         await asyncio.sleep(1 + attempt)
 
 
-async def remote_accounts(adapter):
+async def remote_accounts(adapter, *, include_groups: bool = False):
     """Fetch pages and preserve observed coverage when the remote list moves."""
     client, headers = await adapter._authed()
     accounts = {}
@@ -237,6 +268,8 @@ async def remote_accounts(adapter):
             online_at = coerce_unix_ts(user.get("online_at") or user.get("last_online_at"))
             accounts[remote_id] = dict(remote_id=remote_id, name=name,
                                        used=used if used >= 0 else None, online_at=online_at)
+            if include_groups:
+                accounts[remote_id]["group_ids"] = user.get("group_ids")
         if not users or (expected is not None and offset >= expected):
             reported = max(len(accounts), expected or 0)
             if len(accounts) < reported * .95:
@@ -486,7 +519,7 @@ def hourly_totals(rows):
         first = rows[start]
         window = rows[end:start + 1]
         complete = all(r["remote_total"] is not None and r["astra_total"] is not None
-                       and r["remote_count"] == r["panel_users"] for r in (first, last))
+                       and r["remote_count"] == r["panel_users"] for r in window)
         missing_remote = max(
             (max(0, r["panel_users"] - r["remote_count"])
              for r in window if r["remote_count"] is not None),
@@ -495,12 +528,34 @@ def hourly_totals(rows):
         valid = all(r["previous_at"] == older["sampled_at"] and r["compared"] > 0
                     for r, older in zip(window, window[1:]))
         steps = window[:-1]
+        # Compare coverage against Astra's inventory. Remote-only accounts
+        # can exist under the same PasarGuard administrator.
+        unpaired_astra = max(
+            max(0, r["astra_users"] - r["compared"]) for r in steps
+        )
+        outside_known = all(r.get("outside_delta") is not None for r in steps)
+        outside = sum(r["outside_delta"] for r in steps) if outside_known else None
+        uncovered = max(r["panel_users"] - r["compared"] for r in steps)
+        unknown = max(
+            max(0, r["panel_users"] - r["compared"] - r["outside_count"]) for r in steps
+        ) if outside_known else None
         result.append(dict(
+            unknown_growth=unknown if valid else None,
+            outside_delta=outside if valid else None,
+            outside_count=max(r["outside_count"] for r in steps) if outside_known else None,
+            unpaired_remote=uncovered,
             start=first["sampled_at"], end=last["sampled_at"],
             remote=[first["remote_total"], last["remote_total"]],
             astra=[first["astra_total"], last["astra_total"]],
             counts=[first["panel_users"], last["panel_users"], first["astra_users"], last["astra_users"]],
-            complete=complete,
+            complete=complete and valid and uncovered == 0 and unpaired_astra == 0 and not any(r["resets"] for r in steps),
+            unpaired_astra=unpaired_astra,
+            compared_min=min(r["compared"] for r in steps),
+            compared_max=max(r["compared"] for r in steps),
+            observed_remote=sum(r["remote_delta"] for r in steps) if valid else None,
+            observed_astra=sum(r["raw_delta"] for r in steps) if valid else None,
+            uncertain_remote=0,
+            uncertain_astra=0,
             missing_remote=missing_remote,
             paired_remote=sum(r["remote_delta"] for r in steps) if valid else None,
             paired_astra=sum(r["raw_delta"] for r in steps) if valid else None,
@@ -524,19 +579,23 @@ WITH windows AS (
     FROM windows w JOIN astra_comparison_discrepancies d
       ON d.panel_id=:pid AND d.sampled_at>w.start_at AND d.sampled_at<=w.end_at
 ), continuity AS (
-    SELECT *, lag(closing) OVER seq AS prior,
-       bool_and(valid) OVER (PARTITION BY id,user_id,remote_id) AS no_reset
+    SELECT *, lag(closing) OVER seq AS prior
     FROM edges WINDOW seq AS (PARTITION BY id,user_id,remote_id ORDER BY sampled_at)
+), segments AS (
+    SELECT *, count(*) FILTER (WHERE NOT valid OR (prior IS NOT NULL AND prior<>opening))
+        OVER (PARTITION BY id,user_id,remote_id ORDER BY sampled_at) AS segment
+    FROM continuity
 ), bounds AS (
-    SELECT id, user_id, remote_id,
+    SELECT id, user_id, remote_id, segment,
            (array_agg(opening ORDER BY sampled_at))[1] AS first_gap,
            (array_agg(closing ORDER BY sampled_at DESC))[1] AS last_gap
-    FROM continuity GROUP BY id,user_id,remote_id
-    HAVING bool_and(no_reset AND (prior IS NULL OR prior=opening))
+    FROM segments WHERE valid GROUP BY id,user_id,remote_id,segment
 )
 SELECT id,
-       sum(greatest(0, first_gap-greatest(0,last_gap))) AS astra_catchup,
-       sum(greatest(0, -first_gap-greatest(0,-last_gap))) AS panel_catchup
+       sum(CASE WHEN segment=0 THEN greatest(0, first_gap-greatest(0,last_gap)) ELSE 0 END),
+       sum(CASE WHEN segment=0 THEN greatest(0, -first_gap-greatest(0,-last_gap)) ELSE 0 END),
+       sum(CASE WHEN segment>0 THEN greatest(0,last_gap-first_gap) ELSE 0 END),
+       sum(CASE WHEN segment>0 THEN greatest(0,first_gap-last_gap) ELSE 0 END)
 FROM bounds GROUP BY id
 """)
 
@@ -547,14 +606,50 @@ async def apply_window_catchup(db, panel_id, hours):
     if not windows:
         return
     rows = (await db.execute(_WINDOW_CATCHUP, {"pid": panel_id, "windows": json.dumps(windows)})).all()
-    for i, astra, panel in rows:
+    for i, astra, panel, uncertain_remote, uncertain_astra in rows:
         hour = hours[i]
-        astra = min(int(astra), hour["paired_astra"])
-        panel = min(int(panel), hour["paired_remote"])
+        # A reset or lost baseline breaks attribution to the previous hour.
+        # Keep the observed growth available even if the attribution fails.
+        astra, panel = int(astra), int(panel)
+        uncertain_remote, uncertain_astra = int(uncertain_remote), int(uncertain_astra)
+        if (astra + uncertain_astra > hour["observed_astra"]
+                or panel + uncertain_remote > hour["observed_remote"]):
+            hour.update(complete=False, paired_remote=None, paired_astra=None)
+            continue
+        if uncertain_remote or uncertain_astra:
+            hour["complete"] = False
+        hour["uncertain_remote"] = uncertain_remote
+        hour["uncertain_astra"] = uncertain_astra
         hour["catchup"] = astra
         hour["panel_catchup"] = panel
-        hour["paired_astra"] -= astra
-        hour["paired_remote"] -= panel
+        hour["paired_astra"] = hour["observed_astra"] - astra - uncertain_astra
+        hour["paired_remote"] = hour["observed_remote"] - panel - uncertain_remote
+
+
+def admin_bounds(hours, runs, samples, key: str) -> None:
+    """Bound the admin growth using samples on both sides of each paginated scan."""
+    times = [r["sampled_at"] for r in samples]
+    starts = {r["sampled_at"]: r["started_at"] for r in runs}
+    for hour in hours:
+        left = bisect_right(times, starts[hour["start"]]) - 1
+        inner_left = bisect_left(times, hour["start"])
+        inner_right = bisect_right(times, starts[hour["end"]]) - 1
+        right = bisect_left(times, hour["end"])
+        if left < 0 or right >= len(times) or inner_left > inner_right:
+            continue
+        first = samples[left]
+        if not first["identity_key"].startswith(key + ":"):
+            continue
+        if any(
+            b["identity_key"] != first["identity_key"]
+            or b["remote_bytes"] < a["remote_bytes"]
+            or b["lifetime"] - b["remote_bytes"] != a["lifetime"] - a["remote_bytes"]
+            or (b["sampled_at"] - a["sampled_at"]).total_seconds() > 300
+            for a, b in zip(samples[left:right], samples[left+1:right+1])
+        ):
+            continue
+        hour["admin_min"] = samples[inner_right]["remote_bytes"] - samples[inner_left]["remote_bytes"]
+        hour["admin_max"] = samples[right]["remote_bytes"] - first["remote_bytes"]
 
 
 async def detail(db, panel):
@@ -563,7 +658,8 @@ async def detail(db, panel):
     rows = (await db.execute(text("""
         SELECT sampled_at,started_at,previous_at,panel_users,scanned,astra_users,matched,
                compared,resets,remote,raw,weighted,remote_delta,raw_delta,
-               remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes,applied_bytes,missing_bytes,excess_bytes,expired_bytes
+               remote_total,remote_count,astra_total,astra_weighted_total,ahead,behind,catchup_bytes,applied_bytes,missing_bytes,excess_bytes,expired_bytes,
+               outside_delta,outside_count,remote_falls
         FROM astra_account_comparison_runs
         WHERE panel_id=:pid AND identity_key=:identity
 
@@ -581,6 +677,15 @@ async def detail(db, panel):
     latest = dict(rows[0])
     hours = hourly_totals(rows)
     await apply_window_catchup(db, panel.id, hours)
+    if hours:
+        samples = (await db.execute(text("""
+            SELECT sampled_at, identity_key, remote_bytes, lifetime FROM astra_admin_samples
+            WHERE panel_id=:pid AND sampled_at BETWEEN
+                CAST(:start AS timestamptz) - interval '5 minutes'
+                AND CAST(:end AS timestamptz) + interval '5 minutes'
+            ORDER BY sampled_at
+        """), dict(pid=panel.id, start=rows[-1]["started_at"], end=rows[0]["sampled_at"]))).mappings().all()
+        admin_bounds(hours, rows, samples, identity(panel))
     return {
         **latest, "state": state, "hours": hours,
         "stale": (datetime.now(timezone.utc)-latest["sampled_at"]).total_seconds() > INTERVAL_SECONDS + 300,

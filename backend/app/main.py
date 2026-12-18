@@ -1252,6 +1252,8 @@ async def lifespan(_app: FastAPI):
         except Exception:  # noqa: BLE001
             logging.getLogger("astra").exception("order_kind boot task failed")
 
+    from app.services.user_cleanup import cleanup_loop
+
     # Stagger bg loops so boot does not stampede CPU/DB in the first minute.
     async def _delayed(coro, delay: float, name: str):
         await asyncio.sleep(delay)
@@ -1282,6 +1284,7 @@ async def lifespan(_app: FastAPI):
                 _delayed(_analytics_sample_loop, 240, "analytics"),
                 name="astra-analytics-sample",
             ),
+            asyncio.create_task(cleanup_loop(), name="astra-user-cleanup"),
             asyncio.create_task(
                 _auto_retry_errors_loop(), name="astra-auto-retry-errors"
             ),

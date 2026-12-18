@@ -96,6 +96,7 @@ class GroupPanelApplyTests(unittest.IsolatedAsyncioTestCase):
                     await db.commit()
 
                 with (
+                    patch("app.services.group_configs._get_sample_user", return_value=object()),
                     patch("app.core.database.AsyncSessionLocal", sessions),
                     patch.object(orchestrator, "get_adapter", return_value=adapter),
                     patch.object(orchestrator, "provision_user_on_panels", side_effect=provision) as create,
@@ -244,6 +245,7 @@ class GroupPanelApplyTests(unittest.IsolatedAsyncioTestCase):
                     User(id=1, username="alice", source_category_id=1),
                     User(id=2, username="bob"),
                     User(id=3, username="ag_sample", source_category_id=1),
+                    User(id=4, username="agency", source_category_id=1),
                     UserGroup(user_id=1, group_id=3, sort_order=4),
                 ])
                 await db.flush()
@@ -252,6 +254,229 @@ class GroupPanelApplyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await db.execute(
                     select(UserGroup.user_id, UserGroup.group_id, UserGroup.sort_order)
                     .order_by(UserGroup.user_id, UserGroup.sort_order)
-                )).all(), [(1, 3, 4), (1, 2, 5), (1, 1, 6)])
+                )).all(), [(1, 3, 4), (1, 2, 5), (1, 1, 6), (4, 2, 0), (4, 1, 1)])
+        finally:
+            await engine.dispose()
+
+    async def test_group_cut_survives_retry_preserves_meter_and_skips_shared_remote(self):
+        from app.models.user import GroupRemoteCut
+        from app.services.user_cleanup import drain_group_cuts
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                db.add_all([
+                    Group(id=1, name="Removed"), Group(id=2, name="Kept"),
+                    Panel(id=1, name="Old", type=PanelType.pasarguard, base_url="https://old.invalid"),
+                    Panel(id=2, name="Shared", type=PanelType.marzban, base_url="https://shared.invalid"),
+                    User(id=1, username="alice", used_traffic=50),
+                    PanelAccount(id=1, user_id=1, panel_id=1, group_id=1,
+                                 remote_username="alice", remote_id="77", used_traffic=50),
+                    PanelAccount(id=2, user_id=1, panel_id=2, group_id=1, remote_username="alice"),
+                    PanelAccount(id=3, user_id=1, panel_id=2, group_id=2, remote_username="alice",
+                                 status=PanelAccountStatus.active),
+                ])
+                await db.commit()
+                await orchestrator.clear_group_panel_share_links(db, 1, [1, 2])
+                await db.commit()
+            adapter = AsyncMock()
+            adapter.probe_group_cut.return_value = AdapterResult(
+                success=True, raw={"id": 77, "username": "alice"}, used_traffic=80)
+            adapter.delete_user.side_effect = [TimeoutError(), AdapterResult(success=True)]
+            with (
+                patch("app.core.database.AsyncSessionLocal", sessions),
+                patch("app.adapters.factory._build_local", return_value=adapter),
+                patch.object(orchestrator, "get_adapter", return_value=adapter),
+            ):
+                self.assertEqual(await drain_group_cuts(), 2)
+                async with sessions() as db:
+                    job = (await db.scalars(select(GroupRemoteCut))).one()
+                    self.assertEqual(job.account_id, 1)
+                    self.assertEqual((await db.get(PanelAccount, 1)).used_traffic, 80)
+                    self.assertGreaterEqual((await db.get(User, 1)).used_traffic, 50)
+                    job.due = 0
+                    await db.commit()
+                self.assertEqual(await drain_group_cuts(), 1)
+                self.assertEqual(await drain_group_cuts(), 0)
+                self.assertEqual(adapter.delete_user.await_count, 2)
+                adapter.delete_user.assert_awaited_with("alice", "77")
+        finally:
+            await engine.dispose()
+
+    async def test_panel_removal_waits_for_confirmed_cleanup_and_late_creates(self):
+        from app.api.panels import delete_panel, remote_cuts
+        from app.models.user import GroupRemoteCut, PanelRemoval
+        from app.services.user_cleanup import drain_group_cuts, finalize_panel_removal
+        from sqlalchemy import event
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        @event.listens_for(engine.sync_engine, "connect")
+        def foreign_keys(conn, _):
+            conn.execute("PRAGMA foreign_keys=ON")
+
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                db.add_all([Group(id=1, name="Keep"), User(id=1, username="alice", used_traffic=140),
+                            Panel(id=1, name="Old", type=PanelType.pasarguard, base_url="https://old.invalid"),
+                            Panel(id=2, name="Live", type=PanelType.marzban, base_url="https://live.invalid")])
+                await db.flush()
+                db.add_all([GroupPanel(group_id=1, panel_id=1), GroupPanel(group_id=1, panel_id=2),
+                            PanelAccount(id=1, user_id=1, panel_id=1, group_id=None, remote_username="alice_p1",
+                                         remote_id="77", used_traffic=100, links=["old"]),
+                            PanelAccount(id=2, user_id=1, panel_id=2, group_id=1, remote_username="alice",
+                                         links=["keep"], status=PanelAccountStatus.active)])
+                await db.commit()
+                self.assertEqual((await delete_panel(1, db))["remote_pending"], 1)
+                self.assertEqual((await delete_panel(1, db))["remote_pending"], 1)
+                self.assertEqual((await db.get(PanelAccount, 1)).links, [])
+                self.assertFalse((await db.get(Panel, 1)).is_active)
+                self.assertEqual((await remote_cuts(db))["removing"], [1])
+                (await db.get(PanelRemoval, 1)).due = 0
+                await db.commit()
+            adapter = AsyncMock()
+            adapter.probe_group_cut.return_value = AdapterResult(
+                success=True, raw={"id": 78, "username": "alice_p1"})
+            with (
+                patch("app.core.database.AsyncSessionLocal", sessions),
+                patch("app.adapters.factory._build_local", return_value=adapter),
+                patch.object(orchestrator, "get_adapter", return_value=adapter),
+            ):
+                self.assertEqual(await drain_group_cuts(), 1)
+                adapter.delete_user.assert_not_awaited()
+                await finalize_panel_removal()
+                async with sessions() as db:
+                    self.assertIsNotNone(await db.get(Panel, 1))
+                    (await db.scalar(select(GroupRemoteCut))).due = 0
+                    await db.commit()
+                adapter.probe_group_cut.return_value = AdapterResult(success=True)
+                self.assertEqual(await drain_group_cuts(), 1)
+                async with sessions() as db:
+                    await orchestrator._queue_late_creation(db, await db.get(PanelAccount, 1),
+                        AdapterResult(success=True, remote_username="alice_p1", remote_id="79"))
+                    (await db.get(PanelRemoval, 1)).due = 0
+                    await db.commit()
+                adapter.probe_group_cut.return_value = AdapterResult(
+                    success=True, raw={"id": 79, "username": "alice_p1"})
+                adapter.delete_user.return_value = AdapterResult(success=True)
+                self.assertEqual(await drain_group_cuts(), 1)
+                adapter.delete_user.assert_awaited_once_with("alice_p1", "79")
+                await finalize_panel_removal()
+                async with sessions() as db:
+                    self.assertIsNone(await db.get(Panel, 1))
+                    self.assertIsNone(await db.get(PanelAccount, 1))
+                    self.assertEqual((await db.get(PanelAccount, 2)).links, ["keep"])
+                    self.assertEqual((await db.get(User, 1)).used_traffic, 140)
+                    self.assertEqual((await remote_cuts(db))["removing"], [])
+        finally:
+            await engine.dispose()
+
+    async def test_bulk_cut_rolls_back_repeats_and_keeps_other_claims(self):
+        from sqlalchemy import func, insert
+        from app.models.user import GroupRemoteCut
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                db.add_all([Group(id=1, name="Removed"), Group(id=2, name="Shared"),
+                            Panel(id=1, name="First", type=PanelType.pasarguard, base_url="https://test.invalid"),
+                            GroupPanel(group_id=2, panel_id=1),
+                            UserGroup(user_id=1, group_id=1), UserGroup(user_id=1, group_id=2),
+                            UserGroup(user_id=2, group_id=1)])
+                await db.execute(insert(User), [dict(id=i, username=f"user{i}") for i in range(1, 2006)])
+                await db.execute(insert(PanelAccount), [
+                    dict(id=i, user_id=i, group_id=1 if i > 2 else None,
+                         panel_id=1, remote_username=f"user{i}", status=PanelAccountStatus.active,
+                         used_traffic=10, links=["link"]) for i in range(1, 2006)
+                ])
+                await db.commit()
+                await orchestrator.clear_group_panel_share_links(db, 1, [1])
+                await db.rollback()
+                self.assertIsNone(await db.scalar(select(GroupRemoteCut)))
+                self.assertEqual(len(await orchestrator.clear_group_panel_share_links(db, 1, [1])), 2004)
+                await db.commit()
+                self.assertEqual(await orchestrator.clear_group_panel_share_links(db, 1, [1]), [])
+                self.assertEqual(await db.scalar(select(func.count()).select_from(GroupRemoteCut)), 2004)
+                self.assertEqual((await db.get(PanelAccount, 1)).links, ["link"])
+                self.assertEqual((await db.get(PanelAccount, 2)).links, [])
+                self.assertEqual(await db.scalar(select(func.sum(PanelAccount.used_traffic))), 20050)
+        finally:
+            await engine.dispose()
+
+    async def test_unlink_checks_historical_pasarguard_once_and_keeps_mixed_case_twin(self):
+        from app.models.user import GroupRemoteCut
+        from app.services.user_cleanup import drain_group_cuts
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                db.add_all([Group(id=1, name="Removed"), Group(id=2, name="Keep"),
+                            Panel(id=1, name="Old", type=PanelType.pasarguard, base_url="https://old.invalid"),
+                            User(id=1, username="alice"), User(id=2, username="alice_p1"),
+                            PanelAccount(id=1, user_id=1, panel_id=1, group_id=1, remote_username="Alice_p1",
+                                         remote_id="77", status=PanelAccountStatus.deleted),
+                            PanelAccount(id=2, user_id=2, panel_id=1, group_id=2,
+                                         remote_username="alice_p1", status=PanelAccountStatus.active)])
+                await db.commit()
+                for _ in range(2):
+                    await orchestrator.clear_group_panel_share_links(db, 1, [1], explicit_unlink=True)
+                    await db.commit()
+                job = (await db.scalars(select(GroupRemoteCut))).one()
+                self.assertEqual(job.account_id, 1)
+                job.due = 0
+                await db.commit()
+            with (patch("app.core.database.AsyncSessionLocal", sessions),
+                  patch("app.adapters.factory._build_local") as probe,
+                  patch.object(orchestrator, "get_adapter") as adapter):
+                self.assertEqual(await drain_group_cuts(), 1)
+                probe.assert_not_called()
+                adapter.assert_not_called()
+        finally:
+            await engine.dispose()
+
+    async def test_group_cut_progresses_while_usage_holds_background_slot(self):
+        import asyncio
+        from app.services.user_cleanup import drain_group_cuts
+        from app.models.user import GroupRemoteCut
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with sessions() as db:
+                db.add_all([
+                    Group(id=1, name="Removed"),
+                    Panel(id=1, name="Old", type=PanelType.pasarguard, base_url="https://old.invalid"),
+                    User(id=1, username="alice", used_traffic=50),
+                    PanelAccount(id=1, user_id=1, panel_id=1, group_id=1, remote_username="alice",
+                                 remote_id="77", used_traffic=50, status=PanelAccountStatus.active),
+                ])
+                await db.commit()
+                await orchestrator.clear_group_panel_share_links(db, 1, [1])
+                await db.commit()
+            adapter = AsyncMock()
+            adapter.probe_group_cut.return_value = AdapterResult(success=True)
+            usage_slot = asyncio.Semaphore(0)
+            with (
+                patch("app.core.database.AsyncSessionLocal", sessions),
+                patch("app.core.database.background_db_sem", return_value=usage_slot),
+                patch.object(orchestrator, "get_adapter", return_value=adapter),
+            ):
+                self.assertEqual(await asyncio.wait_for(drain_group_cuts(), 2), 1)
+            async with sessions() as db:
+                self.assertIsNone(await db.scalar(select(GroupRemoteCut)))
+                self.assertEqual((await db.get(User, 1)).used_traffic, 50)
         finally:
             await engine.dispose()

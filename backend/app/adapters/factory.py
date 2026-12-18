@@ -1,5 +1,5 @@
 from app.adapters.astra import AstraAdapter
-from app.adapters.base import BasePanelAdapter
+from app.adapters.base import AdapterResult, BasePanelAdapter
 from app.adapters.guard import GuardAdapter
 from app.adapters.marzban import MarzbanAdapter
 from app.adapters.pasarguard import PasarGuardAdapter
@@ -34,14 +34,30 @@ def _build_local(panel: Panel) -> BasePanelAdapter:
     )
 
 
-def get_adapter(panel: Panel) -> BasePanelAdapter:
+class _DeferredDeletion:
+    """A missing lease is a retryable failure, never permission to use master."""
+
+    async def delete_user(self, username, remote_id=None) -> AdapterResult:
+        return AdapterResult(success=False, error="worker route unavailable")
+
+    async def probe_group_cut(self, name: str) -> AdapterResult:
+        return AdapterResult(success=False, error="worker route unavailable")
+
+    async def modify_user(self, payload) -> AdapterResult:
+        return AdapterResult(success=False, error="worker route unavailable")
+
+    async def close(self) -> None:
+        pass
+
+
+def get_adapter(panel: Panel, *, for_delete: bool = False) -> BasePanelAdapter:
     """Return local adapter, or worker-routed proxy with local failover.
 
     Astra node panels always run on master (need local DB / xray) — never Worker.
     """
-    local = _build_local(panel)
     if panel.type == PanelType.astra:
-        return local
+        return _build_local(panel)
+    local = _DeferredDeletion() if for_delete else _build_local(panel)
     wid = getattr(panel, "worker_id", None)
     if not wid:
         return local
@@ -61,12 +77,14 @@ def get_adapter(panel: Panel) -> BasePanelAdapter:
         if route is None:
             return local
         base_url, token = route
-        return WorkerRoutedAdapter(  # type: ignore[return-value]
+        proxy = WorkerRoutedAdapter(
             panel,
             local,
             worker_id=int(wid),
             worker_base_url=base_url,
             worker_token=token,
         )
+        proxy.require_worker = for_delete
+        return proxy  # type: ignore[return-value]
     except Exception:  # noqa: BLE001
         return local

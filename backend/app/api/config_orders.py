@@ -155,14 +155,18 @@ def quality_stats(page: int = Query(1, ge=1), _admin=Depends(get_current_admin))
             label = operator_label(network)
             row["networks"][label] = row["networks"].get(label, 0) + count
             source = meta[4] if len(meta) >= 5 and meta[4] in ("asn", "unknown") else "legacy"
-            if source == "asn" and network == "other" and len(meta) >= 7:
+            if source == "asn" and len(meta) >= 7:
                 number, organization = meta[5:7]
-                if isinstance(number, int) and number > 0:
+                if number == 49666:
+                    label = "شرکت ارتباطات زیرساخت (AS49666)"
+                elif network == "other" and isinstance(number, int) and number > 0:
                     name = organization.strip()[:160] if isinstance(organization, str) else ""
                     label = f"{name} (AS{number})" if name else f"AS{number}"
             details = row["network_details"].setdefault((label, source), {
                 "name": label, "source": source, "samples": 0, "responsive": 0,
+                "last_seen": int(received),
             })
+            details["last_seen"] = max(details["last_seen"], int(received))
             details["samples"] += count
             details["responsive"] += passed
             row["samples"] += count

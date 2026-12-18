@@ -57,8 +57,24 @@ import {
   formatTraffic,
   remainingBytes,
   toFaDigits,
-  usagePercent,
 } from "../lib/format";
+
+const CARD_TRAFFIC_FORMAT = { empty: "۰", precision: 2 } as const;
+
+function formatCardRemaining(remaining: number | null, limit: number): string {
+  if (remaining == null) return "نامحدود";
+  const label = formatTraffic(remaining, CARD_TRAFFIC_FORMAT);
+  if (remaining > 0 && remaining < limit && label === formatTraffic(limit, CARD_TRAFFIC_FORMAT)) {
+    return `کمتر از ${label}`;
+  }
+  return label;
+}
+
+function formatCardProgress(percent: number): string {
+  if (percent > 0 && percent < 0.1) return "کمتر از ۰٫۱٪";
+  if (percent > 99.9 && percent < 100) return "بیش از ۹۹٫۹٪";
+  return `${toFaDigits(String(Number(percent.toFixed(1))).replace(".", "٫"))}٪`;
+}
 
 type FilterKey = "all" | "active" | "error" | "expired" | "limited";
 const createdPeriodLabels = {
@@ -311,12 +327,18 @@ const subscriptionDateFormat = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
   timeStyle: "short",
 });
 
+const quotaDateFormat = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
+  timeZone: "Asia/Tehran",
+  dateStyle: "medium",
+  timeStyle: "medium",
+});
+
 function waitingForFirstUse(user: User) {
   return user.status === "on_hold" ||
     (!user.activated_at && Number(user.on_hold_expire_duration) > 0 && !(Number(user.expire) > 0));
 }
 
-function SubscriptionDate({ value }: { value?: string | number | null }) {
+function SubscriptionDate({ value, seconds = false }: { value?: string | number | null; seconds?: boolean }) {
   if (!value) return <>—</>;
   // Older database rows can serialize UTC timestamps without an offset.
   const instant = typeof value === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+$/.test(value)
@@ -324,15 +346,21 @@ function SubscriptionDate({ value }: { value?: string | number | null }) {
     : value;
   const date = new Date(instant);
   if (Number.isNaN(date.getTime())) return <>—</>;
-  const label = subscriptionDateFormat.format(date);
+  const label = (seconds ? quotaDateFormat : subscriptionDateFormat).format(date);
   return <time dateTime={date.toISOString()} title={label}>{label}</time>;
+}
+
+function QuotaEndDate({ user }: { user: User }) {
+  return user.limited_at
+    ? <SubscriptionDate value={user.limited_at} seconds />
+    : <>زمان اتمام حجم ثبت نشده</>;
 }
 
 function ServiceEndDate({ user }: { user: User }) {
   if (waitingForFirstUse(user)) return <>پس از اولین استفاده</>;
   const end = Number(user.expire);
   if (Number.isFinite(end) && end > 0) return <SubscriptionDate value={end * 1000} />;
-  return <>{user.status === "limited" || user.status === "expired"
+  return <>{user.status === "expired"
     ? "تاریخ پایان ثبت نشده"
     : "بدون تاریخ انقضا"}</>;
 }
@@ -1018,7 +1046,11 @@ export default function UsersPage() {
           return {
             ...prev,
             total: full.total || prev.total,
-            users: prev.users.map((u) => map.get(u.username) || u),
+            users: prev.users.map((u) => {
+              const detail = map.get(u.username);
+              if (!detail) return u;
+              return filter === "limited" ? { ...u, panel_accounts: detail.panel_accounts } : detail;
+            }),
           };
         }
       );
@@ -1127,58 +1159,22 @@ export default function UsersPage() {
           : 0;
       const dn = displayName.trim();
       const uname = username.trim();
-      const recoverExisting = async (): Promise<User | null> => {
-        for (let i = 0; i < 3; i++) {
-          if (i > 0) {
-            await new Promise((r) => window.setTimeout(r, 200 * i));
-          }
-          try {
-            const existing = await api<User>(
-              `/api/user/${encodeURIComponent(uname)}`,
-              { timeoutMs: 6_000 }
-            );
-            if (existing?.username) return existing;
-          } catch {
-            /* retry */
-          }
-        }
-        return null;
-      };
-      try {
-        return await api<User>("/api/user", {
+      return api<User>("/api/user", {
         method: "POST",
-          // Local commit + sub URL only; panels finish in background.
-          timeoutMs: 8_000,
+        timeoutMs: 8_000,
         body: JSON.stringify({
-            username: uname,
+          username: uname,
           display_name: dn || null,
           data_limit: gb > 0 ? gbToBytes(gb) : 0,
           expire,
           status: hold ? "on_hold" : "active",
           on_hold_expire_duration: hold ? Math.floor(dayN * 86400) : 0,
-            include_promo_first: includePromoFirst,
-            full_subscription: fullSubscription,
+          include_promo_first: includePromoFirst,
+          full_subscription: fullSubscription,
           group_ids: groupIds,
-            category_id: createBoundCategoryId,
+          category_id: createBoundCategoryId,
         }),
       });
-      } catch (err) {
-        // Timeout / 5xx after commit → user is often already in Astra.
-        const soft =
-          err instanceof ApiError &&
-          (err.status === 409 ||
-            err.code === "USERNAME_EXISTS" ||
-            err.status === 502 ||
-            err.status === 503 ||
-            err.status === 504 ||
-            err.status >= 500 ||
-            /تایم‌اوت|نرسید/.test(err.message));
-        if (soft) {
-          const existing = await recoverExisting();
-          if (existing) return existing;
-        }
-        throw err;
-      }
     },
     onSuccess: (user) => {
       qc.invalidateQueries({ queryKey: ["users"] });
@@ -1665,7 +1661,7 @@ export default function UsersPage() {
     mutationFn: (username: string) =>
       api<User>(`/api/user/${encodeURIComponent(username)}/reset`, {
         method: "POST",
-        // Local zero returns fast; remotes continue in background on the server.
+        // The response contains the last committed counters.
         timeoutMs: 25_000,
       }),
     onSuccess: (updated) => {
@@ -1673,9 +1669,9 @@ export default function UsersPage() {
       setResetUser(null);
       setActionMsg({
         type: "ok",
-        text: "مصرف صفر شد — ریست پنل‌های اصلی در پس‌زمینه ادامه دارد",
+        text: "بازنشانی شروع شد. مصرف هر حساب پس از تأیید پنل صفر می‌شود.",
       });
-      // Soft background refresh — UI already shows zeros
+      // Refresh again after remote responses arrive
       void qc.invalidateQueries({ queryKey: ["users"] });
       window.setTimeout(() => {
         void qc.invalidateQueries({ queryKey: ["users"] });
@@ -2237,7 +2233,7 @@ export default function UsersPage() {
     filterCategoryId !== "" ||
     sort !== "newest";
   const sortOptions: { value: SortKey; label: string }[] = [
-    { value: "newest", label: "جدیدترین" },
+    { value: "newest", label: filter === "limited" ? "تازه‌ترین اتمام حجم" : "جدیدترین" },
     { value: "oldest", label: "قدیمی‌ترین" },
     { value: "expire_newest", label: "جدیدترین پایان سرویس" },
     { value: "expire_oldest", label: "قدیمی‌ترین پایان سرویس" },
@@ -2492,7 +2488,16 @@ export default function UsersPage() {
               role="tab"
               aria-selected={filter === f.key}
               className={`users-filter ${filter === f.key ? "active" : ""}`}
-              onClick={() => setFilter(f.key)}
+              onClick={() => {
+                if (f.key === "limited") {
+                  setPage(0);
+                  setSort("newest");
+                  void qc.invalidateQueries({
+                    queryKey: ["users", searchDebounced, filterGroupId, filterCategoryId, "limited", "newest", 0],
+                  });
+                }
+                setFilter(f.key);
+              }}
             >
               <span>{f.label}</span>
               <em className={f.count == null ? "users-filter-pending" : undefined}>
@@ -2584,7 +2589,10 @@ export default function UsersPage() {
               isActionableAccountError(a, u.group_ids)
             );
             const { ok, total: panels, errorPanels } = uniquePanelStats(u);
-            const pct = usagePercent(u.used_traffic, u.data_limit);
+            const progress = u.data_limit > 0
+              ? Math.min(100, Math.max(0, u.used_traffic) / u.data_limit * 100)
+              : null;
+            const totalVolume = u.data_limit > 0 ? formatTraffic(u.data_limit, CARD_TRAFFIC_FORMAT) : "نامحدود";
             const remain = remainingBytes(u.used_traffic, u.data_limit);
             const exp = expireChip(u);
             const st = statusLabel(u);
@@ -2595,11 +2603,10 @@ export default function UsersPage() {
             const shownGroups = userGroupList.slice(0, CARD_GROUP_SHOW);
             const hiddenGroupCount = Math.max(0, userGroupList.length - CARD_GROUP_SHOW);
             const barTone =
-              pct == null ? "muted" : pct >= 90 ? "danger" : pct >= 70 ? "warn" : "ok";
+              progress == null ? "muted" : progress >= 90 ? "danger" : progress >= 70 ? "warn" : "ok";
             const menuOpen = menuUser?.username === u.username;
             const name = u.display_name?.trim() || u.username;
             const initial = name.trim().charAt(0).toUpperCase() || "?";
-            const progress = pct == null ? null : Math.max(0, Math.min(100, pct));
             return (
               <article
                 key={u.username}
@@ -2645,18 +2652,18 @@ export default function UsersPage() {
                   )}
                 </div>
 
-                <div className={`user-card-usage ${barTone}`}>
-                  <div className="user-card-metric">
-                    <span>حجم کل</span>
-                    <strong>{formatDataLimit(u.data_limit)}</strong>
-                  </div>
+                <div className={`user-card-usage ${barTone}`} dir="rtl">
                   <div className="user-card-metric">
                     <span>مصرف‌شده</span>
-                    <strong>{formatTraffic(u.used_traffic, { empty: "۰" })}</strong>
+                    <strong>{formatTraffic(u.used_traffic, CARD_TRAFFIC_FORMAT)}</strong>
+                  </div>
+                  <div className="user-card-metric user-card-metric-remaining">
+                    <span>باقی‌مانده</span>
+                    <strong>{formatCardRemaining(remain, u.data_limit)}</strong>
                   </div>
                   <div className="user-card-metric">
-                    <span>باقی‌مانده</span>
-                    <strong>{remain == null ? "نامحدود" : formatTraffic(remain, { empty: "۰" })}</strong>
+                    <span>حجم کل</span>
+                    <strong>{totalVolume}</strong>
                   </div>
                   {progress != null && (
                     <div className="user-card-meter">
@@ -2667,10 +2674,11 @@ export default function UsersPage() {
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-valuenow={progress}
-                        title={`سقف حجم ${formatDataLimit(u.data_limit)}`}
+                        aria-valuetext={formatCardProgress(progress)}
+                        title={`سقف حجم ${totalVolume}`}
                         style={{ "--bar-pct": `${progress}%` } as CSSProperties}
                       />
-                      <span>{toFaDigits(progress)}٪</span>
+                      <span aria-hidden="true">{formatCardProgress(progress)}</span>
                     </div>
                   )}
                 </div>
@@ -2687,8 +2695,14 @@ export default function UsersPage() {
                       : <SubscriptionDate value={u.activated_at ?? u.created_at} />}</dd>
                   </div>
                   <div className={`user-card-end ${exp.tone}${u.status === "limited" ? " quota-exhausted" : ""}`}>
-                    <dt><Clock size={12} aria-hidden /> تاریخ پایان سرویس</dt>
-                    <dd><ServiceEndDate user={u} /></dd>
+                    <dt><Clock size={12} aria-hidden />
+                      {u.status === "limited" ? "تاریخ اتمام حجم" : "تاریخ پایان سرویس"}
+                    </dt>
+                    <dd>{u.status === "limited" ? <QuotaEndDate user={u} /> : <ServiceEndDate user={u} />}</dd>
+                    {u.status === "limited" && Number(u.expire) > 0 && <>
+                      <dt>تاریخ انقضای سرویس</dt>
+                      <dd><ServiceEndDate user={u} /></dd>
+                    </>}
                   </div>
                 </dl>
 
@@ -2883,13 +2897,13 @@ export default function UsersPage() {
                     </span>
                     <span>
                       باقی{" "}
-                      {remain != null
-                        ? formatTraffic(remain, { empty: "۰" })
-                        : "نامحدود"}
+                      {formatCardRemaining(remain, u.data_limit)}
                     </span>
                     <span className={exp.tone}>
                       <Clock size={12} />
-                      <ServiceEndDate user={u} />
+                      {u.status === "limited"
+                        ? <>اتمام حجم · <QuotaEndDate user={u} /></>
+                        : <ServiceEndDate user={u} />}
                     </span>
                   </div>
                   {menuGroups.length > 0 ? (

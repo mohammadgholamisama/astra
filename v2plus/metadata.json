@@ -1,0 +1,6 @@
+{
+  "name": "v2Plus",
+  "description": "Clean V2Ray configuration manager with Real Delay & stability testing (Telegram, Instagram, YouTube, Gaming), QR import/export, subscription sync, and Android VpnService built with MVVM and Hilt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

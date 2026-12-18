@@ -204,7 +204,7 @@ async def _usage_report_consumer() -> None:
                         )
                     await asyncio.sleep(.8)
             # Let API / create breathe between heavy applies.
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.02 if job["priority"] else 0.35)
 
 
 def _try_acquire_apply_lock():
@@ -341,6 +341,7 @@ async def _refresh_report_user_totals(db: AsyncSession, user_ids: set[int]):
                 PanelAccount.remote_username, PanelAccount.remote_id,
                 PanelAccount.used_traffic, PanelAccount.applied_coefficient,
                 PanelAccount.coeff_anchor_raw, PanelAccount.coeff_anchor_weighted,
+                PanelAccount.created_at, PanelAccount.last_sync_at, PanelAccount.last_remote_raw,
             ))
         )
         for account in accounts:
@@ -407,13 +408,14 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 sample_times=job.get("sample_times"),
                 retries=int(job.get("retries") or 0),
             )
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(0.08 if priority else 0.8)
         _report_wake().set()
         return
     t0 = time.monotonic()
     dirty: set[int] = set()
     exhausted: list[int] = []
     near_limit_uids: list[int] = []
+    edge_uids: list[int] = []
     tighten_uids: list[int] = []
     try:
         async with AsyncSessionLocal() as db:
@@ -447,7 +449,10 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                         if is_quota_exhausted(used, limit):
                             user.status = UserStatus.limited
                             exhausted.append(uid)
-                        elif limit > 0 and used * 100 >= 85 * limit:
+                            continue
+                        if 0 < limit - used <= 16 * 1024**2:
+                            edge_uids.append(uid)
+                        if limit > 0 and used * 100 >= 85 * limit:
                             near_limit_uids.append(uid)
                             if used * 100 >= 90 * limit:
                                 tighten_uids.append(uid)
@@ -465,8 +470,18 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
                 if exhausted:
                     from app.api.subscription import invalidate_user_feed_cache
 
+                    from app.services.orchestrator import kick_freeze_user
+
+                    # Dispatch every committed transition before priority maintenance.
+                    for uid in exhausted:
+                        await kick_freeze_user(uid, remote_timeout=8.0, force=True)
                     invalidate_user_feed_cache(*exhausted)
+                if edge_uids:
+                    from app.services.orchestrator import watch_quota_edge
+                    for uid in edge_uids:
+                        watch_quota_edge(uid)
         _LOCAL_APPLY_TS[pid] = time.monotonic()
+        lock_fd.close()
         # Near-limit + dirty → Hot via ONE bulk session (not N opens).
         from app.services import usage_priority as uprio
 
@@ -514,19 +529,11 @@ async def _apply_usage_report_job(job: dict[str, Any]) -> None:
         try:
             import fcntl
 
-            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-            lock_fd.close()
+            if not lock_fd.closed:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                lock_fd.close()
         except Exception:  # noqa: BLE001
             pass
-    # Instant multi-panel cut — Worker KILL_USER + local freeze together.
-    if exhausted:
-        from app.services.orchestrator import kick_freeze_user
-
-        for uid in exhausted[:80]:
-            try:
-                await kick_freeze_user(int(uid), remote_timeout=8.0, force=True)
-            except Exception:  # noqa: BLE001
-                pass
     _REPORT_STATS["applied"] += 1
     wc.mark_worker_health(wid, True, "")
     async with _REPORT_LOCK:

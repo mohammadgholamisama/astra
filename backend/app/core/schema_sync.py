@@ -967,6 +967,21 @@ def _ensure_dashboard_perf_indexes(connection: Connection) -> list[str]:
             'ON "panel_accounts" (status, panel_id)',
         ),
         (
+            "ix_panel_accounts_live_lower_name",
+            'CREATE INDEX IF NOT EXISTS "ix_panel_accounts_live_lower_name" '
+            'ON "panel_accounts" (panel_id, lower(remote_username), status)',
+        ),
+        (
+            "ix_panel_accounts_remote_id",
+            'CREATE INDEX IF NOT EXISTS "ix_panel_accounts_remote_id" '
+            'ON "panel_accounts" (panel_id, remote_id, status)',
+        ),
+        (
+            "ix_group_remote_cuts_panel",
+            'CREATE INDEX IF NOT EXISTS "ix_group_remote_cuts_panel" '
+            'ON "group_remote_cuts" (panel_id, group_id)',
+        ),
+        (
             "ix_panel_accounts_panel_remote",
             'CREATE INDEX IF NOT EXISTS "ix_panel_accounts_panel_remote" '
             'ON "panel_accounts" (panel_id, remote_username)',
@@ -993,14 +1008,55 @@ def _ensure_dashboard_perf_indexes(connection: Connection) -> list[str]:
     return created
 
 
+def _install_quota_transition_clock(connection: Connection) -> None:
+    """Cover SQL and worker transitions as well as ORM writes, without dating old rows."""
+    if connection.dialect.name != "postgresql":
+        return
+    connection.exec_driver_sql("""
+        DO $install$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_trigger WHERE tgrelid = 'users'::regclass
+                AND tgname = 'astra_quota_transition_clock'
+            ) THEN
+                CREATE OR REPLACE FUNCTION astra_quota_transition_clock()
+                RETURNS trigger LANGUAGE plpgsql AS $body$
+                BEGIN
+                    IF NEW.status IS DISTINCT FROM 'limited' THEN
+                        NEW.limited_at := NULL;
+                    ELSIF TG_OP = 'INSERT' AND NEW.limited_at IS NOT NULL THEN
+                        RETURN NEW;
+                    ELSIF TG_OP = 'UPDATE' AND OLD.status = 'limited' THEN
+                        NEW.limited_at := OLD.limited_at;
+                    ELSE
+                        NEW.limited_at := clock_timestamp();
+                    END IF;
+                    RETURN NEW;
+                END;
+                $body$;
+                CREATE TRIGGER astra_quota_transition_clock
+                    BEFORE INSERT OR UPDATE OF status ON users
+                    FOR EACH ROW EXECUTE FUNCTION astra_quota_transition_clock();
+            END IF;
+        END;
+        $install$
+    """)
+
+
 def sync_schema_sync(connection: Connection) -> dict[str, Any]:
     import app.models  # noqa: F401
 
     _ensure_enum_types(connection)
     Base.metadata.create_all(bind=connection)
+    # Backfill without rewriting users or replacing pending deletion jobs.
+    connection.exec_driver_sql(
+        "INSERT INTO username_claims (name) SELECT DISTINCT lower(username) "
+        "FROM users WHERE true ON CONFLICT (name) DO NOTHING"
+    )
     # order_kind first with quoted DEFAULT — generic ADD used to emit DEFAULT other (SQL error)
     mig6 = _migrate_group_order_kind(connection)
     added_cols = _add_missing_columns(connection)
+    _install_quota_transition_clock(connection)
     # After column add: prime high-water mark from existing accumulated raw.
     mig_lrr = _backfill_last_remote_raw(connection)
     mig_pref = _backfill_preferred_worker_id(connection)

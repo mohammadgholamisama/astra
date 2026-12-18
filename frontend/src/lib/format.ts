@@ -1,7 +1,7 @@
 /** Byte formatting for traffic display. */
 export function formatTraffic(
   bytes: number,
-  opts?: { empty?: string; unit?: "fa" | "en"; digits?: "fa" | "en" }
+  opts?: { empty?: string; unit?: "fa" | "en"; digits?: "fa" | "en"; precision?: number }
 ): string {
   const n = Number(bytes) || 0;
   if (n <= 0) return opts?.empty ?? (opts?.unit === "en" ? "0" : "۰");
@@ -17,8 +17,10 @@ export function formatTraffic(
     x /= 1024;
     i += 1;
   }
-  const num = x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2);
-  const shown = digitStyle === "en" ? num : toFaDigits(num);
+  const num = opts?.precision == null
+    ? x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2)
+    : String(Number(x.toFixed(opts.precision)));
+  const shown = digitStyle === "en" ? num : toFaDigits(opts?.precision == null ? num : num.replace(".", "٫"));
   return `${shown} ${units[i]}`;
 }
 
@@ -40,7 +42,7 @@ export function usagePercent(used: number, limit: number): number | null {
 export function remainingBytes(used: number, limit: number): number | null {
   const lim = Number(limit) || 0;
   if (lim <= 0) return null;
-  return Math.max(0, lim - (Number(used) || 0));
+  return Math.max(0, lim - Math.max(0, Number(used) || 0));
 }
 
 /** Unix expire → human Persian label + urgency. */

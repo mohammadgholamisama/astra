@@ -606,7 +606,7 @@ async def _wipe_order_sample_on_remotes(
         remote_name = (account.remote_username if account else None) or user.username
         adapter = None
         try:
-            adapter = get_adapter(panel)
+            adapter = get_adapter(panel, for_delete=True)
             await asyncio.wait_for(
                 adapter.delete_user(
                     remote_name,

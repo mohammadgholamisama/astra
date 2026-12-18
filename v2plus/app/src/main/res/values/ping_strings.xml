@@ -1,0 +1,3 @@
+<resources>
+    <string name="ping_test_running">Testing connection latency</string>
+</resources>

@@ -348,6 +348,58 @@ async def _eligible_boosts(worker_id: int, items: list[dict[str, Any]]) -> list[
     return [item for item in items if key(item) in active]
 
 
+async def _quota_probes(worker_id: int, limit: int) -> list[dict[str, Any]]:
+    """Rebuild from committed balances every tick, independent of expiring boosts."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import BigInteger, and_, cast, or_, select
+    from app.core.database import AsyncSessionLocal
+    from app.models import Panel, PanelAccount as A, User as U, UserStatus
+    from app.models.user import PanelAccountStatus
+    from app.services.orchestrator import remote_belongs_to_astra_user
+
+    now = datetime.now(timezone.utc)
+    remaining = U.data_limit - U.used_traffic
+    eligible = or_(
+        and_(U.status == UserStatus.active, remaining <= 32 * 1024**2,
+             or_(U.expire.is_(None), U.expire <= 0, U.expire > int(now.timestamp()))),
+        and_(U.status == UserStatus.limited, remaining <= 0,
+             U.updated_at >= now - timedelta(minutes=2)),
+    )
+    # Bound the account join even after a large bulk sale. Rotate overflow.
+    tick = int(now.timestamp()) // 2
+    candidates = (select(U.id, U.username).where(U.data_limit > 0, eligible)
+                  .order_by((cast(U.id, BigInteger) * 7919 + tick * 2053) % 65537, U.id)
+                  .limit(32).subquery())
+    stmt = (select(A.panel_id, A.remote_username, candidates.c.username)
+            .select_from(candidates).join(A, A.user_id == candidates.c.id)
+            .join(Panel, Panel.id == A.panel_id)
+            .where(Panel.worker_id == worker_id, Panel.is_active.is_(True),
+                   or_(A.status.in_([PanelAccountStatus.active, PanelAccountStatus.error]),
+                       and_(A.status == PanelAccountStatus.pending, A.reset_confirmed_at.is_not(None),
+                            A.remote_id.is_not(None))),
+                   A.remote_username.is_not(None))
+            .order_by(A.panel_id, A.id))
+    async with AsyncSessionLocal() as db:
+        rows = (await db.execute(stmt)).all()
+    buckets: dict[int, list] = {}
+    seen = set()
+    for pid, name, username in rows:
+        key = (pid, name.lower())
+        if key in seen or not remote_belongs_to_astra_user(username, name):
+            continue
+        seen.add(key)
+        buckets.setdefault(pid, []).append(dict(worker_id=worker_id, panel_id=pid,
+                                                remote_username=name, quota_probe=True))
+    out = []
+    for index in range(16):
+        for bucket in buckets.values():
+            if index < len(bucket):
+                out.append(bucket[(tick * 13 + index) % len(bucket)])
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 async def take_for_worker(
     worker_id: int, *, limit: int = 400
 ) -> list[dict[str, Any]]:
@@ -418,6 +470,17 @@ async def take_for_worker(
         boosts, db_items, limit=lim, per_panel=_PER_PANEL_CAP
     )
 
+    # Preserve the ordinary fair window and its Redis bookkeeping. The extra
+    # quota samples share the absolute request cap, never the rotating boost TTL.
+    try:
+        urgent = await asyncio.wait_for(_quota_probes(wid, max(1, lim // 2)), 0.65)
+    except Exception:
+        logger.debug("quota probes unavailable worker=%s", wid, exc_info=True)
+        urgent = []
+    urgent_keys = {(it["panel_id"], it["remote_username"].lower()) for it in urgent}
+    out = [it for it in out
+           if (it["panel_id"], it["remote_username"].lower()) not in urgent_keys][:lim-len(urgent)]
+
     # Mirror dispatched remotes into Redis so next tick rotates last_probed.
     if out:
         try:
@@ -450,12 +513,27 @@ async def take_for_worker(
                     str(it["remote_username"]).lower(),
                 )
                 _QUEUE[k] = now_mono
-    return out
+    return urgent + out
 
 
 async def enqueue_user_remotes(user_id: int, *, ttl: float = _DEFAULT_TTL) -> int:
     """Load active remotes for a user and enqueue priority probes (own session)."""
     return await enqueue_users_remotes([int(user_id)], ttl=ttl)
+
+
+def _publish_boosts(batches: dict[int, dict[str, float]], ttl: float) -> None:
+    from app.core.redis_cache import get_redis
+
+    client = get_redis()
+    if client is None:
+        return
+    pipe = client.pipeline(transaction=False)
+    for wid, batch in batches.items():
+        key = _redis_key(wid)
+        pipe.zadd(key, batch)
+        pipe.expire(key, int(ttl) + 600)
+        pipe.zremrangebyrank(key, _QUEUE_CAP, -1)
+    pipe.execute()
 
 
 async def enqueue_users_remotes(
@@ -516,6 +594,8 @@ async def enqueue_users_remotes(
                 )
             ).all()
         seen: set[tuple[int, str]] = set()
+        batches: dict[int, dict[str, float]] = {}
+        now = time.monotonic()
         for _uid, pid, remote, rid, wid in rows:
             if not wid:
                 continue
@@ -526,14 +606,16 @@ async def enqueue_users_remotes(
             if key in seen:
                 continue
             seen.add(key)
-            if enqueue_probe(
-                worker_id=int(wid),
-                panel_id=int(pid),
-                remote_username=name,
-                ttl=ttl,
-                boost=True,  # /sub → front of RR
-            ):
+            local_key = (int(wid), int(pid), name.lower())
+            if local_key not in _QUEUE:
                 n += 1
+            _QUEUE[local_key] = 0.0
+            _EXPIRE[local_key] = now + max(5.0, ttl)
+            batches.setdefault(int(wid), {})[_member(pid, name)] = 0.0
+        if len(_QUEUE) > 12000:
+            _prune(now)
+        if batches:
+            await asyncio.to_thread(_publish_boosts, batches, max(5.0, ttl))
     except Exception:  # noqa: BLE001
         logger.debug(
             "enqueue_users_remotes failed n=%s", len(uids), exc_info=True
