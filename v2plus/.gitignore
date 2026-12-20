@@ -34,3 +34,5 @@ debug.keystore
 *.xapk
 
 !/app/src/main/java/com/example/data/
+
+/v2Plus-iOS-*.zip

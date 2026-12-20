@@ -1,0 +1,91 @@
+name: V2Plus
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridge.h
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: "${TEAM_ID}"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    CODE_SIGN_STYLE: Automatic
+    "OTHER_LDFLAGS[sdk=iphoneos*]": ["$(inherited)", "$(VPLUS_SYSTEM_LIBS)", "$(SRCROOT)/Core/libVPlus.a"]
+    "OTHER_LDFLAGS[sdk=iphonesimulator*]": ["$(inherited)", "$(VPLUS_SYSTEM_LIBS)", "$(SRCROOT)/Core/libVPlusSimulator.a"]
+    VPLUS_SYSTEM_LIBS: "-framework Security -framework SystemConfiguration -framework CoreFoundation -lresolv"
+targets:
+  V2Plus:
+    type: application
+    platform: iOS
+    sources: [App, Shared]
+    dependencies:
+      - target: Tunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: "${APP_ID}"
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: v2Plus
+        BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).quality.*"]
+        UIAppFonts: [vazirmatn.ttf, jetbrains_mono.ttf]
+        NSCameraUsageDescription: برای خواندن کد QR اشتراک و کانفیگ به دوربین نیاز است.
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        V2PlusPrivacyPolicyURL: "${PRIVACY_POLICY_URL}"
+        SharedGroup: "group.${APP_ID}"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    entitlements:
+      path: App/App.entitlements
+      properties: &permissions
+        com.apple.security.application-groups: ["group.${APP_ID}"]
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources: [Tunnel, Shared]
+    dependencies:
+      - sdk: NetworkExtension.framework
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: "${APP_ID}.tunnel"
+      SKIP_INSTALL: YES
+      APPLICATION_EXTENSION_API_ONLY: YES
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: v2Plus Tunnel
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        SharedGroup: "group.${APP_ID}"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"
+    entitlements:
+      path: Tunnel/Tunnel.entitlements
+      properties: *permissions
+  V2PlusUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: V2Plus
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: "${APP_ID}.uitests"
+      GENERATE_INFOPLIST_FILE: YES
+      SWIFT_OBJC_BRIDGING_HEADER: ""
+      "OTHER_LDFLAGS[sdk=iphonesimulator*]": ""
+      "OTHER_LDFLAGS[sdk=iphoneos*]": ""
+schemes:
+  V2Plus:
+    build:
+      targets:
+        V2Plus: all
+    test:
+      targets: [V2PlusUITests]
+    archive:
+      config: Release
