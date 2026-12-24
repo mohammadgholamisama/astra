@@ -113,6 +113,10 @@ class NoraRayTileService : TileService() {
 
                     val needsVpnPermission = (prefs?.connectionMode ?: com.example.data.model.ConnectionMode.TUN_AND_PROXY) ==
                         com.example.data.model.ConnectionMode.TUN_AND_PROXY
+                    if (!getSharedPreferences("app_setup", MODE_PRIVATE).getBoolean("tunnel_notice_v1", false)) {
+                        openApp(autoConnectConfigId = selectedConfig.id)
+                        return@launch
+                    }
                     val prepareIntent = if (needsVpnPermission) VpnService.prepare(this@NoraRayTileService) else null
                     if (prepareIntent != null) {
                         // VPN permission not yet granted: open MainActivity to request permission & connect

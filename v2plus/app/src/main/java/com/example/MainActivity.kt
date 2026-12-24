@@ -1,12 +1,11 @@
 package com.example
 
+import android.content.Context
 import android.Manifest
 import androidx.lifecycle.repeatOnLifecycle
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -74,9 +73,9 @@ object Routes {
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_AUTO_CONNECT_CONFIG_ID = "extra_auto_connect_config_id"
-        private const val BATTERY_PROMPT_SHOWN = "battery_prompt_shown"
     }
 
+    @javax.inject.Inject lateinit var reporter: com.example.data.repository.SubscriptionQualityReporter
     private var pendingAutoConnectConfigId by mutableStateOf<Long?>(null)
     private var isBatteryUnrestricted by mutableStateOf(false)
 
@@ -87,6 +86,7 @@ class MainActivity : ComponentActivity() {
         runCatching { enableEdgeToEdge() }
         setContent {
             NoraRayRoot(
+                reporter = reporter,
                 autoConnectConfigId = pendingAutoConnectConfigId,
                 onAutoConnectConsumed = { pendingAutoConnectConfigId = null },
                 isBatteryUnrestricted = isBatteryUnrestricted,
@@ -101,15 +101,6 @@ class MainActivity : ComponentActivity() {
         refreshBatteryState()
     }
 
-    override fun onPostResume() {
-        super.onPostResume()
-        if (isBatteryUnrestricted) return
-        val setup = getSharedPreferences("app_setup", MODE_PRIVATE)
-        if (!setup.getBoolean(BATTERY_PROMPT_SHOWN, false) && launchBatteryOptimizationDialog()) {
-            setup.edit().putBoolean(BATTERY_PROMPT_SHOWN, true).apply()
-        }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -120,17 +111,12 @@ class MainActivity : ComponentActivity() {
         isBatteryUnrestricted = hasUnrestrictedBatteryAccess()
     }
 
-    @SuppressLint("BatteryLife")
     private fun launchBatteryOptimizationDialog(): Boolean {
         if (isFinishing || isDestroyed) return false
         refreshBatteryState()
         if (isBatteryUnrestricted) return false
 
-        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = Uri.parse("package:$packageName")
-        }
-        val opened = runCatching { startActivity(directIntent) }.isSuccess
-        return opened || runCatching {
+        return runCatching {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }.isSuccess
     }
@@ -162,6 +148,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun NoraRayRoot(
+    reporter: com.example.data.repository.SubscriptionQualityReporter,
     autoConnectConfigId: Long? = null,
     onAutoConnectConsumed: () -> Unit = {},
     isBatteryUnrestricted: Boolean = false,
@@ -200,6 +187,13 @@ fun NoraRayRoot(
     var qrSharePayload by remember { mutableStateOf<QrSharePayload?>(null) }
     var editingConfig by remember { mutableStateOf<V2RayConfigEntity?>(null) }
     var pendingPermissionConfigId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    val setup = remember { context.getSharedPreferences("app_setup", Context.MODE_PRIVATE) }
+    var disclosureId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var reporting by remember { mutableStateOf(reporter.allowed) }
+    var askQuality by rememberSaveable { mutableStateOf(!reporter.decided) }
+    var showPolicy by rememberSaveable { mutableStateOf(false) }
+    val privacy = remember(prefs.language) { privacyText(prefs.language) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -248,7 +242,10 @@ fun NoraRayRoot(
         mainViewModel.events.collectLatest { event ->
             when (event) {
                 is MainUiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
-                is MainUiEvent.RequestVpnPermission -> requestConnectionPermissions(event.configId)
+                is MainUiEvent.RequestVpnPermission -> {
+                    if (setup.getBoolean("tunnel_notice_v1", false)) requestConnectionPermissions(event.configId)
+                    else disclosureId = event.configId
+                }
             }
         }
     }
@@ -287,6 +284,29 @@ fun NoraRayRoot(
             LocalLayoutDirection provides layoutDirection,
             LocalAppStrings provides strings
         ) {
+            when {
+                showPolicy -> PrivacyDialog(privacy.policyTitle, privacy.policy, privacy.ok, { showPolicy = false })
+                askQuality -> {
+                    fun decide(enabled: Boolean) {
+                        reporter.setConsent(enabled)
+                        reporting = reporter.allowed
+                        askQuality = false
+                    }
+                    PrivacyDialog(privacy.qualityTitle, privacy.quality, privacy.accept, { decide(true) },
+                        privacy.decline, { decide(false) }, privacy.policyTitle, { showPolicy = true })
+                }
+                disclosureId != null -> {
+                    val id = requireNotNull(disclosureId)
+                    PrivacyDialog(privacy.vpnTitle, privacy.vpn, privacy.accept, {
+                        setup.edit().putBoolean("tunnel_notice_v1", true).apply()
+                        disclosureId = null
+                        requestConnectionPermissions(id)
+                    }, privacy.cancel, {
+                        disclosureId = null
+                        mainViewModel.onVpnPermissionResult(false, id)
+                    })
+                }
+            }
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
                 contentWindowInsets = WindowInsets.safeDrawing,
@@ -351,6 +371,15 @@ fun NoraRayRoot(
 
                         composable(Routes.SETTINGS) {
                             SettingsScreen(
+                                reporting = reporting,
+                                onReporting = { enable ->
+                                    if (enable) askQuality = true
+                                    else {
+                                        reporter.setConsent(false)
+                                        reporting = false
+                                    }
+                                },
+                                onPrivacy = { showPolicy = true },
                                 uiState = settingsState,
                                 isBatteryUnrestricted = isBatteryUnrestricted,
                                 onSelectLanguage = settingsViewModel::setLanguage,

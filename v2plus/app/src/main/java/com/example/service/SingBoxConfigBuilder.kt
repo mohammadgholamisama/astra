@@ -245,6 +245,14 @@ class SingBoxConfigBuilder @Inject constructor() {
                 V2RayProtocol.TROJAN -> buildTrojanOutbound(config, tag)
                 V2RayProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(config, tag)
             }
+            // Check the effective transport after parsing URI overrides and legacy Room rows.
+            if (outbound != null && !outbound.has("tls")) {
+                when (config.protocolEnum) {
+                    V2RayProtocol.VLESS, V2RayProtocol.TROJAN -> return null
+                    V2RayProtocol.VMESS -> if (outbound.optString("security") in setOf("none", "zero")) return null
+                    else -> Unit
+                }
+            }
             outbound?.apply {
                 // Rock-solid mobile/carrier NAT keep-alive & fast connect timeout for Direct & Cloudflare servers
                 put("connect_timeout", "8s")
@@ -279,7 +287,6 @@ class SingBoxConfigBuilder @Inject constructor() {
         val pbk = params["pbk"]?.trim().orEmpty()
         val sid = params["sid"]?.trim().orEmpty()
         val alpn = params["alpn"]?.trim().orEmpty()
-        val insecure = isInsecureParam(params)
 
         val hasTlsSecurity = security == "tls" || security == "reality" || security == "xtls"
         // sing-box rejects "xtls-rprx-vision-udp443", rejects flow on non-TCP transports, and rejects flow without TLS
@@ -311,7 +318,6 @@ class SingBoxConfigBuilder @Inject constructor() {
                 network = network,
                 fingerprint = fp,
                 alpn = alpn,
-                insecure = insecure,
                 realityPublicKey = pbk,
                 realityShortId = sid
             )?.let { put("tls", it) }
@@ -348,7 +354,6 @@ class SingBoxConfigBuilder @Inject constructor() {
         val pbk = params["pbk"]?.trim().orEmpty()
         val sid = params["sid"]?.trim().orEmpty()
         val alpn = params["alpn"]?.trim().orEmpty()
-        val insecure = isInsecureParam(params)
 
         if (security == "reality" && pbk.isBlank()) return null
 
@@ -367,7 +372,6 @@ class SingBoxConfigBuilder @Inject constructor() {
                 network = network,
                 fingerprint = fp,
                 alpn = alpn,
-                insecure = insecure,
                 realityPublicKey = pbk,
                 realityShortId = sid
             )?.let { put("tls", it) }
@@ -422,9 +426,6 @@ class SingBoxConfigBuilder @Inject constructor() {
         val fp = normalizeFingerprint(rawObj?.optString("fp")?.takeIf { it.isNotBlank() } ?: params["fp"])
         val alpn = rawObj?.optString("alpn")?.trim()?.takeIf { it.isNotBlank() }
             ?: params["alpn"]?.trim().orEmpty()
-        val insecure = rawObj?.optString("skip-cert-verify") == "true" ||
-            rawObj?.optBoolean("allowInsecure", false) == true ||
-            isInsecureParam(params)
 
         return JSONObject().apply {
             put("type", "vmess")
@@ -444,7 +445,6 @@ class SingBoxConfigBuilder @Inject constructor() {
                 network = network,
                 fingerprint = fp,
                 alpn = alpn,
-                insecure = insecure,
                 realityPublicKey = "",
                 realityShortId = ""
             )?.let { put("tls", it) }
@@ -483,8 +483,7 @@ class SingBoxConfigBuilder @Inject constructor() {
             "aes-256-cfb",
             "rc4-md5",
             "chacha20-ietf",
-            "xchacha20",
-            "none"
+            "xchacha20"
         )
         if (method !in supportedMethods) return null
 
@@ -506,7 +505,6 @@ class SingBoxConfigBuilder @Inject constructor() {
         network: String,
         fingerprint: String,
         alpn: String,
-        insecure: Boolean,
         realityPublicKey: String,
         realityShortId: String
     ): JSONObject? {
@@ -526,7 +524,7 @@ class SingBoxConfigBuilder @Inject constructor() {
             // Only apply TLS ClientHello SNI fragmentation on non-Iran foreign hosts where ISP DPI exists;
             // races unfragmented TLS after 200ms so both DPI-filtered Direct/Cloudflare & strict servers connect fast!
             if (!isReality) {
-                put("insecure", true)
+                put("insecure", false)
                 if (hasDomainSni && !ServerGeoResolver.isIranHostStatic(hostFallback)) {
                     put("fragment", true)
                     put("fragment_fallback_delay", "200ms")
@@ -711,11 +709,6 @@ class SingBoxConfigBuilder @Inject constructor() {
             val json = decodeBase64Flexible(payload) ?: return null
             JSONObject(json)
         }.getOrNull()
-    }
-
-    private fun isInsecureParam(params: Map<String, String>): Boolean {
-        val raw = params["allowinsecure"] ?: params["insecure"] ?: params["skip-cert-verify"] ?: return false
-        return raw == "1" || raw.equals("true", ignoreCase = true)
     }
 
     private fun decodeUrl(value: String): String = runCatching {

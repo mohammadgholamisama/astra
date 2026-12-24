@@ -59,6 +59,11 @@ class V2RayUriParser @Inject constructor() {
         val extractedConfigs = linkedSetOf<String>()
         val extractedSubUrls = linkedSetOf<String>()
 
+        if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+            val batch = parseBulkText(cleaned, subscriptionId)
+            return SmartInputAnalysis(batch.parsed, emptyList(), batch.invalidCount)
+        }
+
         // 1. Line-by-line scan first so remarks containing spaces/emojis after '#' stay intact
         for (rawLine in cleaned.lineSequence()) {
             val line = rawLine.trim()
@@ -96,6 +101,10 @@ class V2RayUriParser @Inject constructor() {
         if (extractedConfigs.isEmpty() && extractedSubUrls.isEmpty()) {
             val decoded = decodeBase64Flexible(cleaned)
             if (!decoded.isNullOrBlank()) {
+                if (decoded.trimStart().firstOrNull() in listOf('{', '[')) {
+                    val batch = parseBulkText(decoded, subscriptionId)
+                    return SmartInputAnalysis(batch.parsed, emptyList(), batch.invalidCount)
+                }
                 for (rawLine in decoded.lineSequence()) {
                     val line = rawLine.trim()
                     if (line.isEmpty()) continue
@@ -163,6 +172,7 @@ class V2RayUriParser @Inject constructor() {
     }
 
     private fun extractLines(text: String): List<String> {
+        if (text.startsWith("{") || text.startsWith("[")) return xrayLinks(text)
         val direct = ArrayList<String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
@@ -176,6 +186,7 @@ class V2RayUriParser @Inject constructor() {
         // Try Base64 decoding (standard V2Ray / Marzban / 3x-ui / Hiddify subscription format)
         val decoded = decodeBase64Flexible(text)
         if (!decoded.isNullOrBlank()) {
+            if (decoded.trimStart().firstOrNull() in listOf('{', '[')) return xrayLinks(decoded)
             val decodedLines = ArrayList<String>()
             for (rawLine in decoded.lineSequence()) {
                 val line = rawLine.trim()

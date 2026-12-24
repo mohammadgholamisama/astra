@@ -40,7 +40,9 @@ internal class XrayBridge private constructor(
                 return JSONObject().put("protocol", "wireguard").put("tag", "route-${c.id}")
                     .put("settings", settings)
             }
+            require(c.protocolEnum == V2RayProtocol.VLESS && c.security in setOf("tls", "reality"))
             val uri = Uri.parse(c.rawUri)
+            if (c.security == "reality") require(!uri.getQueryParameter("pbk").isNullOrBlank())
             fun param(name: String) = uri.getQueryParameter(name).orEmpty()
             val user = JSONObject().put("id", c.credential)
                 .put("encryption", param("encryption").ifBlank { "none" })
@@ -53,7 +55,12 @@ internal class XrayBridge private constructor(
             if (split) {
                 val settings = JSONObject().put("path", param("path").ifBlank { "/" })
                     .put("host", param("host")).put("mode", param("mode").ifBlank { "auto" })
-                param("extra").takeIf { it.isNotBlank() }?.let { settings.put("extra", JSONObject(it)) }
+                param("extra").takeIf { it.isNotBlank() }?.let {
+                    val extra = JSONObject(it)
+                    // A second transport could override the verified outer TLS settings.
+                    require(extra.keys().asSequence().none { key -> key.equals("downloadSettings", true) })
+                    settings.put("extra", extra)
+                }
                 stream.put("xhttpSettings", settings)
             }
             val tls = JSONObject().put("serverName", c.sni.ifBlank { c.host })
@@ -72,7 +79,8 @@ internal class XrayBridge private constructor(
         }
 
         fun start(context: Context, configs: List<V2RayConfigEntity>): XrayBridge? {
-            val targets = configs.filter(::required)
+            val targets = configs.filter { required(it) &&
+                (it.protocolEnum == V2RayProtocol.WIREGUARD || it.security in setOf("tls", "reality")) }
             if (targets.isEmpty()) return null
             val inputs = JSONArray()
             val outputs = JSONArray()

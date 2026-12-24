@@ -109,16 +109,33 @@ class SubscriptionQualityReporter @Inject constructor(
     client: OkHttpClient
 ) {
     private val prefs = context.getSharedPreferences("astra_subscription_quality", Context.MODE_PRIVATE)
-    private val device = prefs.getString("device", null) ?: UUID.randomUUID().toString().replace("-", "").also {
-        prefs.edit().putString("device", it).apply()
+    private val consentKey = "quality_explicit_consent_v1"
+    val decided get() = prefs.contains(consentKey)
+    val allowed get() = prefs.getBoolean(consentKey, false)
+    @Volatile private var generation = 0L
+    private val active = mutableSetOf<okhttp3.Call>()
+
+    init {
+        // A pre-upgrade preference or identifier is not informed consent.
+        if (!decided) prefs.edit().clear().apply()
     }
+
+    @Synchronized fun setConsent(enable: Boolean) {
+        if (decided && enable == allowed) return
+        generation++
+        active.forEach { it.cancel() }
+        proofsBySubscription.clear()
+        val editor = prefs.edit().clear().putBoolean(consentKey, enable)
+        if (enable) editor.putString("device", UUID.randomUUID().toString().replace("-", ""))
+        editor.apply()
+    }
+
     private val http = client.newBuilder()
         .callTimeout(8, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
     private val appContext = context
-    private val allowed get() = prefs.getBoolean("quality_network_opt_in", true)
 
     private val connectivity get() = appContext.getSystemService(ConnectivityManager::class.java)
 
@@ -162,7 +179,7 @@ class SubscriptionQualityReporter @Inject constructor(
 
     @Synchronized internal fun setGrant(id: Long, grant: QualityGrant?, proofs: Map<String, String> = emptyMap()) {
         prefs.edit().apply {
-            if (grant == null || proofs.isEmpty()) {
+            if (!allowed || grant == null || proofs.isEmpty()) {
                 remove("url:$id")
                 remove("grant:$id")
                 remove("proofs:$id")
@@ -209,7 +226,9 @@ class SubscriptionQualityReporter @Inject constructor(
     )
 
     fun beginRun(configs: List<V2RayConfigEntity>): QualityRun? {
+        val epoch = generation
         if (!allowed) return null
+        val device = prefs.getString("device", null) ?: return null
         val proofs = configs.mapNotNull { config -> proofFor(config)?.let { config.id to (config to it) } }.toMap()
         if (proofs.isEmpty()) return null
         val grants = proofs.values.mapNotNull { it.first.subscriptionId }.distinct()
@@ -218,7 +237,7 @@ class SubscriptionQualityReporter @Inject constructor(
         val finished = java.util.concurrent.atomic.AtomicBoolean()
         return QualityRun(
             record = { configId, result ->
-                proofs[configId]?.let { (config, proof) ->
+                if (allowed && generation == epoch) proofs[configId]?.let { (config, proof) ->
                     pending.putIfAbsent(configId, sample(config, proof, result))
                 }
             },
@@ -235,7 +254,7 @@ class SubscriptionQualityReporter @Inject constructor(
                             val meta = RunSummary(UUID.randomUUID().toString(), rows.size, rows.size, rows.size)
                             for ((index, batch) in rows.chunked(100).withIndex()) {
                                 if (index > 0) delay(2200)
-                                upload(grant, batch, meta)
+                                upload(grant, batch, meta, device, epoch)
                             }
                         }
                     }
@@ -244,7 +263,7 @@ class SubscriptionQualityReporter @Inject constructor(
         )
     }
 
-    private suspend fun upload(grant: QualityGrant, samples: List<Sample>, run: RunSummary) {
+    private suspend fun upload(grant: QualityGrant, samples: List<Sample>, run: RunSummary, device: String, epoch: Long) {
         val network = samples.firstOrNull()?.physicalNetwork
         val sender = if (network == null) http else http.newBuilder()
             .socketFactory(network.socketFactory)
@@ -257,7 +276,7 @@ class SubscriptionQualityReporter @Inject constructor(
         val batchId = UUID.randomUUID().toString()
         repeat(5) { attempt ->
             val seconds = System.currentTimeMillis() / 1000
-            if (!allowed || grant.expiresAtSeconds <= seconds) return
+            if (!allowed || generation != epoch || grant.expiresAtSeconds <= seconds) return
             if (network != null && connectivity?.getNetworkCapabilities(network) == null) return
             val id = samples.first().subscriptionId
             if (readGrant(id) != grant || samples.any {
@@ -275,12 +294,18 @@ class SubscriptionQualityReporter @Inject constructor(
                 .header("Authorization", "Bearer ${grant.token}")
                 .post(json.toString().toRequestBody("application/json".toMediaType()))
                 .build()
+            val call = synchronized(this) {
+                if (!allowed || generation != epoch) return
+                sender.newCall(request).also { active.add(it) }
+            }
             val retry = try {
-                sender.newCall(request).readProbe { it.code == 429 || it.code >= 500 }
+                call.readProbe { it.code == 429 || it.code >= 500 }
             } catch (_: IOException) {
                 true
+            } finally {
+                synchronized(this) { active.remove(call) }
             }
-            if (!retry) return
+            if (!retry || generation != epoch) return
             if (attempt < 4) delay((attempt + 1) * 2_500L)
         }
     }

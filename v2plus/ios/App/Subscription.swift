@@ -2,7 +2,23 @@ import Foundation
 import Network
 
 enum Subscription {
+    static func source(_ input: String) -> URL? {
+        let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"[\u200B-\u200F\u202A-\u202E\uFEFF]"#, with: "", options: .regularExpression)
+        guard cleaned.lowercased().hasPrefix("https://"),
+              var parts = URLComponents(string: cleaned), parts.host?.isEmpty == false,
+              parts.user == nil, parts.password == nil else { return nil }
+        parts.scheme = "https"
+        parts.fragment = nil
+        let path = parts.percentEncodedPath
+        if path.hasSuffix("/info") || path.hasSuffix("/info/") {
+            parts.percentEncodedPath = String(path.dropLast(path.hasSuffix("/") ? 6 : 5))
+        }
+        return parts.url
+    }
+
     static func fetch(_ url: URL, quality: Bool) async throws -> Feed {
+        guard let url = source(url.absoluteString) else { throw URLError(.badURL) }
         var last: Error = URLError(.cannotParseResponse)
         let agents = ["v2rayNG/1.9.5", "v2rayN/6.45", "Hiddify/2.5.7"]
         for agent in agents {
@@ -10,15 +26,28 @@ enum Subscription {
             do { return try await load(url, quality: quality, agent: agent) }
             catch { last = error }
         }
+        if Grant.trusted(url) {
+            try Task.checkCancellation()
+            return try await load(url, quality: quality, agent: "Mozilla/5.0", useCopy: true)
+        }
         throw last
     }
 
-    private static func load(_ url: URL, quality: Bool, agent: String) async throws -> Feed {
+    private static func load(_ url: URL, quality: Bool, agent: String, useCopy: Bool = false) async throws -> Feed {
         let trusted = Grant.trusted(url)
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        var target = url
+        if trusted && useCopy, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = parts.queryItems ?? []
+            items.removeAll { $0.name == "raw" }
+            items.append(URLQueryItem(name: "raw", value: "1"))
+            parts.queryItems = items
+            target = parts.url ?? url
+        }
+        var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         if trusted {
-            request.setValue("v2Plus/1.0", forHTTPHeaderField: "X-V2Plus-Client")
+            if useCopy { request.setValue("copy", forHTTPHeaderField: "X-Astra-Sub") }
+            request.setValue("v2Plus/1.1", forHTTPHeaderField: "X-V2Plus-Client")
             if quality {
                 request.setValue("3", forHTTPHeaderField: "X-V2Plus-Quality")
                 request.setValue("auto", forHTTPHeaderField: "X-V2Plus-Network")

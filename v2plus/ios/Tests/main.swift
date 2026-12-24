@@ -86,3 +86,20 @@ var invalidRequest = requests[0]
 invalidRequest.url = URL(string: "http://panel.example/api/v1/sub-quality")
 precondition(ProviderReport(invalidRequest, network: providerNetwork) == nil)
 print("PASS: provider report preserves signed request, rejects insecure endpoint")
+
+let xrayProfile = #"""
+{"remarks":"🇩🇪 Germany4 🇮🇷","inbounds":[{"protocol":"socks","port":10808}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"node.example.org","port":2083,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"security":"tls","network":"xhttp","tlsSettings":{"serverName":"tls.example.org","fingerprint":"firefox"},"xhttpSettings":{"mode":"stream-up","path":"/a?b=1&c=2","host":"front.example.org","extra":{"xPaddingBytes":"100-1000","xPaddingObfsMode":true}}}},{"protocol":"freedom"},{"protocol":"blackhole"}]}
+"""#
+for raw in [xrayProfile, Data(xrayProfile.utf8).base64EncodedString(), "[\(xrayProfile),\(xrayProfile)]"] {
+    let imported = Feed.parse(raw) { line in line.withCString { VPValid($0) == 1 } }
+    precondition(imported.count == 1 && imported[0].label == "🇩🇪 Germany4 🇮🇷")
+    let parts = URLComponents(string: imported[0].link)!
+    let fields = Dictionary(uniqueKeysWithValues: parts.queryItems!.map { ($0.name,$0.value ?? "") })
+    precondition(parts.port == 2083 && fields["fp"] == "firefox" && fields["mode"] == "stream-up")
+    precondition(fields["path"] == "/a?b=1&c=2" && fields["sni"] == "tls.example.org" && fields["host"] == "front.example.org")
+    let padding = try! JSONSerialization.jsonObject(with: Data(fields["extra"]!.utf8)) as! [String:Any]
+    precondition(padding["xPaddingObfsMode"] as? Bool == true && padding["xPaddingBytes"] as? String == "100-1000")
+}
+precondition(Feed.parse(xrayProfile.replacingOccurrences(of: "tls", with: "none")) { _ in true }.isEmpty)
+precondition(Subscription.source(" https://sub.vokqem.ir/sub/test/info/?x=1#test ")?.absoluteString == "https://sub.vokqem.ir/sub/test?x=1")
+print("PASS: Xray JSON, Base64, duplicate removal, padding and /info")

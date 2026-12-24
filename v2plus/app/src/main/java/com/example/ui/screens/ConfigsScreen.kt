@@ -71,7 +71,6 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.entity.V2RayConfigEntity
 import com.example.domain.parser.subscriptionNoticesForDisplay
 import com.example.service.VpnConnectionState
-import com.example.ui.components.SubscriptionPurchaseBar
 import com.example.ui.components.SubscriptionTrafficBar
 import com.example.ui.components.ConfigItemCard
 import com.example.ui.components.ConnectionBottomBar
@@ -646,8 +645,6 @@ fun ConfigsScreen(
                         }
                     }
                 }
-
-                SubscriptionPurchaseBar()
 
                 LazyColumn(
                     state = listState,

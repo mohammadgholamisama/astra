@@ -58,7 +58,6 @@ import com.example.data.local.entity.SubscriptionEntity
 import com.example.data.model.AppLanguage
 import com.example.data.model.AppThemeMode
 import com.example.data.model.ConnectionMode
-import com.example.ui.components.SubscriptionPurchaseBar
 import com.example.ui.components.ExcludedAppsSheet
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -69,6 +68,9 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
+    reporting: Boolean,
+    onReporting: (Boolean) -> Unit,
+    onPrivacy: () -> Unit,
     uiState: SettingsUiState,
     isBatteryUnrestricted: Boolean,
     onSelectLanguage: (AppLanguage) -> Unit,
@@ -127,8 +129,6 @@ fun SettingsScreen(
                     color = colorScheme.onBackground
                 )
             }
-
-            SubscriptionPurchaseBar()
 
             // Connection Mode (TUN + Proxy / Proxy Only) & Excluded Apps (Split Tunneling)
             SettingsSectionCard(title = strings.settingsConnection) {
@@ -212,6 +212,16 @@ fun SettingsScreen(
                         modifier = Modifier.size(20.dp)
                     )
                 }
+            }
+
+            val privacy = com.example.privacyText(prefs.language)
+            SettingsSectionCard(title = privacy.policyTitle) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(privacy.qualityTitle, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    androidx.compose.material3.Switch(checked = reporting, onCheckedChange = onReporting)
+                }
+                Text(privacy.quality, style = MaterialTheme.typography.bodySmall)
+                androidx.compose.material3.TextButton(onClick = onPrivacy) { Text(privacy.policyTitle) }
             }
 
             // Network & System Shortcuts (APN / SIM Settings + Unrestricted Battery)

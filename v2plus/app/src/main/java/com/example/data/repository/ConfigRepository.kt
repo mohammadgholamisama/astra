@@ -359,6 +359,7 @@ class ConfigRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             runCatching {
                 val input = rawUrl.trim().toHttpUrl()
+                require(input.isHttps) { "HTTPS required" }
                 val isInfoUrl = input.pathSegments.lastOrNull { it.isNotEmpty() } == "info"
                 val feed = if (isInfoUrl) {
                     input.newBuilder().encodedPath(input.encodedPath.trimEnd('/').removeSuffix("/info"))
@@ -460,6 +461,7 @@ class ConfigRepository @Inject constructor(
 
     suspend fun loadMissingSubscriptionTraffic(sub: SubscriptionEntity) = withContext(Dispatchers.IO) {
         try {
+            if (sub.url.toHttpUrlOrNull()?.isHttps != true) return@withContext
             val request = Request.Builder().url(sub.url)
                 .header("User-Agent", SUBSCRIPTION_USER_AGENTS.first())
                 .header("X-V2Plus-Client", SUBSCRIPTION_CLIENT)
@@ -504,14 +506,14 @@ class ConfigRepository @Inject constructor(
 
     private suspend fun fetchSubscriptionBody(request: Request.Builder): SubscriptionBody? {
         return try {
-            val trusted = trustedFeed(request.build().url)
+            val trusted = qualityReporter.allowed && trustedFeed(request.build().url)
             request.header("Accept", "text/plain, */*").header("Cache-Control", "no-cache")
                 .header("X-V2Plus-Client", SUBSCRIPTION_CLIENT)
             if (trusted) request.header("X-V2Plus-Quality", "3")
                 .header("X-V2Plus-Network", qualityReporter.network())
             val client = if (trusted) okHttpClient.newBuilder().addNetworkInterceptor { chain ->
                 val next = chain.request()
-                chain.proceed(if (trustedFeed(next.url)) next else next.newBuilder()
+                chain.proceed(if (qualityReporter.allowed && trustedFeed(next.url)) next else next.newBuilder()
                     .removeHeader("X-V2Plus-Quality").removeHeader("X-V2Plus-Network").build())
             }.build() else okHttpClient
             val call = client.newCall(request.build())

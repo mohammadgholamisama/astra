@@ -148,19 +148,17 @@ final class Model: ObservableObject {
         do {
             var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             var next = feeds
-            if var url = URL(string: text), url.scheme?.lowercased() == "https", url.host != nil {
-                if url.lastPathComponent == "info" {
-                    url.deleteLastPathComponent()
-                    if url.absoluteString.hasSuffix("/") { text = String(url.absoluteString.dropLast()); url = URL(string: text) ?? url }
-                }
+            if let url = Subscription.source(text) {
+                text = url.absoluteString
                 var item = try await Subscription.fetch(url, quality: reports)
-                if let i = next.firstIndex(where: { $0.source == item.source }) {
+                if let i = next.firstIndex(where: { $0.source.flatMap(Subscription.source) == url }) {
                     let old = Dictionary(next[i].routes.map { ($0.link, $0) }, uniquingKeysWith: { first,_ in first })
                     item.routes = item.routes.map { fresh in
                         guard var saved = old[fresh.link] else { return fresh }
                         saved.proof = fresh.proof
                         return saved
                     }
+                    next[i].source = text
                     next[i].routes = item.routes
                     next[i].notices = item.notices
                     next[i].grant = item.grant

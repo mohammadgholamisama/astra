@@ -54,6 +54,7 @@ class QualityStorageTest {
         context.getSharedPreferences("astra_subscription_quality", Context.MODE_PRIVATE)
             .edit().remove("quality_network_opt_in").apply()
         val reporter = com.example.data.repository.SubscriptionQualityReporter(context, client)
+        reporter.setConsent(true)
         val expiry = System.currentTimeMillis() / 1000 + 300
         val grant = checkNotNull(com.example.data.repository.QualityGrant.parse(
             "https://panel.example/ping-api/api/v1/sub-quality",
@@ -114,6 +115,7 @@ class QualityStorageTest {
                 dao, com.example.domain.parser.V2RayUriParser(), client,
                 com.example.data.repository.SubscriptionQualityReporter(context, client)
             )
+            assertTrue(repo.fetchAndImportSubscription("", "http://panel.example/sub/token").isFailure)
             val root = "https://panel.example/sub/token"
             val full = repo.fetchAndImportSubscription("", "$root/info").getOrThrow()
             assertEquals(79, full.addedConfigs.size)

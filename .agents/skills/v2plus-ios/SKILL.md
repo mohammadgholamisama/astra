@@ -31,6 +31,8 @@ description: >-
 
 - VPStart فقط تونل کامل را اجرا می‌کند. VPStartProxy پروکسی محلی SOCKS5/HTTP را در فرایند اپ و روی 127.0.0.1:10808 اجرا می‌کند و در پس‌زمینه ممکن است معلق شود. شبیه‌ساز فقط پروکسی محلی دارد. در نسخهٔ فروشگاه لینک خرید بیرونی حذف شده است. ناشر URL عمومی HTTPS سیاست حریم خصوصی را با PRIVACY_POLICY_URL به XcodeGen می‌دهد تا در صفحهٔ آغاز و تنظیمات نمایش داده شود. TestProxyModes و TestTunnel را بررسی کن.
 
+- از ۱٫۱، Shared/Feed.swift ورودی JSON یا آرایهٔ Xray و Base64 برای VLESS با XHTTP و TLS را بدون اجرای listener، DNS و routing به لینک تبدیل می‌کند. Subscription.source پسوند /info را با حفظ query برمی‌دارد. مسیر raw فقط برای آسترای معتبر جایگزین است. Store فهرست را در Application Support می‌نویسد و فهرست قدیمی App Group را در اولین دسترسی کپی می‌کند. فایل active همچنان به App Group نیاز دارد.
+
 ## اعتبارسنجی و تحویل
 
 - `bash verify.sh` آزمون Go، پل Swift و قراردادهای محلی را بررسی می‌کند. `LIVE_PING=1 bash verify.sh` تست آنلاین VLESS محلی را اضافه می‌کند. برای قرارداد گزارش از `Tests/hub.py` طبق README استفاده کن.

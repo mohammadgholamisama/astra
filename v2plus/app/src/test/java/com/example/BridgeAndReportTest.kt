@@ -28,6 +28,49 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class BridgeAndReportTest {
+    @Test fun legacyOptInNeverEnablesReportsAndRevocationErasesIdentifiers() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("astra_subscription_quality", Context.MODE_PRIVATE)
+        prefs.edit().clear().putBoolean("quality_network_opt_in", true).putString("device", "legacy").apply()
+        val reporter = SubscriptionQualityReporter(ctx, okhttp3.OkHttpClient())
+        assertFalse(reporter.allowed)
+        assertFalse(reporter.decided)
+        assertFalse(prefs.contains("device"))
+        reporter.setConsent(true)
+        val first = prefs.getString("device", null)
+        assertNotNull(first)
+        reporter.setConsent(false)
+        assertFalse(reporter.allowed)
+        assertTrue(reporter.decided)
+        assertFalse(prefs.contains("device"))
+        reporter.setConsent(true)
+        assertNotEquals(first, prefs.getString("device", null))
+    }
+
+    @Test fun plaintextCannotConnectOrProbeAndTlsCannotBeBypassed() {
+        val builder = com.example.service.SingBoxConfigBuilder()
+        fun parse(query: String) = V2RayUriParser().parseBulkText(
+            "vless://00000000-0000-0000-0000-000000000000@node.example:443?$query#test"
+        ).parsed.single()
+        val plain = parse("security=none").copy(id = 1)
+        val secure = parse("security=tls&allowInsecure=1&skip-cert-verify=true").copy(id = 2)
+        assertNull(builder.buildProxyOutbound(plain, "test"))
+        assertTrue(runCatching { builder.build(plain) }.isFailure)
+        assertFalse(builder.buildProxyOutbound(secure, "test")!!.getJSONObject("tls").getBoolean("insecure"))
+        assertEquals(setOf(2L), builder.buildBatchProbeConfig(listOf(plain to 10801, secure to 10802)).second)
+        assertTrue(runCatching { XrayBridge.outbound(parse("security=none&type=xhttp")) }.isFailure)
+        assertTrue(runCatching {
+            XrayBridge.outbound(parse("security=tls&type=xhttp&extra=%7B%22downloadSettings%22%3A%7B%7D%7D"))
+        }.isFailure)
+        val ss = plain.copy(protocol = "SHADOWSOCKS", credential = "none:secret")
+        assertNull(builder.buildProxyOutbound(ss, "test"))
+        assertNotNull(builder.buildProxyOutbound(ss.copy(credential = "aes-256-gcm:secret"), "test"))
+        assertNull(builder.buildProxyOutbound(plain.copy(protocol = "TROJAN"), "test"))
+        val vmess = plain.copy(protocol = "VMESS", rawUri = "vmess://test?encryption=zero")
+        assertNull(builder.buildProxyOutbound(vmess, "test"))
+        assertNotNull(builder.buildProxyOutbound(vmess.copy(rawUri = "vmess://test?encryption=auto"), "test"))
+    }
+
     @Test fun reportsOnlyAfterFinish() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val report = CompletableDeferred<JSONObject>()
@@ -42,6 +85,7 @@ class BridgeAndReportTest {
                 .code(403).message("Forbidden").body("".toResponseBody()).build()
         }.build()
         val reporter = SubscriptionQualityReporter(context, client)
+        reporter.setConsent(true)
         val expiry = System.currentTimeMillis() / 1000 + 300
         val grant = checkNotNull(QualityGrant.parse("https://panel.example/api/v1/sub-quality",
             "${"1".repeat(32)}.$expiry.${"2".repeat(64)}"))
@@ -78,6 +122,7 @@ class BridgeAndReportTest {
                 .code(200).message("OK").body("".toResponseBody()).build()
         }.build()
         val reporter = SubscriptionQualityReporter(ApplicationProvider.getApplicationContext(), client)
+        reporter.setConsent(true)
         val expiry = System.currentTimeMillis() / 1000 + 300
         val grant = checkNotNull(QualityGrant.parse("https://panel.example/api/v1/sub-quality",
             "${"1".repeat(32)}.$expiry.${"2".repeat(64)}"))
@@ -138,5 +183,26 @@ class BridgeAndReportTest {
         val settings = stream.getJSONObject("xhttpSettings")
         assertEquals("packet-up", settings.getString("mode"))
         assertEquals("/x", settings.getString("path"))
+    }
+
+    @Test fun xrayProfileKeepsTlsAndPaddingWithoutImportingListeners() {
+        val json = """{"remarks":"🇩🇪 Germany4 🇮🇷","inbounds":[{"protocol":"socks","port":10808}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"node.example.org","port":2083,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},"streamSettings":{"security":"tls","network":"xhttp","tlsSettings":{"serverName":"tls.example.org","fingerprint":"firefox"},"xhttpSettings":{"mode":"stream-up","path":"/a?b=1&c=2","host":"front.example.org","extra":{"xPaddingBytes":"100-1000","xPaddingObfsMode":true}}}},{"protocol":"freedom"},{"protocol":"blackhole"}]}"""
+        val parser = V2RayUriParser()
+        val cfg = parser.analyzeSmartInput(json).directConfigs.single()
+        assertEquals("🇩🇪 Germany4 🇮🇷", cfg.remark)
+        assertEquals(2083, cfg.port)
+        val b64 = android.util.Base64.encodeToString(json.toByteArray(), android.util.Base64.NO_WRAP)
+        assertEquals(cfg.rawUri, parser.parseBulkText(b64).parsed.single().rawUri)
+        assertEquals(1, parser.parseBulkText("[$json,$json]").parsed.size)
+        assertTrue(parser.analyzeSmartInput(json.replace("tls","none")).directConfigs.isEmpty())
+        val stream = XrayBridge.outbound(cfg).getJSONObject("streamSettings")
+        assertEquals("firefox", stream.getJSONObject("tlsSettings").getString("fingerprint"))
+        assertEquals("tls.example.org", cfg.sni)
+        val x = stream.getJSONObject("xhttpSettings")
+        assertEquals("front.example.org", x.getString("host"))
+        assertEquals("stream-up", x.getString("mode"))
+        assertEquals("/a?b=1&c=2", x.getString("path"))
+        assertTrue(x.getJSONObject("extra").getBoolean("xPaddingObfsMode"))
+        assertEquals("100-1000", x.getJSONObject("extra").getString("xPaddingBytes"))
     }
 }

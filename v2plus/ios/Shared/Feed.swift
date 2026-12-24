@@ -20,7 +20,7 @@ struct Route: Identifiable, Codable {
 
 struct Feed: Codable, Identifiable {
     let id: UUID
-    let source: String?
+    var source: String?
     var routes: [Route]
     var grant: Grant?
     var title: String?
@@ -51,11 +51,14 @@ struct Feed: Codable, Identifiable {
 
     static func parse(_ body: String, signed: Bool = false, valid: (String) -> Bool) -> [Route] {
         var text = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.contains("://") {
+        if !text.hasPrefix("{"), !text.hasPrefix("["), !text.contains("://") {
             var b64 = text.filter { !$0.isWhitespace }.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
             b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
             guard let data = Data(base64Encoded: b64), let plain = String(data: data, encoding: .utf8) else { return [] }
-            text = plain
+            text = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if text.hasPrefix("{") || text.hasPrefix("[") {
+            text = xrayLinks(text).joined(separator: "\n")
         }
         var seen = Set<String>()
         return text.split(whereSeparator: { $0.isNewline }).compactMap {
@@ -111,5 +114,59 @@ extension Route {
             let right = live[rhs.id] ?? rhs.metric
             return (left?.score ?? .max) < (right?.score ?? .max)
         }
+    }
+}
+
+// Import only the VLESS route. Listeners, DNS and routing remain under app control.
+extension Feed {
+    private static func xrayLinks(_ text: String) -> [String] {
+        typealias Object = [String: Any]
+        guard text.utf8.count <= 4_194_304,
+              let root = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return [] }
+        let profiles = (root as? [Object]) ?? (root as? Object).map { [$0] } ?? []
+        var links = [String]()
+        let chars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        func encode(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: chars) ?? "" }
+        for profile in profiles {
+            for route in profile["outbounds"] as? [Object] ?? [profile] {
+                guard route["protocol"] as? String == "vless",
+                      let stream = route["streamSettings"] as? Object,
+                      stream["security"] as? String == "tls",
+                      let network = stream["network"] as? String, ["xhttp","splithttp"].contains(network),
+                      let x = (stream["xhttpSettings"] ?? stream["splithttpSettings"]) as? Object,
+                      let nodes = (route["settings"] as? Object)?["vnext"] as? [Object] else { continue }
+                let tls = stream["tlsSettings"] as? Object ?? [:]
+                var extra = ""
+                if let value = x["extra"] {
+                    guard let obj = value as? Object,
+                          !obj.keys.contains(where: { $0.lowercased() == "downloadsettings" }),
+                          let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { continue }
+                    extra = String(decoding: data, as: UTF8.self)
+                }
+                for node in nodes {
+                    guard let host = node["address"] as? String,
+                          host.range(of: #"^[a-zA-Z0-9.:-]+$"#, options: .regularExpression) != nil,
+                          let port = node["port"] as? Int, (1...65535).contains(port),
+                          let users = node["users"] as? [Object] else { continue }
+                    let address = host.contains(":") ? "[\(host)]" : host
+                    let name = profile["remarks"] as? String ?? route["tag"] as? String ?? host
+                    for user in users {
+                        guard let id = user["id"] as? String, !id.isEmpty else { continue }
+                        let sni = tls["serverName"] as? String ?? ""
+                        let fields: [(String,String)] = [
+                            ("type","xhttp"), ("security","tls"), ("encryption",user["encryption"] as? String ?? "none"),
+                            ("flow",user["flow"] as? String ?? ""), ("sni",sni.isEmpty ? host : sni),
+                            ("fp",tls["fingerprint"] as? String ?? ""), ("host",x["host"] as? String ?? ""),
+                            ("mode",x["mode"] as? String ?? "auto"), ("path",x["path"] as? String ?? "/"),
+                            ("alpn",(tls["alpn"] as? [String])?.joined(separator: ",") ?? ""), ("extra",extra)
+                        ]
+                        let query = fields.filter { !$0.1.isEmpty }.map { $0.0 + "=" + encode($0.1) }.joined(separator: "&")
+                        links.append("vless://\(encode(id))@\(address):\(port)?\(query)#\(encode(name))")
+                        if links.count >= 4000 { return links }
+                    }
+                }
+            }
+        }
+        return links
     }
 }

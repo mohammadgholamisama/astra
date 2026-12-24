@@ -21,8 +21,8 @@ android {
     applicationId = "com.aistudio.noraray.v2k9mx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 23
-    versionName = "1.22"
+    versionCode = 25
+    versionName = "1.24"
 
     ndk {
       abiFilters += apkAbi?.let { listOf(it) } ?: supportedApkAbis
