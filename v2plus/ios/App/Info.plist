@@ -33,6 +33,10 @@
 		<string>vazirmatn.ttf</string>
 		<string>jetbrains_mono.ttf</string>
 	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

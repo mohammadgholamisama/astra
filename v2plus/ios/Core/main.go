@@ -108,6 +108,19 @@ func ping(link string) int {
 	return measure(link, defaultProbeTimeoutMS)[0]
 }
 
+// Only measurement instances share this context. Never cancel the live tunnel.
+var probeLock sync.Mutex
+var batchContext, cancelBatch = context.WithCancel(context.Background())
+
+//export VPCancelProbes
+func VPCancelProbes() {
+	probeLock.Lock()
+	previous := cancelBatch
+	batchContext, cancelBatch = context.WithCancel(context.Background())
+	probeLock.Unlock()
+	previous()
+}
+
 //export VPMeasureGeo
 func VPMeasureGeo(link *C.char, output *C.int, timeout C.int) {
 	m := measure(C.GoString(link), int(timeout))
@@ -117,14 +130,26 @@ func VPMeasureGeo(link *C.char, output *C.int, timeout C.int) {
 	}
 }
 
+//export VPFirstPing
+func VPFirstPing(link *C.char, timeout C.int) C.int {
+	return C.int(measureMode(C.GoString(link), int(timeout), true)[0])
+}
+
 func measure(link string, timeout int) [8]int {
+	return measureMode(link, timeout, false)
+}
+
+func measureMode(link string, timeout int, quick bool) [8]int {
 	fail := [8]int{-1, -1, 100, -1, -1, -1}
+	probeLock.Lock()
+	parent := batchContext
+	probeLock.Unlock()
 	s, e := start(link, -1)
 	if e != nil {
 		return fail
 	}
 	defer s.Close()
-	return probe(s, false, timeout, link)
+	return probe(parent, s, quick, timeout, link)
 }
 
 //export VPLive
@@ -135,10 +160,10 @@ func VPLive() C.int {
 	if current == nil {
 		return -1
 	}
-	return C.int(probe(current, true, 9000, "")[0])
+	return C.int(probe(context.Background(), current, true, 9000, "")[0])
 }
 
-func probe(s *core.Instance, quick bool, timeout int, link string) [8]int {
+func probe(parent context.Context, s *core.Instance, quick bool, timeout int, link string) [8]int {
 	budget := time.Duration(max(3000, min(timeout, 10000))) * time.Millisecond
 	transport := &http.Transport{DisableKeepAlives: false, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dest, e := xn.ParseDestination("tcp:" + addr)
@@ -149,7 +174,7 @@ func probe(s *core.Instance, quick bool, timeout int, link string) [8]int {
 	}}
 	client := http.Client{Transport: transport, Timeout: budget, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer transport.CloseIdleConnections()
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
 	defer cancel()
 	request := func(ctx context.Context, url string, payload bool) observation {
 		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)

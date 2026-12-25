@@ -28,7 +28,7 @@ try req.httpBody!.write(to:URL(fileURLWithPath:"body"))
 try req.value(forHTTPHeaderField:"Authorization")!.write(toFile:"auth",atomically:true,encoding:.utf8)
 '''.replace('TOKEN',token).replace('PROOF',proof))
         # No probe is executed during this isolated serialization check.
-        (tmp/'stub.c').write_text('void VPMeasureGeo(const char *s,int *out,int timeout){} int VPValid(const char*s){return 0;}')
+        (tmp/'stub.c').write_text('int VPFirstPing(const char *s,int timeout){return -1;} void VPMeasureGeo(const char *s,int *out,int timeout){} int VPValid(const char*s){return 0;}')
         subprocess.run(['clang','-c','stub.c'],cwd=tmp,check=True)
         subprocess.run(['swiftc',root/'Shared/Feed.swift',root/'Shared/Quality.swift',root/'Shared/RouteProbe.swift','main.swift','-import-objc-header',root/'Shared/Bridge.h','stub.o','-o','sender'],cwd=tmp,check=True)
         subprocess.run(['./sender'],cwd=tmp,check=True)

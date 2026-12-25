@@ -11,7 +11,7 @@ final class ContinuedProbe {
     private var completed = 0
     private var registered = false
 
-    func start(title: String, count: Int, stop: @escaping () -> Void) {
+    func register() {
         if !registered {
             registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
                 MainActor.assumeIsolated {
@@ -32,25 +32,33 @@ final class ContinuedProbe {
                 }
             }
         }
+    }
+
+    func start(title: String, count: Int, stop: @escaping () -> Void) {
         guard registered else { return }
         self.stop = stop
         self.count = count
         completed = 0
         let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: "v2Plus")
-        request.strategy = .fail
+        request.strategy = .queue
         do { try BGTaskScheduler.shared.submit(request) }
         catch { self.stop = nil }
     }
     var active: Bool { running != nil }
+    func resize(_ value: Int) {
+        count = value
+        running?.progress.totalUnitCount = Int64(value)
+    }
     func update(_ value: Int) {
-        completed = value
-        running?.progress.completedUnitCount = Int64(value)
+        completed = min(value, count - 1)
+        running?.progress.completedUnitCount = Int64(completed)
     }
     func finish(success: Bool) {
         guard stop != nil else { return }
         stop = nil
         if let job = running {
             running = nil
+            if success { job.progress.completedUnitCount = Int64(count) }
             job.setTaskCompleted(success: success)
         } else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)

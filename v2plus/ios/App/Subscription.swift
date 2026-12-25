@@ -47,7 +47,7 @@ enum Subscription {
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         if trusted {
             if useCopy { request.setValue("copy", forHTTPHeaderField: "X-Astra-Sub") }
-            request.setValue("v2Plus/1.1", forHTTPHeaderField: "X-V2Plus-Client")
+            request.setValue("v2Plus/1.3", forHTTPHeaderField: "X-V2Plus-Client")
             if quality {
                 request.setValue("3", forHTTPHeaderField: "X-V2Plus-Quality")
                 request.setValue("auto", forHTTPHeaderField: "X-V2Plus-Network")

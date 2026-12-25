@@ -6,8 +6,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridge.h
-    MARKETING_VERSION: "1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.3"
+    CURRENT_PROJECT_VERSION: "4"
     DEVELOPMENT_TEAM: "${TEAM_ID}"
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
@@ -31,6 +31,7 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: v2Plus
+        UIBackgroundModes: [processing]
         BGTaskSchedulerPermittedIdentifiers: ["$(PRODUCT_BUNDLE_IDENTIFIER).quality.*"]
         UIAppFonts: [vazirmatn.ttf, jetbrains_mono.ttf]
         NSCameraUsageDescription: برای خواندن کد QR اشتراک و کانفیگ به دوربین نیاز است.

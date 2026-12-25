@@ -3,6 +3,7 @@ import Foundation
 struct RouteProbe: Codable {
     let link: String
     let timeoutMS: Int
+    var pingOnly: Bool? = nil
     let network: UUID
     var valid: Bool {
         (3000...10000).contains(timeoutMS) && link.utf8.count < 32768 &&

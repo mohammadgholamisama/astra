@@ -90,7 +90,12 @@ func TestLivePing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	values := measure("vless://"+id+"@127.0.0.1:"+port+"?security=none&type=tcp", 9000)
+	link := "vless://" + id + "@127.0.0.1:" + port + "?security=none&type=tcp"
+	first := measureMode(link, 9000, true)
+	if first[0] <= 0 || first[1] != -1 || first[3] != -1 {
+		t.Fatal("initial ping did not return independently", first)
+	}
+	values := measure(link, 9000)
 	ms := values[0]
 	if values[4] < 1 || values[5] < ms || ms < 1 {
 		t.Fatal("HTTPS 204 unavailable")

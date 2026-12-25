@@ -110,3 +110,31 @@ func TestBlackholeRouteUsesSinglePingDeadline(t *testing.T) {
 	}
 	t.Logf("real unresponsive VLESS connection stopped after %v", elapsed)
 }
+
+func TestCancelInFlightMeasurement(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan struct{})
+	go func() {
+		measure("vless://00000000-0000-4000-8000-000000000001@"+listener.Addr().String()+"?security=none&type=tcp", 10000)
+		close(done)
+	}()
+	listener.(*net.TCPListener).SetDeadline(time.Now().Add(3 * time.Second))
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	VPCancelProbes()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("probe ignored cancellation")
+	}
+	if batchContext.Err() != nil {
+		t.Fatal("next run is cancelled")
+	}
+}

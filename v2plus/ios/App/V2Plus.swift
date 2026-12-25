@@ -7,6 +7,9 @@ import OSLog
 struct V2Plus: App {
     @AppStorage("language") var language = 0
     @AppStorage("theme") var theme = 0
+    init() {
+        if #available(iOS 26.0, *) { ContinuedProbe.shared.register() }
+    }
     var body: some Scene {
         WindowGroup {
             Home().preferredColorScheme(theme == 0 ? nil : theme == 1 ? .light : .dark)
@@ -24,6 +27,17 @@ final class Model: ObservableObject {
 
     @Published var status: NEVPNStatus = .disconnected
     var manager: NETunnelProviderManager?
+    static var tunnelID: String? {
+        guard let plugins = Bundle.main.builtInPlugInsURL,
+              let urls = try? FileManager.default.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil) else { return nil }
+        for url in urls where url.pathExtension == "appex" {
+            guard let bundle = Bundle(url: url),
+                  let info = bundle.infoDictionary?["NSExtension"] as? [String: Any],
+                  info["NSExtensionPointIdentifier"] as? String == "com.apple.networkextension.packet-tunnel" else { continue }
+            return bundle.bundleIdentifier
+        }
+        return nil
+    }
     static var simulator: Bool {
         #if targetEnvironment(simulator)
         true
@@ -51,7 +65,9 @@ final class Model: ObservableObject {
                 if migrated { try save(stored) }
             }
             #if !targetEnvironment(simulator)
-            manager = try await NETunnelProviderManager.loadAllFromPreferences().first
+            manager = try await NETunnelProviderManager.loadAllFromPreferences().first {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.tunnelID
+            }
             updateStatus()
             if connected, let link = try? String(contentsOf: Store.file("active"), encoding: .utf8) {
                 active = feeds.flatMap(\.routes).first { $0.link == link }?.id
@@ -61,7 +77,7 @@ final class Model: ObservableObject {
     }
     func updateStatus() {
         let next = manager?.connection.status ?? .disconnected
-        if status != next && total > 0 { testJob?.cancel() }
+        if status != next && total > 0 { stopTest() }
         if proxyRunning && [.connected, .connecting, .reasserting].contains(next) {
             VPStop()
             proxyRunning = false
@@ -84,6 +100,7 @@ final class Model: ObservableObject {
     private var recovering = false
     private var generation = 0
     func disconnect() {
+        stopTest()
         generation += 1
         recovering = false
         failures = 0
@@ -196,7 +213,7 @@ final class Model: ObservableObject {
         backgroundID = .invalid
         UIApplication.shared.endBackgroundTask(id)
     }
-    private func checkpoint() {
+    func checkpoint() {
         guard !partial.isEmpty else { return }
         var copy = feeds
         for i in copy.indices {
@@ -204,7 +221,9 @@ final class Model: ObservableObject {
                 if let result = partial[copy[i].routes[j].id] { copy[i].routes[j].metric = result }
             }
         }
-        do { try save(copy) } catch { message = t("ذخیرهٔ نتایج ناموفق بود") }
+        feeds = copy
+        do { try Store.save(JSONEncoder().encode(copy), "feeds") }
+        catch { message = t("ذخیرهٔ نتایج ناموفق بود") }
     }
     private func providerMessage(_ data: Data, timeout: Double = 25) async -> Data? {
         guard !Task.isCancelled,
@@ -219,17 +238,17 @@ final class Model: ObservableObject {
 
     private let probes = ProbeQueue.make(limit: ProbeQueue.appLimit)
 
-    private func measure(_ link: String, providerNetwork: UUID?, timeout: Int) async -> Metric? {
+    private func measure(_ link: String, providerNetwork: UUID?, timeout: Int, pingOnly: Bool) async -> Metric? {
         guard !Task.isCancelled else { return nil }
         guard let providerNetwork else {
             guard !vpnActive else { return nil }
             return await withCheckedContinuation { reply in
                 probes.addOperation {
-                    reply.resume(returning: Metric.probe(link, timeoutMS: timeout))
+                    reply.resume(returning: Metric.probe(link, timeoutMS: timeout, pingOnly: pingOnly))
                 }
             }
         }
-        guard let data = try? JSONEncoder().encode(RouteProbe(link: link, timeoutMS: timeout, network: providerNetwork)),
+        guard let data = try? JSONEncoder().encode(RouteProbe(link: link, timeoutMS: timeout, pingOnly: pingOnly, network: providerNetwork)),
               let response = await providerMessage(data) else { return nil }
         return try? JSONDecoder().decode(Metric.self, from: response)
     }
@@ -270,26 +289,91 @@ final class Model: ObservableObject {
         catch { qualityLog.notice("Could not save refreshed quality credentials") }
     }
 
-    func begin(_ routes: [Route], automatic: Bool = false, userBatch: Bool = false) {
+    func begin(_ routes: [Route], automatic: Bool = false, userBatch: Bool = false, resuming: Bool = false) {
         guard testJob == nil, !routes.isEmpty, !busy, !connected || (!automatic && (proxyRunning || status == .connected)) else { return }
-        testJob = Task {
-            await test(routes, automatic: automatic, userBatch: userBatch)
-            testJob = nil
+        let selected = Set(routes.map(\.id))
+        pausedRoutes.removeAll()
+        var cleared = feeds
+        for i in cleared.indices {
+            for j in cleared[i].routes.indices where !resuming && selected.contains(cleared[i].routes[j].id) {
+                cleared[i].routes[j].metric = nil
+            }
         }
-    }
-    func test(_ routes: [Route], automatic: Bool, userBatch: Bool) async {
+        do { try save(cleared) }
+        catch { message = t("ذخیرهٔ نتایج ناموفق بود"); return }
+        if let active, selected.contains(active) { liveDelay = nil }
+        let id = UUID()
+        runID = id
         busy = true
         total = routes.count
         progress = 0
         message = ""
-        defer {
-            busy = false
-            total = 0
-            measuring.removeAll()
-            partial.removeAll()
+        testJob = Task {
+            guard runID == id else { return }
+            await test(routes, automatic: automatic, userBatch: userBatch, id: id, resuming: resuming)
+            if runID == id { finishTest(success: progress == total) }
         }
-        let reportRequested = reports && !automatic
-        if reportRequested { await refreshReportCredentials(for: routes) }
+    }
+
+    private var runID: UUID?
+    private var pausedRoutes = Set<UUID>()
+
+    private func expireBatch(_ routes: [Route], id: UUID) {
+        guard runID == id else { return }
+        if UIApplication.shared.applicationState != .active {
+            pausedRoutes = Set(routes.compactMap { route in
+                guard let metric = partial[route.id], !metric.initialOnly else { return route.id }
+                return nil
+            })
+        }
+        stopTest()
+    }
+
+    func resumeBatch() {
+        guard !pausedRoutes.isEmpty else { return }
+        let remaining = feeds.flatMap(\.routes).filter { pausedRoutes.contains($0.id) }
+        begin(remaining, userBatch: true, resuming: true)
+    }
+
+    func stopTest() {
+        guard runID != nil else { return }
+        testJob?.cancel()
+        VPCancelProbes()
+        if let session = manager?.connection as? NETunnelProviderSession, session.status == .connected {
+            try? session.sendProviderMessage(Data("stop-probes".utf8))
+        }
+        finishTest(success: false)
+    }
+
+    private func finishTest(success: Bool) {
+        runID = nil
+        if !success { checkpoint() }
+        if #available(iOS 26.0, *) { ContinuedProbe.shared.finish(success: success) }
+        finishBackground()
+        measuring.removeAll()
+        partial.removeAll()
+        total = 0
+        busy = false
+        testJob = nil
+    }
+
+    private func test(_ routes: [Route], automatic: Bool, userBatch: Bool, id: UUID, resuming: Bool) async {
+        if #available(iOS 26.0, *), userBatch && routes.count > 1 {
+            ContinuedProbe.shared.start(title: t("testPingAction"), count: routes.count) { [weak self] in
+                guard let self, self.runID == id else { return }
+                self.expireBatch(routes, id: id)
+            }
+        }
+        backgroundID = UIApplication.shared.beginBackgroundTask(withName: "v2Plus quality") { [weak self] in
+            guard let self, self.runID == id else { return }
+            if #available(iOS 26.0, *), ContinuedProbe.shared.active {
+                self.finishBackground()
+                return
+            }
+            self.expireBatch(userBatch ? routes : [], id: id)
+        }
+        let reportRequested = reports && !automatic && !resuming
+
         guard !Task.isCancelled else { return }
         let epoch = watch.revision
         let viaProvider = status == .connected
@@ -297,59 +381,56 @@ final class Model: ObservableObject {
         if viaProvider {
             guard let response = await providerMessage(Data("quality-network".utf8)),
                   let token = try? JSONDecoder().decode(UUID.self, from: response) else {
+                guard runID == id else { return }
                 message = t("تست لغو شد یا شبکه تغییر کرد")
                 return
             }
             providerNetwork = token
         }
+        guard runID == id else { return }
         let network = providerNetwork
         let timeout = Metric.configuredTimeoutMS
-        var finished = false
-        if #available(iOS 26.0, *), userBatch && routes.count > 1 {
-            ContinuedProbe.shared.start(title: t("testPingAction"), count: routes.count) { [weak self] in
-                guard let self else { return }
-                self.testJob?.cancel()
-                if self.watch.revision == epoch { self.checkpoint() }
-            }
-        }
-        defer {
-            if #available(iOS 26.0, *), userBatch { ContinuedProbe.shared.finish(success: finished) }
-        }
-        backgroundID = UIApplication.shared.beginBackgroundTask(withName: "v2Plus quality") { [weak self] in
-            guard let self else { return }
-            if #available(iOS 26.0, *), ContinuedProbe.shared.active {
-                self.finishBackground()
-                return
-            }
-            self.testJob?.cancel()
-            if self.watch.revision == epoch { self.checkpoint() }
-            self.finishBackground()
-        }
-        defer { finishBackground() }
         var results = [UUID: Metric]()
-        var iterator = routes.makeIterator()
-        await withTaskGroup(of: (UUID,Metric?).self) { group in
-            let limit = viaProvider ? ProbeQueue.tunnelLimit : ProbeQueue.appLimit
-            for _ in 0..<min(routes.count, limit) {
-                if let route = iterator.next() {
-                    measuring.insert(route.id)
-                    group.addTask { (route.id, await self.measure(route.link, providerNetwork: network, timeout: timeout)) }
-                }
+        let split = routes.count > 1
+        for pingOnly in split ? [true, false] : [false] {
+            guard runID == id, !Task.isCancelled, epoch == watch.revision else { return }
+            let candidates = pingOnly || !split ? routes : routes.filter { results[$0.id]?.initialOnly == true }
+            if candidates.isEmpty { break }
+            if split && !pingOnly {
+                total = routes.count + candidates.count
+                if #available(iOS 26.0, *), userBatch { ContinuedProbe.shared.resize(total) }
             }
-            for await (id, value) in group {
-                if Task.isCancelled || epoch != watch.revision { group.cancelAll(); break }
-                guard let value else { group.cancelAll(); break }
-                results[id] = value
-                partial[id] = value
-                measuring.remove(id)
-                progress += 1
-                if #available(iOS 26.0, *), userBatch { ContinuedProbe.shared.update(progress) }
-                if let route = iterator.next() {
+            var iterator = candidates.makeIterator()
+            let complete = await withTaskGroup(of: (UUID, Metric?).self) { group in
+                let limit = viaProvider ? ProbeQueue.tunnelLimit : ProbeQueue.appLimit
+                @MainActor func enqueue(_ route: Route) {
                     measuring.insert(route.id)
-                    group.addTask { (route.id, await self.measure(route.link, providerNetwork: network, timeout: timeout)) }
+                    group.addTask {
+                        let value = await self.measure(route.link, providerNetwork: network, timeout: timeout, pingOnly: pingOnly)
+                        return (route.id, value)
+                    }
                 }
+                for _ in 0..<min(candidates.count, limit) {
+                    if let route = iterator.next() { enqueue(route) }
+                }
+                for await (key, value) in group {
+                    guard runID == id, !Task.isCancelled, epoch == watch.revision, let value else {
+                        group.cancelAll()
+                        return false
+                    }
+                    results[key] = value
+                    if value.ms > 0 || partial[key] == nil { partial[key] = value }
+                    measuring.remove(key)
+                    progress += 1
+                    if progress.isMultiple(of: 10) || UIApplication.shared.applicationState != .active { checkpoint() }
+                    if #available(iOS 26.0, *), userBatch { ContinuedProbe.shared.update(progress) }
+                    if let route = iterator.next() { enqueue(route) }
+                }
+                return true
             }
+            guard complete else { return }
         }
+        guard runID == id else { return }
         guard !Task.isCancelled, epoch == watch.revision, results.count == routes.count else {
             message = t("تست لغو شد یا شبکه تغییر کرد")
             return
@@ -357,15 +438,17 @@ final class Model: ObservableObject {
         var next = feeds
         for i in next.indices {
             for j in next[i].routes.indices {
-                if let value = results[next[i].routes[j].id] { next[i].routes[j].metric = value }
+                if let value = partial[next[i].routes[j].id] { next[i].routes[j].metric = value }
             }
         }
-        do { try save(next) } catch { message = t("ذخیرهٔ نتایج ناموفق بود"); return }
-        finished = true
+        do { try save(next) } catch { checkpoint(); return }
+
         if viaProvider || proxyRunning, let active, let value = results[active] { liveDelay = value.ms }
         let good = results.values.filter(\.usable).count
         message = t("مسیرهای سالم") + " · " + "\u{2066}\(good)/\(routes.count)\u{2069}"
         if reportRequested && reports && (viaProvider ? status == .connected : !vpnActive) {
+            await refreshReportCredentials(for: routes)
+            guard runID == id, !Task.isCancelled, epoch == watch.revision else { return }
             let device = UserDefaults.standard.string(forKey: "reportDevice") ?? UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
             UserDefaults.standard.set(device, forKey: "reportDevice")
             let groups = Quality.reports(for: feeds, selected: Set(routes.map(\.id)), metrics: results, device: device)
@@ -384,14 +467,16 @@ final class Model: ObservableObject {
                 qualityLog.notice("Quality upload accepted: \(accepted, privacy: .public)")
             }
         }
+        guard runID == id else { return }
         if automatic && good == 0 { message = t("سرور سالمی برای اتصال پیدا نشد") }
         if automatic, !Task.isCancelled, let best = routes.filter({ results[$0.id]?.usable == true })
             .min(by: { (results[$0.id]?.score ?? Int.max) < (results[$1.id]?.score ?? Int.max) }) {
-            busy = false
+            finishTest(success: true)
             await connect(best)
         }
     }
     func connect(_ route: Route) async {
+        stopTest()
         guard !busy && !connected else { return }
         busy = true
         defer { busy = false }
@@ -415,23 +500,33 @@ final class Model: ObservableObject {
         do {
             let m = manager ?? NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Bundle.main.bundleIdentifier! + ".tunnel"
+            guard let tunnelID = Self.tunnelID else {
+                message = t("راه‌اندازی VPN ناموفق بود") + " · Tunnel.appex / Network Extension"
+                return
+            }
+            proto.providerBundleIdentifier = tunnelID
             proto.serverAddress = "v2Plus"
             m.protocolConfiguration = proto
             m.localizedDescription = "v2Plus"
             m.isEnabled = true
-            try Store.save(Data(route.link.utf8), "active")
             try await m.saveToPreferences()
             try await m.loadFromPreferences()
+            try? Store.save(Data(route.link.utf8), "active")
             generation += 1
             failures = 0
             liveDelay = nil
             active = route.id
             manager = m
-            try m.connection.startVPNTunnel()
+            guard let session = m.connection as? NETunnelProviderSession else { throw URLError(.cannotConnectToHost) }
+            try session.startTunnel(options: ["route": route.link as NSString])
             updateStatus()
             message = route.label
-        } catch { message = t("راه‌اندازی VPN ناموفق بود") }
+        } catch {
+            active = nil
+            updateStatus()
+            let detail = error as NSError
+            message = t("راه‌اندازی VPN ناموفق بود") + " · " + detail.domain + " (\(detail.code))"
+        }
         #endif
     }
 }
@@ -524,6 +619,10 @@ struct Home: View {
             .onChange(of: language) { _ in model.message = "" }
             .onChange(of: accepted) { yes in if yes { Task { await startup() } } }
             .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in model.updateStatus() }
+            .onChange(of: phase) { next in
+                if next != .active { model.checkpoint() }
+                else { model.updateStatus(); model.resumeBatch() }
+            }
             .task(id: phase) {
                 while phase == .active && !Task.isCancelled {
                     do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
@@ -659,7 +758,7 @@ struct Home: View {
                     query = ""
                 }
                 Button {
-                    if model.testJob != nil { model.testJob?.cancel() } else { model.begin(targets, userBatch: true) }
+                    if model.testJob != nil { model.stopTest() } else { model.begin(targets, userBatch: true) }
                 } label: {
                     DashboardActionLabel(title: t(model.testJob == nil ? "testPingAction" : "stopTesting"),
                                          systemImage: model.testJob == nil ? "speedometer" : "stop.fill")
@@ -756,7 +855,7 @@ struct Home: View {
                     routeRow(feed, route, chosen: chosen == route.id).id(route.id)
                 }
             }
-        }.animation(sort && !reduceMotion ? .easeInOut(duration: 0.22) : nil, value: ordered.map(\.id))
+        }.animation(sort && !reduceMotion && model.testJob == nil ? .easeInOut(duration: 0.22) : nil, value: ordered.map(\.id))
     }
     private var dashboard: some View {
         VStack(spacing: 10) {
@@ -867,14 +966,14 @@ struct Home: View {
                     .background(up ? Color.rgb(0x2EE6C5) : Color.white.opacity(0.14), in: Circle())
             }.accessibilityLabel(t(model.connected ? "disconnectAction" : "connectAction"))
                 .accessibilityIdentifier("connectionPower")
-                .disabled(!model.connected && (model.busy || route == nil))
+                .disabled(!model.connected && ((model.busy && model.testJob == nil) || route == nil))
         }.foregroundColor(.white).padding(14)
             .background(LinearGradient(colors: [.rgb(up ? 0x104741 : 0x223352), .rgb(0x141F33)], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 28))
             .shadow(color: .black.opacity(0.2), radius: 8, y: 4).padding(.bottom, 6)
     }
     private func routeRow(_ feed: Feed, _ route: Route, chosen: Bool) -> some View {
         let metric = model.partial[route.id] ?? route.metric
-        let tint = metric == nil ? p.muted : metric?.usable == true ? p.mint : p.danger
+        let tint = metric == nil ? p.muted : (metric?.initialOnly == true || metric?.usable == true) ? p.mint : p.danger
         return HStack(spacing: 4) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.26)) {
@@ -892,7 +991,7 @@ struct Home: View {
                         Text(route.protocolLine).lineLimit(1).minimumScaleFactor(0.78)
                             .font(.custom("JetBrainsMono-Regular", size: 11, relativeTo: .caption))
                             .foregroundColor(p.muted).environment(\.layoutDirection, .leftToRight)
-                        if let m = metric, !model.measuring.contains(route.id) {
+                        if let m = metric, !m.initialOnly, !model.measuring.contains(route.id) {
                             Text(m.usable ? "\(t("jitterLabel")) \u{2068}\(jitterValue(m.jitter))\u{2069}" : t("serviceFailedLabel"))
                                 .font(.custom("Vazirmatn-Regular", size: 12, relativeTo: .caption)).foregroundColor(tint)
                         }
@@ -901,7 +1000,7 @@ struct Home: View {
                 }.contentShape(Rectangle())
             }.accessibilityIdentifier("routeCard").disabled(model.connected)
             Button { model.begin([route]) } label: {
-                if model.measuring.contains(route.id) {
+                if model.measuring.contains(route.id) && metric == nil {
                     ProgressView().frame(width: 50, height: 44)
                 } else {
                 Text(metric.map { $0.ms > 0 ? "\($0.ms) ms" : t("pingTimeout") } ?? t("pingUntested"))

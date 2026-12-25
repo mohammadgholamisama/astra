@@ -22,7 +22,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if let error { completionHandler(error); return }
             self.queue.async {
                 do {
-                    let link = try String(contentsOf: Store.file("active"), encoding: .utf8)
+                    let link = try (options?["route"] as? String) ?? String(contentsOf: Store.file("active"), encoding: .utf8)
                     var pair: [Int32] = [-1, -1]
                     guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else { throw POSIXError(.ENOBUFS) }
                     let fd = pair[0]
@@ -66,6 +66,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)? = nil) {
+        if messageData == Data("stop-probes".utf8) {
+            VPCancelProbes()
+            completionHandler?(nil)
+            return
+        }
         if messageData == Data("quality-network".utf8) {
             completionHandler?(network.token.flatMap { try? JSONEncoder().encode($0) })
             return
@@ -77,7 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 // Provider sockets use the underlying network, independently of the live Xray instance.
                 probes.addOperation {
                     guard self.network.token == request.network else { completionHandler?(nil); return }
-                    let value = Metric.probe(request.link, timeoutMS: request.timeoutMS)
+                    let value = Metric.probe(request.link, timeoutMS: request.timeoutMS, pingOnly: request.pingOnly == true)
                     completionHandler?(self.network.token == request.network ? try? JSONEncoder().encode(value) : nil)
                 }
             } else if messageData.count <= 180 * 1024,

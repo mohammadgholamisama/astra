@@ -25,10 +25,18 @@ struct Metric: Codable {
     var exitCode: String? = nil
     var iranTunnel: Bool? = nil
     var usable: Bool { (1...60000).contains(ms) && (0..<50).contains(loss) && transfer > 0 }
-    var score: Int { usable ? ms + max(0, jitter) * 2 + loss * 30 + transfer / 20 : 1000000 }
-    static func probe(_ link: String, timeoutMS: Int? = nil) -> Metric {
+    var initialOnly: Bool { ms > 0 && jitter == -1 && transfer == -1 && first == nil }
+    var score: Int {
+        if initialOnly { return ms }
+        return usable ? ms + max(0, jitter) * 2 + loss * 30 + transfer / 20 : 1000000
+    }
+    static func probe(_ link: String, timeoutMS: Int? = nil, pingOnly: Bool = false) -> Metric {
         var data = [Int32](repeating: 0, count: 8)
         let timeout = Int32(clamping: timeoutMS ?? configuredTimeoutMS)
+        if pingOnly {
+            let ms = Int(link.withCString { VPFirstPing($0, timeout) })
+            return Metric(ms: ms, jitter: -1, loss: ms > 0 ? 0 : 100, transfer: -1)
+        }
         link.withCString { VPMeasureGeo($0, &data, timeout) }
         let bytes = [UInt8(clamping: data[6]), UInt8(clamping: data[7].magnitude)]
         let code = bytes.allSatisfy { (65...90).contains($0) } ? String(bytes: bytes, encoding: .ascii) : nil

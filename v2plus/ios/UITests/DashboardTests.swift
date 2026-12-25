@@ -101,3 +101,32 @@ extension DashboardTests {
         #endif
     }
 }
+
+extension DashboardTests {
+    @MainActor func testStopAndPowerDuringBatch() throws {
+        #if targetEnvironment(simulator)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-privacyV2", "YES", "-reports", "NO", "-onLaunch", "NO", "-language", "1"]
+        app.launch()
+        guard app.buttons["routeCard"].firstMatch.waitForExistence(timeout: 12) else {
+            throw XCTSkip("Requires a test subscription")
+        }
+        let ping = app.buttons["pingAll"]
+        let progress = app.staticTexts["testProgress"]
+        let power = app.buttons["connectionPower"]
+        ping.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertTrue(power.isEnabled)
+        ping.tap()
+        XCTAssertTrue(progress.waitForNonExistence(timeout: 2))
+        ping.tap()
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        power.tap()
+        XCTAssertTrue(progress.waitForNonExistence(timeout: 2))
+        XCTAssertTrue(app.staticTexts["Proxy active"].waitForExistence(timeout: 10))
+        power.tap()
+        XCTAssertTrue(app.staticTexts["OFF"].waitForExistence(timeout: 5))
+        #endif
+    }
+}
