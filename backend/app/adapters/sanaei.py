@@ -45,6 +45,7 @@ _MISSING_INBOUND_ID_RE = re.compile(
     r"\binbound\s*#?\s*(\d+)\b[^.\n]*(?:record\s+not\s+found|not\s+found|does\s+not\s+exist|doesn'?t\s+exist)",
     flags=re.I,
 )
+_GROUP_SCOPED_EMAIL_RE = re.compile(r"_g\d+(?:_[a-z0-9]+)?$", flags=re.I)
 _AUTH_ERR_HINTS = (
     "unauthorized",
     "invalid token",
@@ -122,6 +123,175 @@ def _is_record_not_found_err(text: str | None) -> bool:
             "doesn't exist",
         )
     )
+
+
+def _positive_int(raw: Any) -> int:
+    try:
+        v = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+
+def _email_candidates(raw: str | None) -> list[str]:
+    """Exact email first, then lowercase once (3x-ui traffic/update URLs are case-sensitive)."""
+    email = (raw or "").strip()
+    if not email:
+        return []
+    low = email.lower()
+    return [email] if low == email else [email, low]
+
+
+def _client_stat_counter_key(
+    stat: dict[str, Any],
+    *,
+    parent_ib_key: str,
+    stat_idx: int,
+    email_low: str,
+) -> tuple[Any, ...]:
+    """Unique identity of a 3x-ui ClientTraffic row across inbounds.
+
+    Modern 3x-ui attaches the same global ClientTraffic row (identical positive
+    ``id`` and ``inboundId``) to every inbound the client belongs to, so keying
+    by ``stat['id']`` counts that shared counter once. Separate per-inbound
+    client rows have distinct ``id`` (or distinct ``inboundId`` when ``id`` is
+    omitted) and are all summed.
+    """
+    sid = _positive_int(stat.get("id"))
+    if sid > 0:
+        return ("stat_id", sid, email_low)
+    stat_ib = _positive_int(stat.get("inboundId"))
+    if stat_ib > 0:
+        suuid = str(stat.get("uuid") or "").strip().lower()
+        return ("stat_ib", stat_ib, email_low, suuid)
+    return ("parent_ib_stat", parent_ib_key, stat_idx, email_low)
+
+
+def _extract_sanaei_inbounds_usage(
+    inbounds: list[dict[str, Any]] | None,
+    *,
+    target_email_low: str | None = None,
+    lowercase_keys: bool = True,
+) -> tuple[dict[str, int], dict[str, list[dict[str, Any]]]]:
+    """Aggregate Sanaei/3x-ui usage across inbounds without double-counting shared rows.
+
+    - Global multi-inbound clients repeat the same ``clientStats`` row (same
+      ``stat['id']``) in every inbound → counted once.
+    - Separate configs/traffic rows for the same email (different ``stat['id']``
+      or distinct legacy per-inbound counters) → all summed.
+    """
+    totals: dict[str, int] = {}
+    canonical_key: dict[str, str] = {}
+    raw_records: dict[str, list[dict[str, Any]]] = {}
+    seen_counters: set[tuple[Any, ...]] = set()
+    covered_ib_emails: set[tuple[str, str]] = set()
+    emails_with_stats: set[str] = set()
+
+    for ib_idx, inbound in enumerate(inbounds or []):
+        if not isinstance(inbound, dict):
+            continue
+        ib_id = _positive_int(inbound.get("id"))
+        parent_ib_key = f"id:{ib_id}" if ib_id > 0 else f"idx:{ib_idx}"
+
+        stats = inbound.get("clientStats") or []
+        if isinstance(stats, list):
+            for stat_idx, stat in enumerate(stats):
+                if not isinstance(stat, dict):
+                    continue
+                email_raw = str(stat.get("email") or "").strip()
+                if not email_raw:
+                    continue
+                email_low = email_raw.lower()
+                if target_email_low is not None and email_low != target_email_low:
+                    continue
+                key = email_low if lowercase_keys else canonical_key.setdefault(email_low, email_raw)
+                covered_ib_emails.add((parent_ib_key, email_low))
+                emails_with_stats.add(email_low)
+                ckey = _client_stat_counter_key(
+                    stat,
+                    parent_ib_key=parent_ib_key,
+                    stat_idx=stat_idx,
+                    email_low=email_low,
+                )
+                if ckey in seen_counters:
+                    continue
+                seen_counters.add(ckey)
+                got = max(0, int(stat.get("up") or 0) + int(stat.get("down") or 0))
+                totals[key] = int(totals.get(key) or 0) + got
+                raw_records.setdefault(email_low, []).append(stat)
+
+        settings_raw = inbound.get("settings")
+        settings: Any = settings_raw
+        if isinstance(settings_raw, str):
+            try:
+                settings = json.loads(settings_raw)
+            except Exception:  # noqa: BLE001
+                settings = {}
+        if not isinstance(settings, dict):
+            continue
+        for c_idx, client in enumerate(settings.get("clients") or []):
+            if not isinstance(client, dict):
+                continue
+            email_raw = str(client.get("email") or "").strip()
+            if not email_raw:
+                continue
+            email_low = email_raw.lower()
+            if target_email_low is not None and email_low != target_email_low:
+                continue
+            if (parent_ib_key, email_low) in covered_ib_emails:
+                continue
+            key = email_low if lowercase_keys else canonical_key.setdefault(email_low, email_raw)
+            up = client.get("up")
+            down = client.get("down")
+            if up is None and down is None:
+                if email_low not in emails_with_stats:
+                    totals.setdefault(key, 0)
+                    raw_records.setdefault(email_low, []).append(client)
+                continue
+            cid = str(client.get("id") or client.get("password") or c_idx).strip().lower()
+            ckey = ("settings_client", parent_ib_key, cid, email_low)
+            if ckey in seen_counters:
+                continue
+            seen_counters.add(ckey)
+            got = max(0, int(up or 0) + int(down or 0))
+            totals[key] = int(totals.get(key) or 0) + got
+            raw_records.setdefault(email_low, []).append(client)
+
+    return totals, raw_records
+
+
+def sanaei_inbounds_usage_map(
+    inbounds: list[dict[str, Any]] | None,
+    *,
+    lowercase_keys: bool = True,
+) -> dict[str, int]:
+    """Return ``email -> used_bytes`` from Sanaei ``inbounds/list`` with dedupe."""
+    totals, _ = _extract_sanaei_inbounds_usage(
+        inbounds,
+        target_email_low=None,
+        lowercase_keys=lowercase_keys,
+    )
+    return totals
+
+
+def sanaei_email_usage_from_inbounds(
+    inbounds: list[dict[str, Any]] | None,
+    email: str,
+) -> tuple[int | None, Any]:
+    """Return ``(used_bytes, raw_obj)`` for one email from Sanaei ``inbounds/list``."""
+    email_low = (email or "").strip().lower()
+    if not email_low:
+        return None, None
+    totals, raw_records = _extract_sanaei_inbounds_usage(
+        inbounds,
+        target_email_low=email_low,
+        lowercase_keys=True,
+    )
+    if email_low not in totals:
+        return None, None
+    recs = raw_records.get(email_low) or []
+    raw_obj: Any = recs[0] if len(recs) == 1 else (recs or None)
+    return int(totals[email_low]), raw_obj
 
 
 def _is_json_business_error(resp: httpx.Response) -> bool:
@@ -842,11 +1012,39 @@ class SanaeiAdapter(BasePanelAdapter):
                 return AdapterResult(success=False, error=transport_err)
 
             # Already present (same email/uuid) — treat as success ONLY when the
-            # conflict name is ours. Never adopt foreign shorts like ``sus`` from
-            # ``already in use: sus`` (UUID collision) onto unrelated Astra users.
+            # conflict name is ours. Never adopt foreign shorts like ``sus`` or
+            # merge a group-scoped account (``user_g55``) onto another email.
             low = (explain or "").lower()
             if "already in use" in low or "already exist" in low or "duplicate" in low:
                 email = client_obj["email"]
+                # UUID/subId collision on a distinct client → mint fresh creds once.
+                if (
+                    ("uuid" in low or "subid" in low or "sub_id" in low)
+                    and "email" not in low
+                ):
+                    retry_obj = dict(client_obj)
+                    retry_obj["id"] = str(uuid_lib.uuid4())
+                    retry_obj["subId"] = secrets.token_hex(8)
+                    ok_r, resp_r, data_r, _err_r = await self._post_clients_add(
+                        retry_obj, inbound_ids
+                    )
+                    if ok_r:
+                        links = await self._fetch_links(
+                            retry_obj["email"], retry_obj["subId"]
+                        )
+                        return AdapterResult(
+                            success=True,
+                            remote_username=retry_obj["email"],
+                            remote_id=retry_obj["email"],
+                            uuid=retry_obj["id"],
+                            links=links,
+                            raw=data_r,
+                        )
+                    if resp_r is not None:
+                        resp, data = resp_r, data_r
+                        explain = self._explain_fail(resp_r, data_r)
+                        low = (explain or "").lower()
+
                 m = re.search(
                     r"already\s+in\s+use\s*:\s*([A-Za-z0-9_.\-]+)",
                     explain or "",
@@ -854,6 +1052,14 @@ class SanaeiAdapter(BasePanelAdapter):
                 )
                 if m:
                     claimed = m.group(1).strip() or email
+                    # Group-scoped remote names (e.g. alice_g55) must stay
+                    # isolated from sibling groups (alice / alice_g17).
+                    if _GROUP_SCOPED_EMAIL_RE.search(str(email)) and claimed.lower() != str(email).lower():
+                        return AdapterResult(
+                            success=False,
+                            error=explain
+                            or f"email already in use: {claimed} (group-scoped — refuse adopt)",
+                        )
                     try:
                         from app.services.orchestrator import remote_belongs_to_astra_user
 
@@ -934,24 +1140,32 @@ class SanaeiAdapter(BasePanelAdapter):
     async def modify_user(self, payload: UserPayload) -> AdapterResult:
         try:
             client_obj = self._client_payload(payload)
-            resp = await self._request(
-                "POST",
-                f"panel/api/clients/update/{payload.username}",
-                json=client_obj,
-            )
-            ok, data = ok_json(resp)
-            if ok:
-                links = await self._fetch_links(payload.username, client_obj["subId"])
-                return AdapterResult(
-                    success=True,
-                    remote_username=payload.username,
-                    remote_id=payload.username,
-                    uuid=client_obj["id"],
-                    links=links,
-                    raw=data,
+            explain = "update failed"
+            resp = None
+            data: Any = {}
+            for cand in _email_candidates(payload.username):
+                cand_obj = dict(client_obj)
+                cand_obj["email"] = cand
+                resp = await self._request(
+                    "POST",
+                    f"panel/api/clients/update/{cand}",
+                    json=cand_obj,
                 )
+                ok, data = ok_json(resp)
+                if ok:
+                    links = await self._fetch_links(cand, cand_obj["subId"])
+                    return AdapterResult(
+                        success=True,
+                        remote_username=cand,
+                        remote_id=cand,
+                        uuid=cand_obj["id"],
+                        links=links,
+                        raw=data,
+                    )
+                explain = self._explain_fail(resp, data)
+                if not _is_record_not_found_err(explain):
+                    break
 
-            explain = self._explain_fail(resp, data)
             # Modern 3x-ui definitively said client does not exist — return 404
             # immediately instead of spamming legacy updateClient endpoints.
             if _is_record_not_found_err(explain):
@@ -985,29 +1199,36 @@ class SanaeiAdapter(BasePanelAdapter):
 
     async def delete_user(self, username: str, remote_id: str | None = None) -> AdapterResult:
         try:
-            email = remote_id or username
+            email = (remote_id or username or "").strip()
             last_err = "delete failed"
-
-            resp = await self._request("POST", f"panel/api/clients/del/{email}")
-            ok, data = ok_json(resp)
-            if ok:
-                return AdapterResult(success=True, raw=data)
-            last_err = err_msg(data, f"HTTP {resp.status_code}")
-            low = last_err.lower()
-            if any(x in low for x in ("not found", "404", "does not exist")):
-                return AdapterResult(success=True, raw=data)
+            candidates = _email_candidates(email)
+            all_not_found = bool(candidates)
+            for cand in candidates:
+                resp = await self._request("POST", f"panel/api/clients/del/{cand}")
+                ok, data = ok_json(resp)
+                if ok:
+                    return AdapterResult(success=True, raw=data)
+                last_err = err_msg(data, f"HTTP {resp.status_code}")
+                low = last_err.lower()
+                if not any(x in low for x in ("not found", "404", "does not exist")):
+                    all_not_found = False
+            if all_not_found:
+                return AdapterResult(success=True)
 
             inbound_ids = await self._list_inbound_ids()
             uuid = None
-            try:
-                t = await self._request("GET", f"panel/api/clients/traffic/{email}")
-                tok, tdata = ok_json(t)
-                if tok and isinstance(tdata, dict):
-                    obj = tdata.get("obj") or tdata
-                    if isinstance(obj, dict):
-                        uuid = obj.get("id") or obj.get("uuid")
-            except Exception:  # noqa: BLE001
-                pass
+            for cand in candidates:
+                try:
+                    t = await self._request("GET", f"panel/api/clients/traffic/{cand}")
+                    tok, tdata = ok_json(t)
+                    if tok and isinstance(tdata, dict):
+                        obj = tdata.get("obj")
+                        if isinstance(obj, dict):
+                            uuid = obj.get("uuid") or obj.get("id")
+                            if uuid:
+                                break
+                except Exception:  # noqa: BLE001
+                    pass
 
             if uuid and inbound_ids:
                 any_ok = False
@@ -1030,19 +1251,32 @@ class SanaeiAdapter(BasePanelAdapter):
 
     @staticmethod
     def _sum_up_down(obj: Any) -> int | None:
-        """Extract used bytes from traffic payload (dict or list of clients)."""
+        """Extract used bytes from traffic payload (dict or list of clients).
+
+        When a list contains duplicate references to the same ``ClientTraffic``
+        row (identical positive ``id``), count each unique ``id`` once while
+        summing all distinct rows.
+        """
         if isinstance(obj, list):
             total = 0
             found = False
+            seen_ids: set[int] = set()
             for item in obj:
                 if not isinstance(item, dict):
                     continue
+                if "up" not in item and "down" not in item:
+                    continue
+                sid = _positive_int(item.get("id"))
+                if sid > 0:
+                    if sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
                 found = True
-                total += int(item.get("up") or 0) + int(item.get("down") or 0)
+                total += max(0, int(item.get("up") or 0) + int(item.get("down") or 0))
             return total if found else None
         if isinstance(obj, dict):
             if "up" in obj or "down" in obj:
-                return int(obj.get("up") or 0) + int(obj.get("down") or 0)
+                return max(0, int(obj.get("up") or 0) + int(obj.get("down") or 0))
             # nested client / obj
             nested = obj.get("client") or obj.get("obj")
             if nested is not None and nested is not obj:
@@ -1093,31 +1327,40 @@ class SanaeiAdapter(BasePanelAdapter):
             if not email:
                 return AdapterResult(success=False, error="email/username خالی است")
             last_err = "reset failed"
+            candidates = _email_candidates(email)
             # Global-by-email endpoints (common on recent 3x-ui)
-            for path in (
-                f"panel/api/inbounds/resetClientTraffic/{email}",
-                f"panel/api/inbounds/resetClientTraffics/{email}",
-                f"panel/api/clients/reset/{email}",
-            ):
-                resp = await self._request("POST", path)
-                ok, data = ok_json(resp)
-                if ok:
-                    return AdapterResult(success=True, remote_username=email, used_traffic=0, raw=data)
-                last_err = err_msg(data, f"HTTP {resp.status_code}")
+            for cand in candidates:
+                for path in (
+                    f"panel/api/inbounds/resetClientTraffic/{cand}",
+                    f"panel/api/inbounds/resetClientTraffics/{cand}",
+                    f"panel/api/clients/reset/{cand}",
+                ):
+                    resp = await self._request("POST", path)
+                    ok, data = ok_json(resp)
+                    if ok:
+                        return AdapterResult(
+                            success=True, remote_username=cand, used_traffic=0, raw=data
+                        )
+                    last_err = err_msg(data, f"HTTP {resp.status_code}")
             # Per-inbound fallback
             inbound_ids = await self._list_inbound_ids()
             any_ok = False
-            for iid in inbound_ids:
-                resp = await self._request(
-                    "POST", f"panel/api/inbounds/{iid}/resetClientTraffic/{email}"
-                )
-                ok, data = ok_json(resp)
-                if ok:
-                    any_ok = True
-                else:
-                    last_err = err_msg(data, last_err)
+            matched_cand = email
+            for cand in candidates:
+                for iid in inbound_ids:
+                    resp = await self._request(
+                        "POST", f"panel/api/inbounds/{iid}/resetClientTraffic/{cand}"
+                    )
+                    ok, data = ok_json(resp)
+                    if ok:
+                        any_ok = True
+                        matched_cand = cand
+                    else:
+                        last_err = err_msg(data, last_err)
+                if any_ok:
+                    break
             if any_ok:
-                return AdapterResult(success=True, remote_username=email, used_traffic=0)
+                return AdapterResult(success=True, remote_username=matched_cand, used_traffic=0)
             return AdapterResult(success=False, error=last_err)
         except Exception as e:
             return AdapterResult(success=False, error=str(e))
@@ -1158,53 +1401,13 @@ class SanaeiAdapter(BasePanelAdapter):
     async def _usage_from_inbounds_scan(
         self, email: str
     ) -> tuple[int | None, Any]:
-        """Sum up+down for this email across every inbound (multi-inbound clients)."""
+        """Sum distinct traffic records for this email across inbounds (deduped by stat id)."""
         try:
             inbounds = await self._raw_inbounds_for_usage()
         except Exception as exc:  # noqa: BLE001
             logger.warning("sanaei inbound scan failed: %s", exc)
             return None, None
-        total = 0
-        found = False
-        best_raw: Any = None
-        email_l = email.lower()
-        for inbound in inbounds or []:
-            if not isinstance(inbound, dict):
-                continue
-            # Prefer clientStats (live counters). Don't also add settings.clients
-            # for the same inbound — that would double-count.
-            stats = inbound.get("clientStats") or []
-            hit_stats = False
-            if isinstance(stats, list):
-                for stat in stats:
-                    if not isinstance(stat, dict):
-                        continue
-                    if str(stat.get("email") or "").strip().lower() != email_l:
-                        continue
-                    found = True
-                    hit_stats = True
-                    total += int(stat.get("up") or 0) + int(stat.get("down") or 0)
-                    best_raw = stat
-            if hit_stats:
-                continue
-            settings_raw = inbound.get("settings")
-            settings: Any = settings_raw
-            if isinstance(settings_raw, str):
-                try:
-                    settings = json.loads(settings_raw)
-                except Exception:
-                    settings = {}
-            if not isinstance(settings, dict):
-                continue
-            for client in settings.get("clients") or []:
-                if not isinstance(client, dict):
-                    continue
-                if str(client.get("email") or "").strip().lower() != email_l:
-                    continue
-                found = True
-                total += int(client.get("up") or 0) + int(client.get("down") or 0)
-                best_raw = client
-        return (total if found else None), best_raw
+        return sanaei_email_usage_from_inbounds(inbounds, email)
 
     async def get_usage(
         self,
@@ -1217,71 +1420,89 @@ class SanaeiAdapter(BasePanelAdapter):
             if not email:
                 return AdapterResult(success=False, error="email/username خالی است")
 
+            candidates = _email_candidates(email)
+            matched_email = email
             last_resp = None
             last_data: Any = None
             best: int | None = None
             best_raw: Any = None
+            authoritative_missing = False
             saw_404 = 0
             tried = 0
-            for path in (
-                f"panel/api/clients/traffic/{email}",
-                f"panel/api/inbounds/getClientTraffics/{email}",
-                f"panel/api/inbounds/getClientTrafficsByEmail/{email}",
-            ):
-                try:
-                    resp = await self._request("GET", path)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("sanaei get_usage %s: %s", path, exc)
-                    continue
-                tried += 1
-                last_resp = resp
-                code = int(getattr(resp, "status_code", 0) or 0)
-                if code == 404:
-                    if _is_json_business_error(resp):
-                        return AdapterResult(
-                            success=False,
-                            error="HTTP 404 Not Found",
-                            remote_username=email,
-                        )
-                    saw_404 += 1
-                    continue
-                ok, data = ok_json(resp)
-                last_data = data
-                if not ok:
-                    continue
-                # 3x-ui returns HTTP 200 {"success": true, "obj": null} when the
-                # email has no client record — authoritative not-found (skip
-                # legacy 404 probes and the multi-MB inbounds/list scan).
-                if (
-                    isinstance(data, dict)
-                    and data.get("success") is True
-                    and "obj" in data
-                    and data.get("obj") is None
-                ):
-                    return AdapterResult(
-                        success=False,
-                        error="HTTP 404 Not Found",
-                        remote_username=email,
-                    )
-                obj: Any = data
-                if isinstance(data, dict):
-                    obj = data.get("obj") if data.get("obj") is not None else data
-                used = self._sum_up_down(obj)
-                ems = self._sanaei_expiry_ms(obj)
-                if used is None and ems is None:
-                    continue
-                if used is None:
-                    used = 0
-                # Keep the largest — some endpoints return one inbound only
-                if best is None or used > best:
-                    best = used
-                    best_raw = data
-                if path.startswith("panel/api/clients/traffic/"):
-                    break
 
-            # Missing client: every traffic path 404'd — do NOT scan all inbounds
+            for cand in candidates:
+                cand_null = False
+                cand_404 = 0
+                cand_tried = 0
+                for path in (
+                    f"panel/api/clients/traffic/{cand}",
+                    f"panel/api/inbounds/getClientTraffics/{cand}",
+                    f"panel/api/inbounds/getClientTrafficsByEmail/{cand}",
+                ):
+                    try:
+                        resp = await self._request("GET", path)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("sanaei get_usage %s: %s", path, exc)
+                        continue
+                    tried += 1
+                    cand_tried += 1
+                    last_resp = resp
+                    code = int(getattr(resp, "status_code", 0) or 0)
+                    if code == 404:
+                        if _is_json_business_error(resp):
+                            cand_null = True
+                            break
+                        saw_404 += 1
+                        cand_404 += 1
+                        continue
+                    ok, data = ok_json(resp)
+                    last_data = data
+                    if not ok:
+                        continue
+                    # 3x-ui returns HTTP 200 {"success": true, "obj": null} when
+                    # this exact-case email has no client record.
+                    if (
+                        isinstance(data, dict)
+                        and data.get("success") is True
+                        and "obj" in data
+                        and data.get("obj") is None
+                    ):
+                        cand_null = True
+                        break
+                    obj: Any = data
+                    if isinstance(data, dict):
+                        obj = data.get("obj") if data.get("obj") is not None else data
+                    used = self._sum_up_down(obj)
+                    ems = self._sanaei_expiry_ms(obj)
+                    if used is None and ems is None:
+                        continue
+                    if used is None:
+                        used = 0
+                    # Keep the largest — some endpoints return one inbound only
+                    if best is None or used > best:
+                        best = used
+                        best_raw = data
+                        matched_email = cand
+                    if path.startswith("panel/api/clients/traffic/"):
+                        break
+                if best is not None:
+                    break
+                if cand_null:
+                    authoritative_missing = True
+                    continue
+                if cand_404 > 0 and cand_404 >= max(1, cand_tried):
+                    authoritative_missing = True
+                    continue
+                # Non-404 transport/API error on primary candidate — stop retrying
+                authoritative_missing = False
+                break
+
+            # Missing client across every tried casing: do NOT scan all inbounds
             # (that was the Worker HTTP 404 / timeout storm amplifier).
-            if best is None and saw_404 > 0 and saw_404 >= max(1, tried):
+            if best is None and (
+                authoritative_missing
+                or (saw_404 > 0 and saw_404 >= max(1, tried))
+            ):
                 return AdapterResult(
                     success=False,
                     error="HTTP 404 Not Found",
@@ -1298,6 +1519,10 @@ class SanaeiAdapter(BasePanelAdapter):
                     "scanned": True,
                     "used": scanned,
                 }
+                if isinstance(scanned_raw, dict) and scanned_raw.get("email"):
+                    matched_email = str(scanned_raw["email"]).strip() or matched_email
+                elif isinstance(scanned_raw, list) and scanned_raw and isinstance(scanned_raw[0], dict):
+                    matched_email = str(scanned_raw[0].get("email") or "").strip() or matched_email
 
             if best is not None:
                 st, exp = self._sanaei_hold_fields(best_raw)
@@ -1317,17 +1542,19 @@ class SanaeiAdapter(BasePanelAdapter):
                                 if best_raw.get("obj") is not None
                                 else best_raw
                             )
+                        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+                            obj = obj[0]
                         if isinstance(obj, dict):
                             sub_id = obj.get("subId") or obj.get("sub_id")
                     except Exception:  # noqa: BLE001
                         sub_id = None
                     try:
-                        links = await self._fetch_links(email, sub_id)
+                        links = await self._fetch_links(matched_email, sub_id)
                     except Exception:  # noqa: BLE001
                         links = []
                 return AdapterResult(
                     success=True,
-                    remote_username=email,
+                    remote_username=matched_email,
                     used_traffic=int(best),
                     links=links,
                     raw=best_raw,
@@ -1346,16 +1573,21 @@ class SanaeiAdapter(BasePanelAdapter):
     async def _fetch_links(self, email: str, sub_id: str | None = None) -> list[str]:
         """Pull share links; retry briefly — create often races the links API."""
         out: list[str] = []
+        candidates = _email_candidates(email)
         for attempt in range(3):
             links: list[str] = []
-            try:
-                resp = await self._request("GET", f"panel/api/clients/links/{email}")
-                ok, data = ok_json(resp)
-                if ok and isinstance(data, dict):
-                    obj = data.get("obj") or data
-                    links.extend(self._extract_links(obj))
-            except Exception:
-                pass
+            for cand in candidates:
+                try:
+                    resp = await self._request("GET", f"panel/api/clients/links/{cand}")
+                    ok, data = ok_json(resp)
+                    if ok and isinstance(data, dict):
+                        obj = data.get("obj") or data
+                        got_links = self._extract_links(obj)
+                        if got_links:
+                            links.extend(got_links)
+                            break
+                except Exception:
+                    pass
             if sub_id:
                 try:
                     resp = await self._request(
@@ -1368,20 +1600,23 @@ class SanaeiAdapter(BasePanelAdapter):
                     pass
             # Discover subId from traffic if caller didn't pass one
             if not links and not sub_id:
-                try:
-                    resp = await self._request(
-                        "GET", f"panel/api/clients/traffic/{email}"
-                    )
-                    ok, data = ok_json(resp)
-                    if ok and isinstance(data, dict):
-                        obj = data.get("obj") if data.get("obj") is not None else data
-                        if isinstance(obj, dict):
-                            sid = obj.get("subId") or obj.get("sub_id")
-                            if sid:
-                                sub_id = str(sid)
-                                continue
-                except Exception:
-                    pass
+                for cand in candidates:
+                    try:
+                        resp = await self._request(
+                            "GET", f"panel/api/clients/traffic/{cand}"
+                        )
+                        ok, data = ok_json(resp)
+                        if ok and isinstance(data, dict):
+                            obj = data.get("obj") if data.get("obj") is not None else data
+                            if isinstance(obj, dict):
+                                sid = obj.get("subId") or obj.get("sub_id")
+                                if sid:
+                                    sub_id = str(sid)
+                                    break
+                    except Exception:
+                        pass
+                if sub_id:
+                    continue
             seen: set[str] = set()
             out = []
             for L in links:

@@ -879,50 +879,15 @@ def _used_bytes(data: dict[str, Any]) -> int:
 
 
 async def _sanaei_usage_map(adapter: Any) -> dict[str, int]:
-    """email → used bytes from one Sanaei inbounds/list."""
-    out: dict[str, int] = {}
+    """email → used bytes from one Sanaei inbounds/list (deduped by stat id)."""
+    from app.adapters.sanaei import sanaei_inbounds_usage_map
+
     try:
         inbounds = await adapter._raw_inbounds_for_usage()
     except Exception:  # noqa: BLE001
         logger.warning("sanaei inbounds list failed", exc_info=True)
-        return out
-    for inbound in inbounds or []:
-        if not isinstance(inbound, dict):
-            continue
-        stats = inbound.get("clientStats") or []
-        hit = False
-        if isinstance(stats, list):
-            for stat in stats:
-                if not isinstance(stat, dict):
-                    continue
-                email = str(stat.get("email") or "").strip().lower()
-                if not email:
-                    continue
-                hit = True
-                got = int(stat.get("up") or 0) + int(stat.get("down") or 0)
-                out[email] = int(out.get(email) or 0) + max(0, got)
-        if hit:
-            continue
-        settings_raw = inbound.get("settings")
-        settings: Any = settings_raw
-        if isinstance(settings_raw, str):
-            try:
-                import json as _json
-
-                settings = _json.loads(settings_raw)
-            except Exception:  # noqa: BLE001
-                settings = {}
-        if not isinstance(settings, dict):
-            continue
-        for client in settings.get("clients") or []:
-            if not isinstance(client, dict):
-                continue
-            email = str(client.get("email") or "").strip().lower()
-            if not email:
-                continue
-            got = int(client.get("up") or 0) + int(client.get("down") or 0)
-            out[email] = int(out.get(email) or 0) + max(0, got)
-    return out
+        return {}
+    return sanaei_inbounds_usage_map(inbounds, lowercase_keys=True)
 
 
 def _circuit_open(pid: int) -> bool:

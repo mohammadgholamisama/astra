@@ -338,6 +338,8 @@ def _is_non_aliasable_create_err(err: str | None) -> bool:
         or _is_auth_err(err)
         or _is_capacity_err(err)
         or _is_hard_down_err(err)
+        or _is_timeout_err(err)
+        or _is_unreachable_err(err)
     )
 
 
@@ -918,25 +920,37 @@ async def create_user_with_collision_alias(
             raise
         except Exception as e:  # noqa: BLE001
             last = _fail_result(_exc_msg(e))
-            # Timeout: confirm preferred/alias might already exist (short probe)
+            # Timeout/transport error: confirm preferred/alias might already exist (short probe)
             try:
                 usage = await asyncio.wait_for(
-                    adapter.get_usage(payload.username, expand_links=False),  # type: ignore[call-arg]
+                    adapter.get_usage(payload.username, expand_links=True),  # type: ignore[call-arg]
                     timeout=probe_timeout,
                 )
                 if usage and usage.success:
-                    return usage
+                    claimed = owned_remote_or_none(
+                        astra_username, usage.remote_username or payload.username
+                    )
+                    if claimed:
+                        usage.remote_username = claimed
+                        return usage
             except TypeError:
                 try:
                     usage = await asyncio.wait_for(
                         adapter.get_usage(payload.username), timeout=probe_timeout
                     )
                     if usage and usage.success:
-                        return usage
+                        claimed = owned_remote_or_none(
+                            astra_username, usage.remote_username or payload.username
+                        )
+                        if claimed:
+                            usage.remote_username = claimed
+                            return usage
                 except Exception:
                     pass
             except Exception:
                 pass
+            if _is_non_aliasable_create_err(last.error):
+                break
             continue
 
         if last.success:
@@ -1046,9 +1060,42 @@ async def create_user_with_collision_alias(
                 attempt < 0 and _is_not_found_err(last.error)
             ):
                 continue
+        # Timeout/unreachable returned as AdapterResult: probe once in case
+        # remote already committed, then stop instead of minting a _p{panel} twin.
+        if _is_timeout_err(last.error) or _is_unreachable_err(last.error):
+            try:
+                usage = await asyncio.wait_for(
+                    adapter.get_usage(payload.username, expand_links=True),  # type: ignore[call-arg]
+                    timeout=probe_timeout,
+                )
+                if usage and usage.success:
+                    claimed = owned_remote_or_none(
+                        astra_username, usage.remote_username or payload.username
+                    )
+                    if claimed:
+                        usage.remote_username = claimed
+                        return usage
+            except TypeError:
+                try:
+                    usage = await asyncio.wait_for(
+                        adapter.get_usage(payload.username), timeout=probe_timeout
+                    )
+                    if usage and usage.success:
+                        claimed = owned_remote_or_none(
+                            astra_username, usage.remote_username or payload.username
+                        )
+                        if claimed:
+                            usage.remote_username = claimed
+                            return usage
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            break
+
         # Opaque failure on preferred: one alias try only for true first-time create.
         # Never waste a second create round with _p{panel} on missing inbound, auth,
-        # capacity, or hard-down failures.
+        # capacity, timeout, unreachable, or hard-down failures.
         if attempt < 0 and alias_limit > 0 and not _is_non_aliasable_create_err(last.error):
             continue
         break

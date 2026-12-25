@@ -89,8 +89,8 @@ def parse_user_used_traffic(data: dict[str, Any]) -> int:
 
 
 async def fetch_sanaei_usage_map(panel: Panel) -> dict[str, int]:
-    """email → used bytes from one Sanaei ``inbounds/list`` (all clients)."""
-    from app.adapters.sanaei import SanaeiAdapter
+    """email → used bytes from one Sanaei ``inbounds/list`` (deduped by stat id)."""
+    from app.adapters.sanaei import SanaeiAdapter, sanaei_inbounds_usage_map
 
     if _worker_owns_bulk(panel):
         # Healthy worker collect already reports meters — avoid double HTTP.
@@ -100,50 +100,14 @@ async def fetch_sanaei_usage_map(panel: Panel) -> dict[str, int]:
     if not isinstance(local, SanaeiAdapter):
         await _close_adapter(adapter)
         return {}
-    out: dict[str, int] = {}
     try:
         inbounds = await local._raw_inbounds_for_usage()
-        for inbound in inbounds or []:
-            if not isinstance(inbound, dict):
-                continue
-            stats = inbound.get("clientStats") or []
-            hit = False
-            if isinstance(stats, list):
-                for stat in stats:
-                    if not isinstance(stat, dict):
-                        continue
-                    email = str(stat.get("email") or "").strip()
-                    if not email:
-                        continue
-                    hit = True
-                    got = int(stat.get("up") or 0) + int(stat.get("down") or 0)
-                    out[email] = int(out.get(email) or 0) + max(0, got)
-            if hit:
-                continue
-            settings_raw = inbound.get("settings")
-            settings: Any = settings_raw
-            if isinstance(settings_raw, str):
-                try:
-                    import json as _json
-
-                    settings = _json.loads(settings_raw)
-                except Exception:  # noqa: BLE001
-                    settings = {}
-            if not isinstance(settings, dict):
-                continue
-            for client in settings.get("clients") or []:
-                if not isinstance(client, dict):
-                    continue
-                email = str(client.get("email") or "").strip()
-                if not email:
-                    continue
-                got = int(client.get("up") or 0) + int(client.get("down") or 0)
-                out[email] = int(out.get(email) or 0) + max(0, got)
+        return sanaei_inbounds_usage_map(inbounds, lowercase_keys=False)
     except Exception as exc:  # noqa: BLE001
         logger.warning("sanaei bulk usage failed panel=%s: %s", panel.id, exc)
+        return {}
     finally:
         await _close_adapter(adapter)
-    return out
 
 
 async def fetch_panel_usage_map(
