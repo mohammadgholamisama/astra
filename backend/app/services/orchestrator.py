@@ -101,11 +101,36 @@ def _remote_sem() -> asyncio.Semaphore:
     return _panel_remote_sem
 
 
+def _is_missing_inbound_err(err: str | None) -> bool:
+    """True when the remote rejected create/modify due to a deleted/missing inbound."""
+    low = (err or "").lower()
+    if "inbound" not in low and "اینباند" not in low:
+        return False
+    return any(
+        x in low
+        for x in (
+            "record not found",
+            "not found",
+            "does not exist",
+            "doesn't exist",
+            "وجود ندارد",
+            "وجود ندارند",
+            "پیدا نشد",
+        )
+    )
+
+
 def _is_not_found_err(err: str | None) -> bool:
     """True only for missing *user* — not inbound/tag validation noise."""
     low = (err or "").lower()
-    # Marzban "Inbound X doesn't exist" must NEVER open create-on-modify.
-    if "inbound" in low or ("tag" in low and "user" not in low and "کاربر" not in low):
+    # Marzban "Inbound X doesn't exist" / Sanaei "inbound 3: record not found"
+    # must NEVER open create-on-modify.
+    if (
+        _is_missing_inbound_err(err)
+        or "inbound" in low
+        or "اینباند" in low
+        or ("tag" in low and "user" not in low and "کاربر" not in low)
+    ):
         return False
     return any(
         x in low
@@ -303,6 +328,16 @@ def _is_hard_down_err(err: str | None) -> bool:
             "forbidden",
             "403",
         )
+    )
+
+
+def _is_non_aliasable_create_err(err: str | None) -> bool:
+    """Create errors that appending ``_p{panel}`` cannot possibly fix."""
+    return (
+        _is_missing_inbound_err(err)
+        or _is_auth_err(err)
+        or _is_capacity_err(err)
+        or _is_hard_down_err(err)
     )
 
 
@@ -604,6 +639,9 @@ def _format_remote_error(
     elif _is_username_taken_err(detail):
         summary = "این نام روی پنل قبلاً گرفته شده"
         how = "Astra معمولاً با پسوند یکتا مثل name_p35 دوباره می‌سازد؛ اگر ماند، روی پنل همان نام را چک کنید."
+    elif _is_missing_inbound_err(detail):
+        summary = "اینباند انتخاب‌شده روی این پنل وجود ندارد"
+        how = "در تنظیمات پنل یا گروه، لیست اینباندها را با پنل هماهنگ کنید و دوباره تلاش کنید."
     elif _is_not_found_err(detail):
         summary = "کاربر روی این پنل پیدا نشد"
         how = "هنوز ساخته نشده یا از پنل پاک شده — «تلاش مجدد» دوباره می‌سازد."
@@ -1008,8 +1046,10 @@ async def create_user_with_collision_alias(
                 attempt < 0 and _is_not_found_err(last.error)
             ):
                 continue
-        # Opaque failure on preferred: one alias try only for true first-time create
-        if attempt < 0 and alias_limit > 0:
+        # Opaque failure on preferred: one alias try only for true first-time create.
+        # Never waste a second create round with _p{panel} on missing inbound, auth,
+        # capacity, or hard-down failures.
+        if attempt < 0 and alias_limit > 0 and not _is_non_aliasable_create_err(last.error):
             continue
         break
 

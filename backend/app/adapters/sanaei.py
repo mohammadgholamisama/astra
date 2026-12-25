@@ -35,6 +35,110 @@ logger = logging.getLogger("astra.sanaei")
 # list per email and drowning the Worker HTTP pool on panel 35.
 _INBOUNDS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _INBOUNDS_TTL = 90.0
+# Lightweight catalog of existing inbound IDs per panel so deleted/stale
+# inbound IDs in group or panel configs do not break create_user.
+_LIVE_INBOUND_IDS_CACHE: dict[str, tuple[float, list[int]]] = {}
+_LIVE_INBOUND_IDS_TTL = 90.0
+_LIVE_INBOUND_IDS_EMPTY_TTL = 15.0
+
+_MISSING_INBOUND_ID_RE = re.compile(
+    r"\binbound\s*#?\s*(\d+)\b[^.\n]*(?:record\s+not\s+found|not\s+found|does\s+not\s+exist|doesn'?t\s+exist)",
+    flags=re.I,
+)
+_AUTH_ERR_HINTS = (
+    "unauthorized",
+    "invalid token",
+    "token",
+    "not permitted",
+    "permission",
+    "forbidden",
+    "login",
+    "session",
+    "csrf",
+    "scope",
+)
+
+
+def _normalize_inbound_ids(raw: Any) -> list[int]:
+    """Deduplicate positive inbound IDs while preserving configured order."""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in items:
+        try:
+            iid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if iid > 0 and iid not in seen:
+            seen.add(iid)
+            out.append(iid)
+    return out
+
+
+def _parse_missing_inbound_id(text: str | None) -> int | None:
+    m = _MISSING_INBOUND_ID_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_missing_inbound_err(text: str | None) -> bool:
+    if _parse_missing_inbound_id(text) is not None:
+        return True
+    low = (text or "").lower()
+    if "inbound" in low or "اینباند" in low:
+        return any(
+            h in low
+            for h in (
+                "record not found",
+                "not found",
+                "does not exist",
+                "doesn't exist",
+                "وجود ندارد",
+                "وجود ندارند",
+                "پیدا نشد",
+            )
+        )
+    return False
+
+
+def _is_record_not_found_err(text: str | None) -> bool:
+    """True for missing client record (never for missing inbound)."""
+    if _is_missing_inbound_err(text):
+        return False
+    low = (text or "").lower()
+    return any(
+        h in low
+        for h in (
+            "record not found",
+            "client not found",
+            "user not found",
+            "does not exist",
+            "doesn't exist",
+        )
+    )
+
+
+def _is_json_business_error(resp: httpx.Response) -> bool:
+    """True when 3x-ui authenticated the request and returned a JSON logic error."""
+    try:
+        body = resp.json()
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(body, dict) or body.get("success") is not False:
+        return False
+    msg = str(body.get("msg") or body.get("error") or "").strip()
+    if not msg:
+        return False
+    low = msg.lower()
+    if any(h in low for h in _AUTH_ERR_HINTS):
+        return False
+    return True
 
 
 def _clean_token(raw: str | None) -> str:
@@ -260,6 +364,9 @@ class SanaeiAdapter(BasePanelAdapter):
                 return resp
             if resp.status_code not in (401, 403, 404):
                 return resp
+            # Valid JSON business 404 (e.g. record/inbound not found) proves auth worked.
+            if resp.status_code == 404 and _is_json_business_error(resp):
+                return resp
             # 401/403/404 → try session if we have password
             if self.username and self.password:
                 try:
@@ -330,6 +437,8 @@ class SanaeiAdapter(BasePanelAdapter):
         if code == 403:
             return f"{hint} — توکن مجوز این مسیر را ندارد (scope)."
         if code == 404:
+            if isinstance(data, dict) and (data.get("msg") or data.get("detail") or data.get("error")):
+                return hint if "404" in hint else f"{hint} (HTTP 404)"
             return (
                 f"مسیر API پیدا نشد (HTTP 404). آدرس پایه باید شامل webBasePath باشد "
                 f"(مثلاً {base} و API می‌شود {base}/panel/api/...). "
@@ -396,6 +505,7 @@ class SanaeiAdapter(BasePanelAdapter):
                     continue
                 rows = self._parse_inbounds_obj(data)
                 if rows:
+                    self._record_live_inbound_ids(rows)
                     return rows
                 if path.endswith("/slim"):
                     errors.append(f"{path}: لیست خالی")
@@ -419,8 +529,10 @@ class SanaeiAdapter(BasePanelAdapter):
                 errors.append(f"curl {path}: {err_msg(data, f'HTTP {status}')}")
                 continue
             rows = self._parse_inbounds_obj(data)
-            if rows or path.endswith("/list"):
-                logger.info("sanaei inbounds via curl fallback (%s) count=%s", path, len(rows))
+            if rows:
+                self._record_live_inbound_ids(rows)
+                return rows
+            if path.endswith("/list"):
                 return rows
 
         detail = " | ".join(errors[-4:]) if errors else "unknown"
@@ -429,11 +541,44 @@ class SanaeiAdapter(BasePanelAdapter):
             f"جزئیات: {detail[:500]}"
         )
 
+    def _record_live_inbound_ids(self, rows: list[dict[str, Any]]) -> list[int]:
+        ids = _normalize_inbound_ids([r.get("id") for r in rows if isinstance(r, dict)])
+        if not ids:
+            return []
+        key = self._inbounds_cache_key()
+        _LIVE_INBOUND_IDS_CACHE[key] = (time.monotonic(), ids)
+        if len(_LIVE_INBOUND_IDS_CACHE) > 64:
+            for old_k, _ in sorted(
+                ((k, v[0]) for k, v in _LIVE_INBOUND_IDS_CACHE.items()),
+                key=lambda kv: kv[1],
+            )[:16]:
+                _LIVE_INBOUND_IDS_CACHE.pop(old_k, None)
+        return ids
+
+    def _cached_live_inbound_ids(self, *, max_age: float = _LIVE_INBOUND_IDS_TTL) -> list[int] | None:
+        hit = _LIVE_INBOUND_IDS_CACHE.get(self._inbounds_cache_key())
+        if hit and (time.monotonic() - float(hit[0])) < float(max_age):
+            return list(hit[1])
+        return None
+
+    async def _refresh_live_inbound_ids(self) -> list[int]:
+        try:
+            rows = await self.list_inbounds()
+            return self._record_live_inbound_ids(rows)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("sanaei live inbound refresh failed: %s", _exc_text(exc))
+            return []
+
     async def _list_inbound_ids(self) -> list[int]:
-        configured = self.meta.get("inbound_ids") or []
+        configured = _normalize_inbound_ids((self.meta or {}).get("inbound_ids"))
         if configured:
-            return [int(x) for x in configured]
-        return [int(i["id"]) for i in await self.list_inbounds()]
+            cached = self._cached_live_inbound_ids()
+            if cached:
+                valid = [iid for iid in configured if iid in cached]
+                if valid:
+                    return valid
+            return configured
+        return _normalize_inbound_ids([i["id"] for i in await self.list_inbounds()])
 
     async def test_connection(self) -> AdapterResult:
         """Light auth/alive probe — prefer cached ``server/status`` over fat lists.
@@ -535,77 +680,98 @@ class SanaeiAdapter(BasePanelAdapter):
         except Exception as e:
             return AdapterResult(success=False, error=str(e))
 
+    async def _post_clients_add(
+        self,
+        client_obj: dict[str, Any],
+        inbound_ids: list[int],
+    ) -> tuple[bool, httpx.Response | None, Any, str]:
+        """POST panel/api/clients/add via httpx (2 tries) with curl fallback."""
+        add_body = {"client": client_obj, "inboundIds": inbound_ids}
+        add_to = httpx.Timeout(35.0, connect=8.0)
+        resp: httpx.Response | None = None
+        ok = False
+        data: Any = {}
+        last_transport = ""
+        transport_failed = False
+        for attempt in range(2):
+            try:
+                resp = await self._request(
+                    "POST",
+                    "panel/api/clients/add",
+                    json=add_body,
+                    timeout=add_to,
+                )
+                ok, data = ok_json(resp)
+                transport_failed = False
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_transport = _exc_text(exc)
+                transport_failed = True
+                await self._reset_client()
+                if attempt == 0:
+                    await asyncio.sleep(0.4)
+        if transport_failed or resp is None:
+            # httpx often fails TLS to flaky 3x-ui while curl -4 works.
+            cok, cdata, cst = await self._curl_json(
+                "panel/api/clients/add",
+                max_time=40,
+                method="POST",
+                json_body=add_body,
+            )
+            if cok:
+                return True, None, cdata, ""
+            cmsg = ""
+            if isinstance(cdata, dict):
+                cmsg = str(cdata.get("msg") or cdata.get("error") or "").strip()
+                if cmsg and cst >= 400 and str(cst) not in cmsg:
+                    cmsg = f"{cmsg} (HTTP {cst})"
+            return (
+                False,
+                None,
+                cdata,
+                cmsg or last_transport or "sanaei unreachable: اتصال به پنل برقرار نشد",
+            )
+        return ok, resp, data, ""
+
     async def create_user(self, payload: UserPayload) -> AdapterResult:
         try:
             client_obj = self._client_payload(payload)
             # Prefer panel.meta / payload inbound_ids — listing all inbounds on a
             # hot 3x-ui can take longer than the create POST itself.
-            inbound_ids = (
+            requested = _normalize_inbound_ids(
                 payload.config.get("inbound_ids")
                 or (self.meta or {}).get("inbound_ids")
-                or await self._list_inbound_ids()
             )
+            if requested:
+                inbound_ids = list(requested)
+                cached_live = self._cached_live_inbound_ids()
+                if cached_live:
+                    valid_cached = [iid for iid in inbound_ids if iid in cached_live]
+                    if valid_cached:
+                        if len(valid_cached) < len(inbound_ids):
+                            dropped = [iid for iid in inbound_ids if iid not in valid_cached]
+                            logger.warning(
+                                "sanaei create_user skipped cached missing inbound_ids=%s using=%s",
+                                dropped,
+                                valid_cached,
+                            )
+                        inbound_ids = valid_cached
+                    elif self._cached_live_inbound_ids(max_age=_LIVE_INBOUND_IDS_EMPTY_TTL) is not None:
+                        return AdapterResult(
+                            success=False,
+                            error=(
+                                f"اینباند انتخاب‌شده ({inbound_ids}) روی پنل سنایی وجود ندارد "
+                                f"(اینباندهای موجود: {cached_live}) — تنظیمات اینباند پنل یا گروه را به‌روزرسانی کنید"
+                            ),
+                        )
+            else:
+                inbound_ids = await self._list_inbound_ids()
             if not inbound_ids:
                 return AdapterResult(success=False, error="هیچ inbound فعالی در سنایی پیدا نشد")
 
-            # Bound the heavy add — default client timeout (180s) starved provision.
-            add_body = {"client": client_obj, "inboundIds": inbound_ids}
-            add_to = httpx.Timeout(35.0, connect=8.0)
-            resp = None
-            ok = False
-            data: Any = {}
-            last_transport = ""
-            transport_failed = False
-            for attempt in range(2):
-                try:
-                    resp = await self._request(
-                        "POST",
-                        "panel/api/clients/add",
-                        json=add_body,
-                        timeout=add_to,
-                    )
-                    ok, data = ok_json(resp)
-                    transport_failed = False
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_transport = _exc_text(exc)
-                    transport_failed = True
-                    await self._reset_client()
-                    if attempt == 0:
-                        await asyncio.sleep(0.4)
-            if transport_failed or resp is None:
-                # httpx often fails TLS to flaky 3x-ui while curl -4 works.
-                cok, cdata, _cst = await self._curl_json(
-                    "panel/api/clients/add",
-                    max_time=40,
-                    method="POST",
-                    json_body=add_body,
-                )
-                if cok:
-                    links = await self._fetch_links(
-                        client_obj["email"], client_obj["subId"]
-                    )
-                    return AdapterResult(
-                        success=True,
-                        remote_username=client_obj["email"],
-                        remote_id=client_obj["email"],
-                        uuid=client_obj["id"],
-                        links=links,
-                        raw=cdata,
-                    )
-                cmsg = ""
-                if isinstance(cdata, dict):
-                    cmsg = str(
-                        cdata.get("msg") or cdata.get("error") or ""
-                    ).strip()
-                return AdapterResult(
-                    success=False,
-                    error=(
-                        cmsg
-                        or last_transport
-                        or "sanaei unreachable: اتصال به پنل برقرار نشد"
-                    ),
-                )
+            ok, resp, data, transport_err = await self._post_clients_add(
+                client_obj, inbound_ids
+            )
             if ok:
                 links = await self._fetch_links(client_obj["email"], client_obj["subId"])
                 return AdapterResult(
@@ -617,10 +783,67 @@ class SanaeiAdapter(BasePanelAdapter):
                     raw=data,
                 )
 
+            explain = self._explain_fail(resp, data) if resp is not None else transport_err
+            if _is_missing_inbound_err(explain):
+                missing_id = _parse_missing_inbound_id(explain)
+                live_ids = await self._refresh_live_inbound_ids()
+                if live_ids:
+                    valid_ids = [
+                        iid
+                        for iid in inbound_ids
+                        if iid in live_ids and iid != missing_id
+                    ]
+                elif missing_id is not None:
+                    valid_ids = [iid for iid in inbound_ids if iid != missing_id]
+                else:
+                    valid_ids = []
+
+                if valid_ids and valid_ids != inbound_ids:
+                    dropped = [iid for iid in inbound_ids if iid not in valid_ids]
+                    logger.warning(
+                        "sanaei create_user dropped missing inbound_ids=%s retrying with %s",
+                        dropped,
+                        valid_ids,
+                    )
+                    inbound_ids = valid_ids
+                    ok, resp, data, transport_err = await self._post_clients_add(
+                        client_obj, inbound_ids
+                    )
+                    if ok:
+                        links = await self._fetch_links(
+                            client_obj["email"], client_obj["subId"]
+                        )
+                        return AdapterResult(
+                            success=True,
+                            remote_username=client_obj["email"],
+                            remote_id=client_obj["email"],
+                            uuid=client_obj["id"],
+                            links=links,
+                            raw=data,
+                        )
+                    explain = (
+                        self._explain_fail(resp, data)
+                        if resp is not None
+                        else transport_err
+                    )
+
+                if not valid_ids or _is_missing_inbound_err(explain):
+                    if live_ids:
+                        return AdapterResult(
+                            success=False,
+                            error=(
+                                f"اینباند انتخاب‌شده ({inbound_ids}) روی پنل سنایی وجود ندارد "
+                                f"(اینباندهای موجود: {live_ids}) — تنظیمات اینباند پنل یا گروه را به‌روزرسانی کنید"
+                            ),
+                        )
+                    return AdapterResult(success=False, error=explain)
+
+            if resp is None:
+                return AdapterResult(success=False, error=transport_err)
+
             # Already present (same email/uuid) — treat as success ONLY when the
             # conflict name is ours. Never adopt foreign shorts like ``sus`` from
             # ``already in use: sus`` (UUID collision) onto unrelated Astra users.
-            explain = self._explain_fail(resp, data)
             low = (explain or "").lower()
             if "already in use" in low or "already exist" in low or "duplicate" in low:
                 email = client_obj["email"]
@@ -728,8 +951,22 @@ class SanaeiAdapter(BasePanelAdapter):
                     raw=data,
                 )
 
+            explain = self._explain_fail(resp, data)
+            # Modern 3x-ui definitively said client does not exist — return 404
+            # immediately instead of spamming legacy updateClient endpoints.
+            if _is_record_not_found_err(explain):
+                return AdapterResult(success=False, error=explain)
+
             uuid = payload.uuid or client_obj["id"]
-            inbound_ids = payload.config.get("inbound_ids") or await self._list_inbound_ids()
+            inbound_ids = _normalize_inbound_ids(payload.config.get("inbound_ids"))
+            if inbound_ids:
+                cached_live = self._cached_live_inbound_ids()
+                if cached_live:
+                    valid_cached = [iid for iid in inbound_ids if iid in cached_live]
+                    if valid_cached:
+                        inbound_ids = valid_cached
+            else:
+                inbound_ids = await self._list_inbound_ids()
             settings_payload = json.dumps({"clients": [client_obj]})
             for iid in inbound_ids:
                 r = await self._request(
@@ -742,7 +979,7 @@ class SanaeiAdapter(BasePanelAdapter):
                     return AdapterResult(
                         success=True, remote_username=payload.username, uuid=uuid, raw=rdata
                     )
-            return AdapterResult(success=False, error=self._explain_fail(resp, data))
+            return AdapterResult(success=False, error=explain)
         except Exception as e:
             return AdapterResult(success=False, error=str(e))
 
@@ -904,6 +1141,7 @@ class SanaeiAdapter(BasePanelAdapter):
                 [x for x in obj if isinstance(x, dict)] if isinstance(obj, list) else []
             )
             if out:
+                self._record_live_inbound_ids(out)
                 _INBOUNDS_CACHE[key] = (time.monotonic(), out)
                 if len(_INBOUNDS_CACHE) > 32:
                     # Drop oldest entries — tiny panel fleet.
@@ -999,12 +1237,32 @@ class SanaeiAdapter(BasePanelAdapter):
                 last_resp = resp
                 code = int(getattr(resp, "status_code", 0) or 0)
                 if code == 404:
+                    if _is_json_business_error(resp):
+                        return AdapterResult(
+                            success=False,
+                            error="HTTP 404 Not Found",
+                            remote_username=email,
+                        )
                     saw_404 += 1
                     continue
                 ok, data = ok_json(resp)
                 last_data = data
                 if not ok:
                     continue
+                # 3x-ui returns HTTP 200 {"success": true, "obj": null} when the
+                # email has no client record — authoritative not-found (skip
+                # legacy 404 probes and the multi-MB inbounds/list scan).
+                if (
+                    isinstance(data, dict)
+                    and data.get("success") is True
+                    and "obj" in data
+                    and data.get("obj") is None
+                ):
+                    return AdapterResult(
+                        success=False,
+                        error="HTTP 404 Not Found",
+                        remote_username=email,
+                    )
                 obj: Any = data
                 if isinstance(data, dict):
                     obj = data.get("obj") if data.get("obj") is not None else data
@@ -1018,6 +1276,8 @@ class SanaeiAdapter(BasePanelAdapter):
                 if best is None or used > best:
                     best = used
                     best_raw = data
+                if path.startswith("panel/api/clients/traffic/"):
+                    break
 
             # Missing client: every traffic path 404'd — do NOT scan all inbounds
             # (that was the Worker HTTP 404 / timeout storm amplifier).
